@@ -314,7 +314,11 @@ object TjaParser {
                 // empty measure line: bar only
             }
             val idxs = clockIdxs()
-            for (ci in idxs) { clocks[ci].charIdx = 0; clocks[ci].charCount = maxOf(1, chars.length) }
+            for (ci in idxs) {
+                clocks[ci].charIdx = 0
+                clocks[ci].charCount = maxOf(1, chars.length)
+                clocks[ci].measureFraction = 1.0
+            }
 
             // content is emitted ONCE (common seg or the targeted branch seg);
             // all common clocks advance in sync so branch clocks stay aligned
@@ -323,7 +327,13 @@ object TjaParser {
 
             // emit bar line at measure start
             val emitClockC = clocks[emitClock]
-            emitSeg.bars.add(TjaBar(emitClockC.measureStartMs + emitClockC.delayMs, emitClockC.barVisible, branchTarget))
+            emitSeg.bars.add(TjaBar(
+                timeMs = emitClockC.measureStartMs + emitClockC.delayMs,
+                visible = emitClockC.barVisible,
+                branch = branchTarget,
+                scrollPosition = emitClockC.scrollPosition(),
+                scrollMode = emitClockC.scrollMode
+            ))
 
             var embIdx = 0
             fun runEmbeddedUpTo(pos: Int) {
@@ -344,10 +354,17 @@ object TjaParser {
                     if (type != null) {
                         val rn = RawNote(type, c.noteTime(), branchTarget, measureIdx)
                         rn.scroll = c.scroll
+                        rn.scrollY = c.scrollY
+                        rn.scrollMode = c.scrollMode
+                        rn.scrollPosition = c.scrollPosition()
                         rn.bpm = c.bpm
-                        rn.sudden = suddenOpen || inRanges(sudden, rn.timeMs)
+                        rn.sudden = suddenOpen || c.suddenShowMs.isFinite() || inRanges(sudden, rn.timeMs)
                         rn.jp = jpOpen || inRanges(jp, rn.timeMs)
-                        rn.hb = hbMode || hbOpen || inRanges(hb, rn.timeMs)
+                        rn.hb = c.scrollMode == ScrollMode.HB || hbMode || hbOpen || inRanges(hb, rn.timeMs)
+                        rn.suddenShowMs = c.suddenShowMs
+                        rn.suddenMoveMs = c.suddenMoveMs
+                        rn.gogo = c.gogo
+                        rn.id = nextNoteId++
                         if (type == NoteType.BALLOON || type == NoteType.KUSUDAMA) {
                             openRolls[emitClock]?.let { prev -> if (prev.endTimeMs < 0) prev.endTimeMs = c.noteTime() }
                             val list = balloonListFor(branchTarget)
@@ -368,9 +385,11 @@ object TjaParser {
             runEmbeddedUpTo(chars.length - 1)
             for (ci in idxs) {
                 val c = clocks[ci]
-                c.measureStartMs += c.measureDur()
+                c.measureStartMs += c.measureDur() * c.measureFraction
+                c.measureStartScroll += c.measureScrollDur() * c.measureFraction
                 c.charIdx = 0
                 c.charCount = 1
+                c.measureFraction = 1.0
             }
             // A command immediately before the comma belongs to the next cursor.
             runEmbeddedUpTo(chars.length)
@@ -407,8 +426,11 @@ object TjaParser {
 
         fun finishCourse() {
             if (!inCourse) return
+            if (inBranchBlock && branchSegs.isNotEmpty()) endBranch()
             val t = curTime()
-            for ((_, n) in openRolls) if (n.endTimeMs < 0) n.endTimeMs = maxOf(n.timeMs, t)
+            for ((clockIndex, n) in openRolls) if (n.endTimeMs < 0) {
+                n.endTimeMs = maxOf(n.timeMs, clocks[clockIndex].noteTime())
+            }
             if (gogoOpen >= 0) { gogo[gogoOpen].end = t; gogoOpen = -1 }
             if (suddenOpen) { sudden.lastOrNull()?.end = t; suddenOpen = false }
             if (jpOpen) { jp.lastOrNull()?.end = t; jpOpen = false }
@@ -418,9 +440,24 @@ object TjaParser {
             val shift = -offsetMs
 
             fun conv(rn: RawNote) = TjaNote(
-                rn.timeMs + shift, rn.type, rn.balloonHits,
-                (if (rn.endTimeMs < 0) rn.timeMs else rn.endTimeMs) + shift,
-                rn.measure, rn.branch, rn.scroll, rn.sudden, rn.jp, rn.hb, rn.bpm
+                timeMs = rn.timeMs + shift,
+                type = rn.type,
+                balloonHits = rn.balloonHits,
+                endTimeMs = (if (rn.endTimeMs < 0) rn.timeMs else rn.endTimeMs) + shift,
+                measureIndex = rn.measure,
+                branch = rn.branch,
+                scroll = rn.scroll,
+                sudden = rn.sudden,
+                jp = rn.jp,
+                hb = rn.hb,
+                bpm = rn.bpm,
+                scrollY = rn.scrollY,
+                scrollMode = rn.scrollMode,
+                scrollPosition = rn.scrollPosition,
+                suddenShowMs = rn.suddenShowMs,
+                suddenMoveMs = rn.suddenMoveMs,
+                gogo = rn.gogo,
+                id = rn.id
             )
             val commonNotes = common.notes.sortedBy { it.timeMs }.map { conv(it) }
             val branchSegments: List<List<List<TjaNote>>> = branchSegs.map { arr ->
@@ -448,7 +485,9 @@ object TjaParser {
                 gogoRanges = gogo.map { it.start + shift to (if (it.end < 0) t else it.end) + shift },
                 jpRanges = jp.map { it.start + shift to (if (it.end < 0) t else it.end) + shift },
                 hbRanges = hb.map { it.start + shift to (if (it.end < 0) t else it.end) + shift },
-                sectionTimes = sectionTimes.map { it + shift }
+                sectionTimes = sectionTimes.map { it + shift },
+                jposScrolls = jposScrolls.map { it.copy(timeMs = it.timeMs + shift) },
+                chartEndTimeMs = t + shift
             ))
             inCourse = false
         }
@@ -505,7 +544,10 @@ object TjaParser {
                     }
                     "END" -> { if (noteBuffer.isNotEmpty()) flushMeasure(); finishCourse() }
                     "SECTION" -> if (inCourse) { if (noteBuffer.isNotEmpty()) flushMeasure(); sectionTimes.add(curTime()) }
-                    "COURSE" -> selectCourse(arg)
+                    "COURSE" -> {
+                        if (inCourse) { if (noteBuffer.isNotEmpty()) flushMeasure(); finishCourse() }
+                        selectCourse(arg)
+                    }
                     "LEVEL" -> firstNumber(arg)?.toInt()?.let { level = it }
                     "SCOREMODE" -> firstNumber(arg)?.toInt()?.let(::setScoreMode)
                     "SCOREINIT" -> firstInt(arg)?.let(::setScoreInit)
@@ -537,7 +579,10 @@ object TjaParser {
                     "OFFSET" -> offsetMs = (firstNumber(value) ?: 0.0) * 1000.0
                     "DEMOSTART" -> demoStart = (firstNumber(value) ?: 0.0) * 1000.0
                     "GENRE" -> genre = value
-                    "COURSE" -> selectCourse(value)
+                    "COURSE" -> {
+                        if (inCourse) { if (noteBuffer.isNotEmpty()) flushMeasure(); finishCourse() }
+                        selectCourse(value)
+                    }
                     "LEVEL" -> firstNumber(value)?.toInt()?.let { level = it }
                     "SCOREMODE" -> firstNumber(value)?.toInt()?.let(::setScoreMode)
                     "SCOREINIT" -> firstInt(value)?.let(::setScoreInit)
@@ -589,28 +634,52 @@ object TjaParser {
         value.replace('\u3000', ' ').trim()
 
     /** TJA values may carry trailing mode text or complex-scroll suffixes. */
-    private fun firstNumber(value: String): Double? {
+    private fun firstNumber(value: String): Double? = NUMBER_REGEX.find(value)?.value?.toDoubleOrNull()
+
+    private fun allNumbers(value: String): List<Double> = NUMBER_REGEX.findAll(value)
+        .mapNotNull { it.value.toDoubleOrNull() }
+        .toList()
+
+    private fun complexNumber(value: String): Pair<Double, Double> {
         val token = normalizeWhitespace(value).split(Regex("\\s+"))
-            .firstOrNull { it.isNotEmpty() } ?: return null
-        return token.substringBefore('i').substringBefore('+').toDoubleOrNull()
+            .firstOrNull { it.isNotEmpty() } ?: return Double.NaN to Double.NaN
+        if (!token.contains('i', true)) return (firstNumber(token) ?: Double.NaN) to 0.0
+        val body = token.replace("i", "", ignoreCase = true)
+        var split = -1
+        for (i in 1 until body.length) {
+            if (body[i] == '+' || body[i] == '-') { split = i; break }
+        }
+        if (split < 0) return 0.0 to (body.toDoubleOrNull() ?: Double.NaN)
+        val real = body.substring(0, split).toDoubleOrNull() ?: Double.NaN
+        val imaginary = body.substring(split).toDoubleOrNull() ?: Double.NaN
+        return real to imaginary
     }
 
     private fun looksLikeMeasure(line: String): Boolean {
         val t = normalizeWhitespace(line)
         if (t.isEmpty() || t.contains(':')) return false
-        return t.all { it.uppercaseChar() in "0123456789ABCDEFGHKW#," || it.isWhitespace() }
+        return t.all { it.uppercaseChar() in "0123456789ABCDEFGHIJKW#," || it.isWhitespace() }
     }
 
     private fun noteTypeFor(ch: Char): NoteType? = when (ch) {
         '1' -> NoteType.DON
         '2' -> NoteType.KAT
-        '3', 'A', 'C' -> NoteType.DON_BIG
-        '4', 'B', 'D' -> NoteType.KAT_BIG
-        '5', 'E' -> NoteType.ROLL
-        '6', 'F' -> NoteType.ROLL_BIG
-        '7', 'G' -> NoteType.BALLOON
-        '9', 'H' -> NoteType.KUSUDAMA
-        'K', 'W' -> NoteType.ADLIB
+        '3' -> NoteType.DON_BIG
+        '4' -> NoteType.KAT_BIG
+        '5' -> NoteType.ROLL
+        '6' -> NoteType.ROLL_BIG
+        '7' -> NoteType.BALLOON
+        '9' -> NoteType.KUSUDAMA
+        'A' -> NoteType.DON_HAND
+        'B' -> NoteType.KAT_HAND
+        'C' -> NoteType.MINE
+        'D' -> NoteType.FUSE_ROLL
+        'F', 'K', 'W' -> NoteType.ADLIB
+        'G' -> NoteType.KADON
+        'H' -> NoteType.ROLL_CLAP
+        'I' -> NoteType.ROLL_KAT
         else -> null // '0', unknown chars → treated as gap
     }
+
+    private val NUMBER_REGEX = Regex("[-+]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][-+]?\\d+)?")
 }
