@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.TJAPocket" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="android:windowBackground">#070D17</item>
+        <item name="android:statusBarColor">#070D17</item>
+        <item name="android:navigationBarColor">#070D17</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorAccent">#67CDD3</item>
+    </style>
+</resources>
