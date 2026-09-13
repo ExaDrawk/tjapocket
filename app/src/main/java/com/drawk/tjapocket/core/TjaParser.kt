@@ -469,7 +469,9 @@ object TjaParser {
             val barsOut = ArrayList(common.bars)
             for (arr in branchSegs) for (s in arr) if (s != null) barsOut.addAll(s.bars)
             barsOut.sortBy { it.timeMs }
-            val barsShifted = barsOut.map { TjaBar(it.timeMs + shift, it.visible, it.branch) }
+            val barsShifted = barsOut.map {
+                it.copy(timeMs = it.timeMs + shift)
+            }
 
             val hasBranch = branchSegs.isEmpty().not()
             val points = branchPoints.map { bp -> bp.copy(timeMs = bp.timeMs + shift) }
@@ -495,7 +497,11 @@ object TjaParser {
         fun startBranch(arg: String) {
             val parts = normalizeWhitespace(arg).split(Regex("[,\\s]+"))
             val rawCond = parts.firstOrNull()?.lowercase() ?: "p"
-            condType = rawCond.removePrefix("l").ifEmpty { "p" }
+            condType = when (rawCond.removePrefix("l").ifEmpty { "p" }) {
+                "pp" -> "c"  // percent-perfect is the practical equivalent in this engine
+                "rb" -> "b"  // balloon-hit branch condition
+                else -> rawCond.removePrefix("l").ifEmpty { "p" }
+            }
             condLess = rawCond.startsWith("l") || parts.getOrNull(3)?.equals("l", true) == true
             condN = parts.getOrNull(1)?.toDoubleOrNull()?.toInt() ?: 0
             condE = parts.getOrNull(2)?.toDoubleOrNull()?.toInt() ?: 0
