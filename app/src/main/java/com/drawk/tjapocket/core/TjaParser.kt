@@ -159,6 +159,7 @@ object TjaParser {
          var measureIdx = 0
          var nextNoteId = 1
          val jposScrolls = ArrayList<JPosScroll>()
+         var closeBranch: (() -> Unit)? = null
 
         fun resetCourseState(bpmVal: Double) {
             clocks = arrayOf(Clock(bpmVal, 1f), Clock(bpmVal, 1f), Clock(bpmVal, 1f))
@@ -426,7 +427,7 @@ object TjaParser {
 
         fun finishCourse() {
             if (!inCourse) return
-            if (inBranchBlock && branchSegs.isNotEmpty()) endBranch()
+            if (inBranchBlock && branchSegs.isNotEmpty()) closeBranch?.invoke()
             val t = curTime()
             for ((clockIndex, n) in openRolls) if (n.endTimeMs < 0) {
                 n.endTimeMs = maxOf(n.timeMs, clocks[clockIndex].noteTime())
@@ -521,6 +522,7 @@ object TjaParser {
                 segEndTimes.add(endClock.noteTime())
             }
         }
+        closeBranch = ::endBranch
 
         var lastCommandBpmFallback = 0.0
 
