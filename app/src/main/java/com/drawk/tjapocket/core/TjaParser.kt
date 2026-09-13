@@ -36,22 +36,42 @@ object TjaParser {
         var num = 4; var den = 4
         var measureStartMs = 0.0
         var delayMs = 0.0
+        var measureStartScroll = 0.0
+        var delayScroll = 0.0
+        var measureFraction = 1.0
         var charIdx = 0; var charCount = 1
         var barVisible = true
+        var scrollY = 0.0f
+        var scrollMode = ScrollMode.NORMAL
+        var gogo = false
+        var suddenShowMs = Double.POSITIVE_INFINITY
+        var suddenMoveMs = Double.POSITIVE_INFINITY
         fun measureDur(): Double = 4.0 * num / den * 60000.0 / bpm
-        fun noteTime(): Double = measureStartMs + delayMs + (charIdx.toDouble() / charCount) * measureDur()
+        fun noteTime(): Double = measureStartMs + delayMs +
+            (charIdx.toDouble() / charCount) * measureDur() * measureFraction
+        /** OpenTaiko's BM/HB cursor: sixteen units per 4/4 measure. */
+        fun measureScrollDur(): Double = 16.0 * num / den
+        fun scrollPosition(): Double = measureStartScroll + delayScroll +
+            (charIdx.toDouble() / charCount) * measureScrollDur() * measureFraction
         fun fraction(): Double = charIdx.toDouble() / charCount
         fun copy(): Clock {
             val c = Clock(bpm, scroll)
             c.num = num; c.den = den; c.measureStartMs = measureStartMs; c.delayMs = delayMs
+            c.measureStartScroll = measureStartScroll; c.delayScroll = delayScroll
+            c.measureFraction = measureFraction
             c.charIdx = charIdx; c.charCount = charCount; c.barVisible = barVisible
+            c.scrollY = scrollY; c.scrollMode = scrollMode; c.gogo = gogo
+            c.suddenShowMs = suddenShowMs; c.suddenMoveMs = suddenMoveMs
             return c
         }
     }
 
     private class RawNote(val type: NoteType, var timeMs: Double, val branch: Int, val measure: Int) {
         var balloonHits = 5; var endTimeMs = -1.0; var scroll = 1.0f
-        var sudden = false; var hb = false; var jp = false; var bpm = 120.0
+        var scrollY = 0.0f; var scrollMode = ScrollMode.NORMAL; var scrollPosition = 0.0
+        var sudden = false; var jp = false; var hb = false; var bpm = 120.0
+        var suddenShowMs = Double.POSITIVE_INFINITY; var suddenMoveMs = Double.POSITIVE_INFINITY
+        var gogo = false; var id = 0
     }
 
     private class Seg {
@@ -134,9 +154,11 @@ object TjaParser {
         var jp = ArrayList<Range>(); var hb = ArrayList<Range>()
         var sectionTimes = ArrayList<Double>()
         var gogoOpen = -1; var suddenOpen = false; var jpOpen = false; var hbOpen = false
-        var hbMode = false
-        var openRolls = HashMap<Int, RawNote>()
-        var measureIdx = 0
+         var hbMode = false
+         var openRolls = HashMap<Int, RawNote>()
+         var measureIdx = 0
+         var nextNoteId = 1
+         val jposScrolls = ArrayList<JPosScroll>()
 
         fun resetCourseState(bpmVal: Double) {
             clocks = arrayOf(Clock(bpmVal, 1f), Clock(bpmVal, 1f), Clock(bpmVal, 1f))
@@ -146,14 +168,20 @@ object TjaParser {
             gogo = ArrayList(); sudden = ArrayList(); jp = ArrayList(); hb = ArrayList()
             sectionTimes = ArrayList()
             gogoOpen = -1; suddenOpen = false; jpOpen = false; hbOpen = false
-            hbMode = false
-            openRolls = HashMap(); measureIdx = 0
+             hbMode = false
+             openRolls = HashMap(); measureIdx = 0; nextNoteId = 1
+             jposScrolls.clear()
         }
         resetCourseState(bpm)
 
         fun curTime(): Double {
             val idx = if (branchTarget in 0..2) branchTarget else 0
             return clocks[idx].noteTime()
+        }
+
+        fun curScrollPosition(): Double {
+            val idx = if (branchTarget in 0..2) branchTarget else 0
+            return clocks[idx].scrollPosition()
         }
 
         fun clockIdxs(): IntArray = if (branchTarget < 0) intArrayOf(0, 1, 2) else intArrayOf(branchTarget)
@@ -166,7 +194,10 @@ object TjaParser {
 
         fun rebaseAtCursor(c: Clock) {
             val remaining = (c.charCount - c.charIdx).coerceAtLeast(1)
-            c.measureStartMs += c.fraction() * c.measureDur()
+            val fraction = c.fraction()
+            c.measureStartMs += fraction * c.measureDur() * c.measureFraction
+            c.measureStartScroll += fraction * c.measureScrollDur() * c.measureFraction
+            c.measureFraction *= (1.0 - fraction).coerceAtLeast(0.0)
             c.charIdx = 0
             c.charCount = remaining
         }
@@ -195,32 +226,72 @@ object TjaParser {
                     }
                 }
                 "SCROLL" -> {
-                    val v = firstNumber(arg)
-                    if (v != null && v.isFinite()) for (i in idxs) clocks[i].scroll = v.toFloat()
+                    val (x, y) = complexNumber(arg)
+                    if (x.isFinite() && y.isFinite()) for (i in idxs) {
+                        clocks[i].scroll = x.toFloat()
+                        clocks[i].scrollY = y.toFloat()
+                    }
                 }
                 "DELAY" -> {
                     val v = firstNumber(arg)
-                    if (v != null && v.isFinite()) for (i in idxs) clocks[i].delayMs += v * 1000.0
+                    if (v != null && v.isFinite()) for (i in idxs) {
+                        clocks[i].delayMs += v * 1000.0
+                        clocks[i].delayScroll += v * 1000.0 * clocks[i].bpm / 15000.0
+                    }
                 }
-                "GOGOSTART" -> { gogoOpen = gogo.size; gogo.add(Range(curTime(), -1.0)) }
-                "GOGOEND" -> { if (gogoOpen >= 0) { gogo[gogoOpen].end = curTime(); gogoOpen = -1 } }
+                "GOGOSTART" -> {
+                    for (i in idxs) clocks[i].gogo = true
+                    gogoOpen = gogo.size; gogo.add(Range(curTime(), -1.0))
+                }
+                "GOGOEND" -> {
+                    for (i in idxs) clocks[i].gogo = false
+                    if (gogoOpen >= 0) { gogo[gogoOpen].end = curTime(); gogoOpen = -1 }
+                }
                 "BARLINE", "BARLINEON" -> for (i in idxs) clocks[i].barVisible = true
                 "BARLINEOFF" -> for (i in idxs) clocks[i].barVisible = false
-                "SUDDEN" -> { suddenOpen = true; sudden.add(Range(curTime(), -1.0)) }
-                "JPOSSCROLL" -> { jpOpen = true; jp.add(Range(curTime(), -1.0)) }
-                "NMSCROLL", "BMSCROLL" -> {
-                    hbMode = false
+                "SUDDEN" -> {
+                    val values = allNumbers(arg)
+                    if (values.size >= 2) for (i in idxs) {
+                        clocks[i].suddenShowMs = values[0] * 1000.0
+                        clocks[i].suddenMoveMs = values[1] * 1000.0
+                    }
+                    suddenOpen = true; sudden.add(Range(curTime(), -1.0))
+                }
+                "JPOSSCROLL" -> {
+                    val parts = normalizeWhitespace(arg).split(Regex("\\s+"))
+                    val duration = parts.getOrNull(0)?.toDoubleOrNull()
+                    val (dx, dy) = complexNumber(parts.getOrNull(1) ?: "")
+                    val direction = parts.getOrNull(2)?.toIntOrNull() ?: 0
+                    if (duration != null && duration.isFinite() && dx.isFinite() && dy.isFinite()) {
+                        val sign = if (direction == 0) -1.0 else 1.0
+                        jposScrolls.add(JPosScroll(
+                            timeMs = curTime(), moveDurationMs = duration.coerceAtLeast(0.0) * 1000.0,
+                            deltaX = (dx * sign).toFloat(), deltaY = (dy * sign).toFloat(), direction = direction
+                        ))
+                    }
+                }
+                "NMSCROLL" -> {
+                    for (i in idxs) clocks[i].scrollMode = ScrollMode.NORMAL
+                    if (hbOpen) { hb.last().end = curTime(); hbOpen = false }
+                }
+                "BMSCROLL" -> {
+                    for (i in idxs) clocks[i].scrollMode = ScrollMode.BM
                     if (hbOpen) { hb.last().end = curTime(); hbOpen = false }
                 }
                 "HBSCROLL" -> {
+                    for (i in idxs) clocks[i].scrollMode = ScrollMode.HB
                     hbMode = true
                     if (!hbOpen) { hbOpen = true; hb.add(Range(curTime(), -1.0)) }
                 }
                 "NORM" -> {
                     if (suddenOpen) { sudden.last().end = curTime(); suddenOpen = false }
-                    if (jpOpen) { jp.last().end = curTime(); jpOpen = false }
                     if (hbOpen) { hb.last().end = curTime(); hbOpen = false }
                     hbMode = false
+                    for (i in idxs) {
+                        clocks[i].scrollMode = ScrollMode.NORMAL
+                        clocks[i].suddenShowMs = Double.POSITIVE_INFINITY
+                        clocks[i].suddenMoveMs = Double.POSITIVE_INFINITY
+                    }
                 }
             }
         }
