@@ -47,6 +47,7 @@ import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.round
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
@@ -123,14 +124,24 @@ class GameView(
     private val drumLayoutP1: DrumLayout = drumLayout.copy(cx = VW * 0.25f)
     private val drumLayoutP2: DrumLayout = drumLayout.copy(cx = VW * 0.75f)
 
+    // Draw-path snapshot of user settings: SharedPreferences reads are a
+    // binder/file round-trip and the render loop would issue them per frame.
+    private val scrollSpeedF = prefs.scrollSpeed
+    private val playbackSpeedF = prefs.playbackSpeed
+    private val autoPlayEnabled = prefs.autoPlay
+    private val showJudgeCountsF = prefs.showJudgeCounts
+    private val showTouchAreasF = prefs.showTouchAreas
+    private val motionPref = prefs.drumMotion
+    private val particlesPref = prefs.drumParticles
+
     /** User settings win over the skin config; empty pref = follow the skin/default. */
     private val effectiveMotion: String
-        get() = when (prefs.drumMotion) {
-            "flash", "bounce", "none" -> prefs.drumMotion
+        get() = when (motionPref) {
+            "flash", "bounce", "none" -> motionPref
             else -> drumLayout.motion
         }
     private val effectiveParticleCount: Int
-        get() = when (prefs.drumParticles) {
+        get() = when (particlesPref) {
             "none" -> 0
             "few" -> 6
             "normal" -> 12
@@ -147,7 +158,7 @@ class GameView(
     private var replayIndex = 0
     private val recordedReplay = ArrayList<ReplayEvent>()
     private val recordsReplay: Boolean
-        get() = replay == null && !practiceMode && !prefs.autoPlay
+        get() = replay == null && !practiceMode && !autoPlayEnabled
 
     // fx state
     private var judgeFx: Judge? = null
@@ -173,6 +184,58 @@ class GameView(
         textAlign = Paint.Align.CENTER
     }
     private val rect = RectF()
+    // Draw-path scratch objects and cached shaders; the view is UI-thread bound,
+    // so reuse here keeps the frame loop allocation-free.
+    private val bgPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val scratchRectF = RectF()
+    private var cachedBackgroundGradient: LinearGradient? = null
+    private var drumGradientKey = 0L
+    private var drumGradient: RadialGradient? = null
+    private var bottomDrumGradientKey = 0L
+    private var bottomDrumGradient: RadialGradient? = null
+
+    /** Formats only when the value changed; the frame loop calls these every frame. */
+    private class MemoString(private val format: (Int) -> String) {
+        private var last = Int.MIN_VALUE
+        private var text = format(Int.MIN_VALUE)
+        fun of(value: Int): String {
+            if (value != last) { last = value; text = format(value) }
+            return text
+        }
+    }
+
+    /** Caches fitText trimming per text/width/size so measureText stays off the frame loop. */
+    private class MemoFit {
+        private var lastValue = ""
+        private var lastMax = Float.NaN
+        private var lastSize = Float.NaN
+        private var text = ""
+        fun of(value: String, maxWidth: Float, size: Float, compute: () -> String): String {
+            if (value != lastValue || maxWidth != lastMax || size != lastSize) {
+                lastValue = value; lastMax = maxWidth; lastSize = size
+                text = compute()
+            }
+            return text
+        }
+    }
+
+    private val scoreMemo = MemoString { "%7d".format(it.coerceAtLeast(0)) }
+    private val scoreFallbackMemo = MemoString { "%07d".format(it) }
+    private val gaugeMemo = MemoString { it.toString() + "%" }
+    private val comboTextMemo = MemoString { it.coerceAtLeast(1).toString() }
+    private val comboRevMemo = MemoString { it.coerceAtLeast(1).toString().reversed() }
+    private val judgeCountMemos = Array(4) { MemoString(Int::toString) }
+    private val towerFloorMemo = MemoString { it.toString() + "F" }
+    private val towerLivesMemo = MemoString { "×" + it.toString() }
+    private val titleFitMemo = MemoFit()
+    private val lyricFitMemo = MemoFit()
+    private val scratchRect = Rect()
+
+    private fun backgroundGradient(): LinearGradient {
+        cachedBackgroundGradient?.let { return it }
+        return LinearGradient(0f, 0f, 0f, VH, BG_TOP, BG_BOTTOM, Shader.TileMode.CLAMP)
+            .also { cachedBackgroundGradient = it }
+    }
     private val path = Path()
 
     private val skinResolution: SkinPoint = skin?.config?.resolution ?: SkinPoint(VW, VH)
@@ -251,6 +314,15 @@ class GameView(
         requestFocus()
         audio.pause()
         engine.start()
+        // Decode every gameplay sprite before the first frame so a first-draw
+        // decode never stalls the render loop mid-song.
+        skin?.preloadGameplay()
+        skin?.let { activeSkin ->
+            listOfNotNull(
+                drumLayout.image, drumLayout.faceImage,
+                drumLayout.donFlashImage, drumLayout.kaFlashImage
+            ).forEach { runCatching { activeSkin.bitmap(it) } }
+        }
         paused = false
         updateContentDescription()
         resultSent = false
@@ -382,7 +454,12 @@ class GameView(
         }
         val holder = holder
         if (!holder.surface.isValid) { scheduleFrame(); return }
-        val c = try { holder.lockCanvas() } catch (e: Exception) { null }
+        // Hardware canvas moves rasterization to the GPU; software canvas stays
+        // as the pre-API-29 fallback.
+        val c = try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) holder.lockHardwareCanvas()
+            else holder.lockCanvas()
+        } catch (e: Exception) { null }
         if (c != null) {
             try {
                 c.drawColor(Color.BLACK)
@@ -424,7 +501,7 @@ class GameView(
         drawJudgeFx(c, t)
         drawCombo(c)
         drawBranch(c)
-        if (prefs.autoPlay) drawAuto(c)
+        if (autoPlayEnabled) drawAuto(c)
         drawTowerColumn(c)
         drawDanCurtain(c, t)
 
@@ -483,7 +560,7 @@ class GameView(
         pText.textAlign = Paint.Align.LEFT
         pText.textSize = 30f
         pText.color = Color.WHITE
-        c.drawText("${floor}F", x1 + 12f, yTop + 24f, pText)
+        c.drawText(towerFloorMemo.of(floor), x1 + 12f, yTop + 24f, pText)
 
         val artPath = activeSkin?.config?.value("TjaPocket_Tower_Image")?.ifEmpty { null }
             ?: course.towerType?.let { type -> "5_Game/Tower/$type.png" }
@@ -516,7 +593,7 @@ class GameView(
             pText.textAlign = Paint.Align.LEFT
             pText.textSize = 26f
             pText.color = Color.WHITE
-            c.drawText("×$livesNow", x0 + 14f + dots * (dotR * 2f + 6f), startY + 9f, pText)
+            c.drawText(towerLivesMemo.of(livesNow), x0 + 14f + dots * (dotR * 2f + 6f), startY + 9f, pText)
         }
 
         val type = course.towerType
@@ -602,7 +679,8 @@ class GameView(
                 )
                 val floorArt = "5_Game/Tower/Floor$towerFloor.png"
                 if (activeSkin.bitmap(floorArt) != null) {
-                    activeSkin.draw(c, floorArt, RectF(0f, 0f, skinResolution.x, skinResolution.y))
+                    scratchRectF.set(0f, 0f, skinResolution.x, skinResolution.y)
+                    activeSkin.draw(c, floorArt, scratchRectF)
                     return
                 }
             }
@@ -614,23 +692,23 @@ class GameView(
             val th = pattern.height * scale
             if (tw < 1f || th < 1f) return
             val drift = -((t / 1000.0 * 24.0) % tw).toFloat()
-            val paint = Paint(Paint.FILTER_BITMAP_FLAG)
             var y = 0f
             while (y < skinResolution.y) {
                 var x = drift
                 while (x < skinResolution.x) {
-                    c.drawBitmap(pattern, null, RectF(x, y, x + tw, y + th), paint)
+                    scratchRectF.set(x, y, x + tw, y + th)
+                    c.drawBitmap(pattern, null, scratchRectF, bgPaint)
                     x += tw
                 }
                 y += th
             }
             if (towerFloor > 0) {
-                paint.color = UiTheme.alpha(towerFloorTint(towerFloor), 42)
-                c.drawRect(0f, 0f, skinResolution.x, skinResolution.y, paint)
+                bgPaint.color = UiTheme.alpha(towerFloorTint(towerFloor), 42)
+                c.drawRect(0f, 0f, skinResolution.x, skinResolution.y, bgPaint)
             }
             return
         }
-        p.shader = LinearGradient(0f, 0f, 0f, VH, BG_TOP, BG_BOTTOM, Shader.TileMode.CLAMP)
+        p.shader = backgroundGradient()
         c.drawRect(0f, 0f, VW, VH, p)
         p.shader = null
         // Quiet drafting-grid marks make the empty field feel intentional without
@@ -775,7 +853,7 @@ class GameView(
         } else {
             (targetTimeMs - referenceTimeMs) * safeBpm / 240000.0
         }
-        return (n4Beats * effectiveScroll * prefs.scrollSpeed * prefs.playbackSpeed * scrollIntervalX()).toFloat()
+        return (n4Beats * effectiveScroll * scrollSpeedF * playbackSpeedF * scrollIntervalX()).toFloat()
     }
 
     /** OpenTaiko's GetNoteY input. BM scroll intentionally has no vertical motion. */
@@ -796,7 +874,7 @@ class GameView(
         } else {
             (targetTimeMs - t) * safeBpm / 240000.0
         }
-        return (n4Beats * scrollY * prefs.scrollSpeed * prefs.playbackSpeed * scrollIntervalY()).toFloat()
+        return (n4Beats * scrollY * scrollSpeedF * playbackSpeedF * scrollIntervalY()).toFloat()
     }
 
     private fun noteX(n: TjaNote, t: Double): Float =
@@ -1140,15 +1218,21 @@ class GameView(
         c.drawCircle(x, y, r + 11f, p)
         p.color = if (hitKat) UiTheme.Gold else UiTheme.Surface
         c.drawCircle(x, y, r, p)
-        p.shader = RadialGradient(x - r * 0.28f, y - r * 0.35f, r * 1.2f,
-            UiTheme.alpha(UiTheme.Ink, 100), UiTheme.SurfaceStrong, Shader.TileMode.CLAMP)
+        val gradKey = (x.toRawBits().toLong() shl 32) or (y.toRawBits().toLong() and 0xFFFFFFFFL)
+        if (gradKey != drumGradientKey) {
+            drumGradientKey = gradKey
+            drumGradient = RadialGradient(x - r * 0.28f, y - r * 0.35f, r * 1.2f,
+                UiTheme.alpha(UiTheme.Ink, 100), UiTheme.SurfaceStrong, Shader.TileMode.CLAMP)
+        }
+        p.shader = drumGradient
         c.drawCircle(x, y, r - 12f, p)
         p.shader = null
         pStroke.strokeWidth = 8f
         pStroke.color = if (hitDon) UiTheme.Vermilion else UiTheme.CyanDeep
-        c.drawArc(RectF(x - r + 12f, y - r + 12f, x + r - 12f, y + r - 12f), 205f, 130f, false, pStroke)
+        scratchRectF.set(x - r + 12f, y - r + 12f, x + r - 12f, y + r - 12f)
+        c.drawArc(scratchRectF, 205f, 130f, false, pStroke)
         pStroke.color = if (hitKat) UiTheme.Gold else UiTheme.Cyan
-        c.drawArc(RectF(x - r + 12f, y - r + 12f, x + r - 12f, y + r - 12f), 25f, 130f, false, pStroke)
+        c.drawArc(scratchRectF, 25f, 130f, false, pStroke)
         pStroke.strokeWidth = 3f
         pStroke.color = UiTheme.alpha(UiTheme.Ink, 110)
         c.drawLine(x - r * 0.58f, y - r * 0.20f, x + r * 0.58f, y + r * 0.20f, pStroke)
@@ -1226,8 +1310,15 @@ class GameView(
         c.drawCircle(x, y, r + 10f, p)
         p.color = if (hitKat) UiTheme.Gold else UiTheme.Vermilion
         c.drawCircle(x, y, r, p)
-        p.shader = RadialGradient(x - r * 0.26f, y - r * 0.32f, r * 1.15f,
-            UiTheme.alpha(Color.WHITE, 60), UiTheme.alpha(UiTheme.VermilionDeep, 40), Shader.TileMode.CLAMP)
+        // The bounce factor only moves while a hit flash decays; cache the shader
+        // by its geometry so idle frames never rebuild it.
+        val gradKey = (x.toRawBits().toLong() * 31 + y.toRawBits()) * 31 + r.roundToInt()
+        if (gradKey != bottomDrumGradientKey) {
+            bottomDrumGradientKey = gradKey
+            bottomDrumGradient = RadialGradient(x - r * 0.26f, y - r * 0.32f, r * 1.15f,
+                UiTheme.alpha(Color.WHITE, 60), UiTheme.alpha(UiTheme.VermilionDeep, 40), Shader.TileMode.CLAMP)
+        }
+        p.shader = bottomDrumGradient
         c.drawCircle(x, y, r, p)
         p.shader = null
         val faceR = layout.faceR * bounce
@@ -1257,7 +1348,7 @@ class GameView(
     }
 
     private fun drawInputLegend(c: Canvas) {
-        if (!prefs.showTouchAreas) return
+        if (!showTouchAreasF) return
         // The zones are the exact rule used by handleTap(): the bottom drum's face
         // is DON, every other point of the SurfaceView is the KA rim.
         p.color = UiTheme.alpha(UiTheme.Vermilion, 40)
@@ -1615,7 +1706,7 @@ class GameView(
         pText.textAlign = Paint.Align.RIGHT
         pText.textSize = 22f
         pText.color = UiTheme.Ink
-        c.drawText("${viewEngine.gauge.toInt()}%", x + 58f + w - 12f, y - 5f, pText)
+        c.drawText(gaugeMemo.of(viewEngine.gauge.toInt()), x + 58f + w - 12f, y - 5f, pText)
         pText.textAlign = Paint.Align.CENTER
     }
 
@@ -1674,7 +1765,7 @@ class GameView(
 
     /** 良 / 可 / 不可 / 連打 counters (user-facing feature). */
     private fun drawJudgeCounts(c: Canvas) {
-        if (!prefs.showJudgeCounts) return
+        if (!showJudgeCountsF) return
         if (skin != null) {
             if (drawOpenTaikoJudgeMeter(c, skin!!)) return
         }
@@ -1700,7 +1791,7 @@ class GameView(
             pText.textAlign = Paint.Align.RIGHT
             pText.textSize = 25f
             pText.color = UiTheme.Ink
-            c.drawText(row.third.toString(), left + w - 14f, y + 47f, pText)
+            c.drawText(judgeCountMemos[i].of(row.third), left + w - 14f, y + 47f, pText)
         }
         pText.textAlign = Paint.Align.CENTER
     }
@@ -1788,11 +1879,13 @@ class GameView(
         fun drawDigit(digit: Int, x: Float, y: Float): Boolean {
             val sourceLeft = (digit * cellWidth).toInt()
             val sourceRight = ((digit + 1) * cellWidth).toInt().coerceAtMost(image.width)
+            scratchRectF.set(x, y, x + cellWidth, y + cellHeight)
+            scratchRect.set(sourceLeft, sourceTop.toInt(), sourceRight, (sourceTop + cellHeight).toInt())
             return sourceRight > sourceLeft && activeSkin.draw(
                 c,
                 OpenTaikoAsset.RESULT_NUMBER,
-                RectF(x, y, x + cellWidth, y + cellHeight),
-                Rect(sourceLeft, sourceTop.toInt(), sourceRight, (sourceTop + cellHeight).toInt())
+                scratchRectF,
+                scratchRect
             )
         }
 
@@ -1815,22 +1908,24 @@ class GameView(
         val padding = activeSkin.config.decimal("Game_Score_Padding", size.x)
         val sourceCellWidth = image.width / 10f
         var drawn = false
-        "%7d".format(viewEngine.score.coerceAtLeast(0)).forEachIndexed { index, character ->
+        scoreMemo.of(viewEngine.score).forEachIndexed { index, character ->
             if (character in '0'..'9') {
                 val digit = character - '0'
                 val sourceLeft = (digit * sourceCellWidth).toInt()
                 val sourceRight = ((digit + 1) * sourceCellWidth).toInt().coerceAtMost(image.width)
                 if (sourceRight > sourceLeft) {
+                    scratchRectF.set(
+                        origin.x + index * padding,
+                        origin.y - size.y,
+                        origin.x + index * padding + size.x,
+                        origin.y
+                    )
+                    scratchRect.set(sourceLeft, 0, sourceRight, image.height)
                     drawn = activeSkin.draw(
                         c,
                         OpenTaikoAsset.TAIKO_SCORE,
-                        RectF(
-                            origin.x + index * padding,
-                            origin.y - size.y,
-                            origin.x + index * padding + size.x,
-                            origin.y
-                        ),
-                        Rect(sourceLeft, 0, sourceRight, image.height)
+                        scratchRectF,
+                        scratchRect
                     ) || drawn
                 }
             }
@@ -1848,7 +1943,7 @@ class GameView(
         c.drawText("SCORE", VW - 150f, 34f, pText)
         pText.textSize = 46f
         pText.color = UiTheme.Ink
-        c.drawText("%07d".format(viewEngine.score), VW - 150f, 78f, pText)
+        c.drawText(scoreFallbackMemo.of(viewEngine.score), VW - 150f, 78f, pText)
         pText.textAlign = Paint.Align.CENTER
         // pause button
         val bx = VW - 70f
@@ -1871,7 +1966,7 @@ class GameView(
             pText.textAlign = Paint.Align.RIGHT
             pText.textSize = titleSize
             pText.color = Color.WHITE
-            c.drawText(fitText(song.title, maxWidth, pText), titleX, titleY, pText)
+            c.drawText(titleFitMemo.of(song.title, maxWidth, titleSize) { fitText(song.title, maxWidth, pText) }, titleX, titleY, pText)
             val genre = song.genre?.takeIf { it.isNotBlank() }
             if (genre != null) {
                 pText.textAlign = Paint.Align.CENTER
@@ -1906,7 +2001,7 @@ class GameView(
         val lastT = maxOf(
             1.0,
             course.chartEndTimeMs,
-            viewEngine.activeNotes.maxOfOrNull { maxOf(it.timeMs, it.endTimeMs) } ?: 0.0,
+            viewEngine.activeChartEndMs,
         )
         val prog = (t / maxOf(1.0, lastT)).coerceIn(0.0, 1.0)
         rect.set(590f, VH - 34f, VW - 500f, VH - 22f)
@@ -1930,7 +2025,7 @@ class GameView(
         pText.textAlign = Paint.Align.CENTER
         pText.textSize = size.coerceAtLeast(1f)
         pText.color = Color.WHITE
-        val text = fitText(lyric.text, maxWidth, pText)
+        val text = lyricFitMemo.of(lyric.text, maxWidth, size.coerceAtLeast(1f)) { fitText(lyric.text, maxWidth, pText) }
         pText.setShadowLayer(6f, 2f, 3f, Color.BLACK)
         c.drawText(text, x, y, pText)
         pText.clearShadowLayer()
@@ -2042,7 +2137,9 @@ class GameView(
     /** OpenTaiko CAct演奏Combo共通: native sprite cells with its right-anchored layout. */
     private fun drawOpenTaikoCombo(c: Canvas, activeSkin: OpenTaikoSkin): Boolean {
         val value = viewEngine.combo.coerceAtLeast(1)
-        val digitCount = value.toString().length
+        val digitText = comboTextMemo.of(value)
+        val digitRev = comboRevMemo.of(value)
+        val digitCount = digitText.length
         val paddingValues = activeSkin.config.numberList("Game_Taiko_Combo_Padding")
         val pad0 = paddingValues.getOrNull(0) ?: 51f
         val pad1 = paddingValues.getOrNull(1) ?: pad0
@@ -2074,21 +2171,23 @@ class GameView(
         val destinationHeight = size.y * scaleRatio
         val sourceCellWidth = image.width / 10f
         var drawn = false
-        value.toString().reversed().forEachIndexed { index, character ->
+        digitRev.forEachIndexed { index, character ->
             val digit = character - '0'
             val sourceLeft = (digit * sourceCellWidth).toInt()
             val sourceRight = ((digit + 1) * sourceCellWidth).toInt().coerceAtMost(image.width)
             if (sourceRight > sourceLeft) {
+                scratchRectF.set(
+                    layout.rightX - layout.padding * index - destinationWidth / 2f,
+                    layout.y - destinationHeight,
+                    layout.rightX - layout.padding * index + destinationWidth / 2f,
+                    layout.y
+                )
+                scratchRect.set(sourceLeft, 0, sourceRight, image.height)
                 drawn = activeSkin.draw(
                     c,
                     selectedAsset.takeIf { activeSkin.bitmap(it) != null } ?: OpenTaikoAsset.TAIKO_COMBO,
-                    RectF(
-                        layout.rightX - layout.padding * index - destinationWidth / 2f,
-                        layout.y - destinationHeight,
-                        layout.rightX - layout.padding * index + destinationWidth / 2f,
-                        layout.y
-                    ),
-                    Rect(sourceLeft, 0, sourceRight, image.height)
+                    scratchRectF,
+                    scratchRect
                 ) || drawn
             }
         }

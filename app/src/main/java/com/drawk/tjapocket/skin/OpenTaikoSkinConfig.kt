@@ -26,8 +26,17 @@ class OpenTaikoSkinConfig private constructor(
     val notesSize: SkinPoint get() = point("Game_Notes_Size", default = SkinPoint(130f, 130f))
     val noteInterval: Int get() = integer("Game_Notes_Interval", 960)
 
-    fun value(key: String, default: String = ""): String =
-        values.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value ?: default
+    // The config is immutable after load, and the draw path queries it every
+    // frame; memoize so lookups don't re-scan the INI and re-split strings.
+    private val valueCache = HashMap<String, String>()
+    private val numberCache = HashMap<String, List<Float>>()
+
+    fun value(key: String, default: String = ""): String {
+        val cacheKey = key.lowercase(Locale.ROOT)
+        return valueCache.getOrPut(cacheKey) {
+            values.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value ?: default
+        }
+    }
 
     fun integer(key: String, default: Int = 0, index: Int = 0): Int =
         numberList(key).getOrNull(index)?.toInt() ?: default
@@ -61,8 +70,10 @@ class OpenTaikoSkinConfig private constructor(
         )
     }
 
-    fun numberList(key: String): List<Float> = value(key).split(',', ' ', '\t')
-        .mapNotNull { it.trim().toFloatOrNull() }
+    fun numberList(key: String): List<Float> =
+        numberCache.getOrPut(key.lowercase(Locale.ROOT)) {
+            value(key).split(',', ' ', '\t').mapNotNull { it.trim().toFloatOrNull() }
+        }
 
     companion object {
         private const val MAX_CONFIG_BYTES = 2L * 1024L * 1024L

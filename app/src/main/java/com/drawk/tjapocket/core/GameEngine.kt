@@ -167,9 +167,14 @@ class GameEngine(
     var balloonPopCount = 0
         private set
 
-    /** Number of judgeable chips in the currently resolved chart path. */
-    val totalJudgeNotes: Int
-        get() = activeNotes.count { it.isJudgeable() }
+    /** Number of judgeable chips in the currently resolved chart path.
+     *  Cached per rebuild; the frame loop reads this every frame. */
+    var totalJudgeNotes: Int = 0
+        private set
+
+    /** End of the last note in the resolved chart path, cached per rebuild. */
+    var activeChartEndMs = 0.0
+        private set
 
     /** Kept as a separate property for the HUD/API contract. */
     val totalNotes: Int
@@ -186,6 +191,8 @@ class GameEngine(
         val note = activeNotes[index]
         return ActiveRoll(note, rollHits[keyOf(note)] ?: 0)
     }
+
+    private var judgeableCount = 0
 
     private fun rebuildActive() {
         if (branchChoices == builtForChoices && activeNotes.isNotEmpty()) return
@@ -211,6 +218,9 @@ class GameEngine(
         pendingFrom = noteState.indexOfFirst { it == NoteState.PENDING }
             .let { if (it < 0) merged.size else it }
         builtForChoices = branchChoices.toList()
+        judgeableCount = activeNotes.count { it.isJudgeable() }
+        totalJudgeNotes = judgeableCount
+        activeChartEndMs = activeNotes.maxOfOrNull { maxOf(it.timeMs, it.endTimeMs) } ?: 0.0
 
         if (activeRollKey != null && merged.none { keyOf(it) == activeRollKey }) activeRollKey = null
     }
@@ -311,7 +321,7 @@ class GameEngine(
         val lastChartTime = maxOf(
             course.chartEndTimeMs,
             course.segmentEndTimes.maxOrNull() ?: 0.0,
-            activeNotes.maxOfOrNull { maxOf(it.timeMs, it.endTimeMs) } ?: 0.0
+            activeChartEndMs
         )
         if (t >= lastChartTime + 1500.0) finished = true
     }

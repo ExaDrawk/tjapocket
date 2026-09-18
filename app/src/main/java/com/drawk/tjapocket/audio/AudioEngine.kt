@@ -318,21 +318,22 @@ class AudioEngine(private val context: Context) {
         val mp = player ?: return songTimeAtStart
         val real = SystemClock.elapsedRealtime()
         var t = songTimeAtStart + (real - startRealMs) * speed
-        // drift correction toward mp.currentPosition (reported in media time)
-        val pos = try { mp.currentPosition } catch (e: Exception) {
-            reportPlaybackFailure()
-            lastMpPos
-        }
         if (lastMpPosReal + 2000 < real) {
+            // currentPosition is a binder round-trip per call; only poll it at
+            // the drift-correction cadence instead of every frame.
+            val pos = try { mp.currentPosition } catch (e: Exception) {
+                reportPlaybackFailure()
+                lastMpPos
+            }
             // currentPosition is already the absolute media timeline position,
             // including a seek/resume offset; do not add songTimeAtStart again.
             mediaClockCorrection(t, pos)?.let { correction ->
                 songTimeAtStart += correction
                 t = songTimeAtStart + (real - startRealMs) * speed
             }
+            lastMpPos = pos
             lastMpPosReal = real
         }
-        lastMpPos = pos
         return t
     }
 

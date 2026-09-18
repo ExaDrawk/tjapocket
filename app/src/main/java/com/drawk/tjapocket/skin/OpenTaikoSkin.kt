@@ -25,13 +25,11 @@ class OpenTaikoSkin private constructor(
 ) : Closeable {
     private val files = HashMap<String, File>()
     private val bitmaps = HashMap<String, Bitmap>()
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).also {
-        try {
-            it.isDither = true
-        } catch (_: RuntimeException) {
-            // Local unit tests use Android framework mocks; real devices still enable dithering.
-        }
-    }
+    // Dither stays off: it slows the software canvas and the hardware canvas ignores it.
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    // Draw-path scratch objects; the skin is only touched from the UI thread.
+    private val scratchDestination = RectF()
+    private val scratchSource = Rect()
     private var closed = false
 
     init {
@@ -190,7 +188,8 @@ class OpenTaikoSkin private constructor(
 
     fun drawNative(canvas: Canvas, relativePath: String, left: Float, top: Float, alpha: Int = 255): Boolean {
         val image = bitmap(relativePath) ?: return false
-        return draw(canvas, relativePath, RectF(left, top, left + image.width, top + image.height), alpha = alpha)
+        scratchDestination.set(left, top, left + image.width, top + image.height)
+        return draw(canvas, relativePath, scratchDestination, alpha = alpha)
     }
 
     fun drawCell(
@@ -204,15 +203,65 @@ class OpenTaikoSkin private constructor(
         alpha: Int = 255
     ): Boolean {
         if (column < 0 || row < 0) return false
-        val source = Rect(
+        scratchSource.set(
             column * cellWidth,
             row * cellHeight,
             (column + 1) * cellWidth,
             (row + 1) * cellHeight
         )
         val image = bitmap(relativePath) ?: return false
-        if (source.right > image.width || source.bottom > image.height) return false
-        return draw(canvas, relativePath, destination, source, alpha)
+        if (scratchSource.right > image.width || scratchSource.bottom > image.height) return false
+        return draw(canvas, relativePath, destination, scratchSource, alpha)
+    }
+
+    /** Decode the gameplay-screen assets before the first Canvas frame so no
+     *  sprite decodes mid-song (a first-draw decode stalls the frame). */
+    fun preloadGameplay() {
+        val paths = buildList {
+            add(OpenTaikoAsset.GAME_NOTES)
+            add(OpenTaikoAsset.GAME_MINE)
+            add(OpenTaikoAsset.GAME_SWAP)
+            add(OpenTaikoAsset.GAME_SENOTES)
+            add(OpenTaikoAsset.GAME_SENOTES_EXTENSION)
+            add(OpenTaikoAsset.GAME_ADLIB)
+            add(OpenTaikoAsset.GAME_KUSU)
+            add(OpenTaikoAsset.GAME_FUSE_ROLL)
+            add(OpenTaikoAsset.GAME_NOTES_ARM)
+            add(OpenTaikoAsset.GAME_BALLOON_ROLL)
+            add(OpenTaikoAsset.GAME_BALLOON_BALLOON)
+            add(OpenTaikoAsset.GAME_BALLOON_NUMBER_ROLL)
+            repeat(4) { add("${OpenTaikoAsset.GAME_BALLOON_BREAKING_PREFIX}$it.png") }
+            add(OpenTaikoAsset.GAME_AUTO)
+            add(OpenTaikoAsset.GAME_LANE_MAIN)
+            add(OpenTaikoAsset.GAME_LANE_SUB)
+            add(OpenTaikoAsset.GAME_LANE_GOGO)
+            add(OpenTaikoAsset.GAME_LANE_NORMAL)
+            add(OpenTaikoAsset.GAME_LANE_EXPERT)
+            add(OpenTaikoAsset.GAME_LANE_MASTER)
+            add(OpenTaikoAsset.GAME_LANE_RED)
+            add(OpenTaikoAsset.GAME_LANE_BLUE)
+            add(OpenTaikoAsset.GAME_LANE_YELLOW)
+            add(OpenTaikoAsset.GAME_JUDGE)
+            add(OpenTaikoAsset.GAME_JUDGE_METER)
+            add(OpenTaikoAsset.GAME_CHIP_EFFECT)
+            add(OpenTaikoAsset.GAME_BAR)
+            add(OpenTaikoAsset.GAME_BAR_BRANCH)
+            add(OpenTaikoAsset.TAIKO_BACKGROUND)
+            add(OpenTaikoAsset.TAIKO_BASE)
+            add(OpenTaikoAsset.TAIKO_DON)
+            add(OpenTaikoAsset.TAIKO_KA)
+            add(OpenTaikoAsset.TAIKO_SCORE)
+            add(OpenTaikoAsset.TAIKO_COMBO)
+            add(OpenTaikoAsset.TAIKO_COMBO_BIG)
+            add(OpenTaikoAsset.TAIKO_COMBO_MIDIUM)
+            add(OpenTaikoAsset.TAIKO_COMBO_HUGE)
+            add(OpenTaikoAsset.TAIKO_COMBO_TEXT)
+            add(OpenTaikoAsset.GAUGE_BASE)
+            add(OpenTaikoAsset.GAUGE)
+            add(OpenTaikoAsset.GAUGE_SOUL)
+            add(OpenTaikoAsset.GAUGE_FIRE)
+        }
+        paths.forEach { path -> runCatching { bitmap(path) } }
     }
 
     override fun close() {
