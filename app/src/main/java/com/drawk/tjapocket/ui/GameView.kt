@@ -480,14 +480,14 @@ class GameView(
         val jpos = judgePosition(t)
         judgeOffsetX = jpos.first
         judgeOffsetY = jpos.second
+        // Layer order follows OpenTaiko's CStage演奏ドラム画面: background →
+        // lane/taiko → gauge → notes → combo/score/judge → overlays.
         drawBackground(c, t)
-        drawGauge(c)
-        drawJudgeCounts(c)
-        drawScore(c)
         drawSongInfo(c, t)
         drawDanSegmentTitle(c, t)
         drawLyric(c, t)
         drawLaneAndNotes(c, t)
+        drawGauge(c)
         drawOpenTaikoRollHud(c, t)
         drawDrum(c)
         if (engine2 != null) {
@@ -500,6 +500,8 @@ class GameView(
         drawInputLegend(c)
         drawJudgeFx(c, t)
         drawCombo(c)
+        drawScore(c)
+        drawJudgeCounts(c)
         drawBranch(c)
         if (autoPlayEnabled) drawAuto(c)
         drawTowerColumn(c)
