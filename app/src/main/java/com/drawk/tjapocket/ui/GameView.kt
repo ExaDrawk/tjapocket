@@ -133,6 +133,8 @@ class GameView(
     private val showTouchAreasF = prefs.showTouchAreas
     private val motionPref = prefs.drumMotion
     private val particlesPref = prefs.drumParticles
+    /** Daijiro 3's per-note ド/カッ tap guides; a skin may turn them off. */
+    private val noteLabelsF = skin?.config?.value("TjaPocket_NoteLabels", "1") != "0"
 
     /** User settings win over the skin config; empty pref = follow the skin/default. */
     private val effectiveMotion: String
@@ -994,9 +996,28 @@ class GameView(
             val alpha = suddenAlpha(n, t, x)
             drawNote(c, n.type, x, y, alpha)
             drawOpenTaikoSENote(c, n, x, y, alpha)
+            // Daijiro 3 shows a ド/カッ tap guide under every note; mobile
+            // players read where to hit straight off the lane.
+            if (noteLabelsF) drawNoteTapLabel(c, n.type, x, alpha)
         }
         // judge frame on top
         drawJudgeFrame(c)
+    }
+
+    /** ド/カッ(大) tap guide under the note's lane position. */
+    private fun drawNoteTapLabel(c: Canvas, type: NoteType, x: Float, alpha: Int) {
+        val label = when (type) {
+            NoteType.DON, NoteType.DON_HAND, NoteType.KADON -> "ド"
+            NoteType.DON_BIG -> "ド(大)"
+            NoteType.KAT, NoteType.KAT_HAND -> "カッ"
+            NoteType.KAT_BIG -> "カッ(大)"
+            else -> return
+        }
+        pText.textSize = 30f
+        pText.color = UiTheme.alpha(Color.WHITE, alpha)
+        pText.setShadowLayer(6f, 2f, 2f, Color.BLACK)
+        c.drawText(label, x, noteOriginY() + judgeOffsetY + 170f, pText)
+        pText.clearShadowLayer()
     }
 
     private fun drawNote(c: Canvas, type: NoteType, x: Float, y: Float, alpha: Int) {
