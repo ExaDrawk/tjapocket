@@ -877,6 +877,14 @@ private class OpenTaikoSongSelectCanvas(
         canvas.translate(offsetX, offsetY)
         canvas.scale(scale, scale)
         skin.draw(canvas, OpenTaikoAsset.SONG_BACKGROUND, RectF(0f, 0f, virtualWidth, virtualHeight))
+        // OpenTaiko tints the song-select backdrop with the selected song's
+        // genre color, so the field shifts hue as the selection moves.
+        visibleSongs.getOrNull(selectedIndex)?.let { selected ->
+            paint.color = pastel(genreColor(selected.genre), 0.4f)
+            paint.alpha = 52
+            canvas.drawRect(0f, 0f, virtualWidth, virtualHeight, paint)
+            paint.alpha = 255
+        }
         skin.drawNative(canvas, OpenTaikoAsset.SONG_HEADER, 0f, 0f)
         if (courseVisible) drawCourse(canvas) else drawSongList(canvas)
         canvas.restore()
@@ -903,7 +911,15 @@ private class OpenTaikoSongSelectCanvas(
             val x = skin.config.decimal("SongSelect_Bar_X", 321f, slot)
             val y = skin.config.decimal("SongSelect_Bar_Y", -190f, slot)
             val bar = "${OpenTaikoAsset.SONG_BAR_GENRE_PREFIX}${genreIndex(song.genre)}.png"
-            val drawn = skin.drawNative(canvas, bar, x, y)
+            // OpenTaiko recolors the grayscale genre sprite with the song's
+            // genre color; multiply keeps the sprite's shading.
+            val tint = pastel(genreColor(song.genre))
+            val barImage = skin.bitmap(bar)
+            val drawn = if (barImage != null) {
+                skin.drawTinted(canvas, bar, RectF(x, y, x + barImage.width, y + barImage.height), tint)
+            } else {
+                skin.drawNative(canvas, OpenTaikoAsset.SONG_BAR, x, y)
+            }
             if (!drawn) skin.drawNative(canvas, OpenTaikoAsset.SONG_BAR, x, y)
             skin.drawNative(canvas, OpenTaikoAsset.SONG_BAR_OVERLAY, x, y)
 
@@ -1445,6 +1461,36 @@ private class OpenTaikoSongSelectCanvas(
         "vocaloid", "ボーカロイド" -> 7
         "recent", "最近遊んだ曲" -> 8
         else -> 0
+    }
+
+    /** OpenTaiko recolors its grayscale genre sprites with the song's genre
+     *  color (sprite.color4). SimpleStyle ships gray bars precisely for this.
+     *  Defaults follow the classic genre palette; a skin may override each
+     *  entry with TjaPocket_GenreColor_<n> = RRGGBB. */
+    private fun genreColor(genre: String?): Int {
+        val index = genreIndex(genre)
+        val override = skin?.config?.value("TjaPocket_GenreColor_$index")?.trim().orEmpty()
+        if (override.isNotEmpty()) {
+            runCatching { return Color.parseColor(if (override.startsWith("#")) override else "#$override") }
+        }
+        return when (index) {
+            1 -> 0xFF9C6AE8.toInt()   // アニメ
+            2 -> 0xFF58B858.toInt()   // ゲーム
+            3 -> 0xFFE89840.toInt()   // ナムコオリジナル
+            4 -> 0xFF8A7A50.toInt()   // クラシック
+            5 -> 0xFF5890D8.toInt()   // バラエティ
+            6 -> 0xFF58C8A0.toInt()   // キッズ
+            7 -> 0xFF78C8E8.toInt()   // ボーカロイド
+            8 -> 0xFFB8A8D8.toInt()   // 最近
+            else -> 0xFFE8609C.toInt() // ポップ
+        }
+    }
+
+    /** Lightens a tint toward white so MULTIPLY on the gray sprite keeps the
+     *  pastel tone the skin was drawn for. */
+    private fun pastel(color: Int, strength: Float = 0.55f): Int {
+        fun mix(c: Int) = (255 - (255 - c) * strength).toInt().coerceIn(0, 255)
+        return Color.rgb(mix(Color.red(color)), mix(Color.green(color)), mix(Color.blue(color)))
     }
 
     private fun virtualPoint(x: Float, y: Float): Pair<Float, Float> =

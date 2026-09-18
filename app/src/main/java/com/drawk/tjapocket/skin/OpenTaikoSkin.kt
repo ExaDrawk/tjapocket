@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
 import android.graphics.Rect
 import android.graphics.RectF
 import java.io.Closeable
@@ -27,6 +29,8 @@ class OpenTaikoSkin private constructor(
     private val bitmaps = HashMap<String, Bitmap>()
     // Dither stays off: it slows the software canvas and the hardware canvas ignores it.
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    // Dedicated paint for tinted draws so the shared one keeps no filter state.
+    private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     // Draw-path scratch objects; the skin is only touched from the UI thread.
     private val scratchDestination = RectF()
     private val scratchSource = Rect()
@@ -183,6 +187,20 @@ class OpenTaikoSkin private constructor(
         paint.alpha = alpha.coerceIn(0, 255)
         canvas.drawBitmap(image, source, destination, paint)
         paint.alpha = 255
+        return true
+    }
+
+    /** Draws the sprite multiplied by [tint], the way OpenTaiko recolors its
+     *  grayscale genre bars with each song's genre color. */
+    fun drawTinted(
+        canvas: Canvas,
+        relativePath: String,
+        destination: RectF,
+        tint: Int
+    ): Boolean {
+        val image = bitmap(relativePath) ?: return false
+        tintPaint.colorFilter = PorterDuffColorFilter(tint, PorterDuff.Mode.MULTIPLY)
+        canvas.drawBitmap(image, null, destination, tintPaint)
         return true
     }
 
