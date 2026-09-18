@@ -190,7 +190,6 @@ class MainActivity : AppCompatActivity() {
                     context = this,
                     songs = library.songs,
                     twoPlayerMode = prefs.twoPlayerMode,
-                    bestScoreFor2 = { entry, index -> scoreStore.best(entry.id, index, "#p2") },
                     onPlay = { entry, course -> startPlay(entry, course) },
                     onAddSongs = { showAddDialog() },
                     onSettings = { showSettingsDialog() },
@@ -831,10 +830,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSettingsDialog() {
         // Scrollable so every row stays reachable on short screens.
-        val layout = ScrollView(this).apply {
+        val scroll = ScrollView(this).apply {
             setPadding(dp(24f), dp(18f), dp(24f), dp(10f))
             setBackgroundColor(UiTheme.Surface)
         }
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(layout)
 
         fun label(text: String): TextView = TextView(this).apply {
             this.text = text
@@ -975,7 +978,6 @@ class MainActivity : AppCompatActivity() {
 
         layout.addView(toggle("オートプレイ", { prefs.autoPlay }, { prefs.autoPlay = it }))
         layout.addView(toggle("練習モード（記録しない）", { prefs.practiceMode }, { prefs.practiceMode = it }))
-        layout.addView(toggle("2Pモード", { prefs.twoPlayerMode }, { prefs.twoPlayerMode = it }))
         layout.addView(cycleSetting(
             "太鼓の動き",
             listOf("", "flash", "bounce", "none"),
@@ -1024,12 +1026,12 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("設定")
-            .setView(layout)
+            .setView(scroll)
             .setPositiveButton("閉じる") { _, _ ->
                 prefs.scrollSpeed = 0.5f + scrollBar.progress / 10f
                 prefs.inputOffsetMs = offsetBar.progress - 99
                 prefs.playbackSpeed = 0.5f + playbackBar.progress / 10f
-                // Rebuild the song select so toggles such as 2Pモード take effect.
+                // Rebuild the song select so toggles such as 練習モード take effect.
                 showSongSelect()
             }
             .show()

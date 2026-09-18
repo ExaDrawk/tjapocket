@@ -30,8 +30,10 @@ class Prefs(context: Context) {
         get() = sp.getInt("comboVol", 100)
         set(v) = sp.edit().putInt("comboVol", v).apply()
 
+    /** 2P is parked: forced off and hidden from settings until 1P work settles.
+     *  To restore: return the stored value here and re-add the 2Pモード toggle in MainActivity. */
     var twoPlayerMode: Boolean
-        get() = sp.getBoolean("twoPlayerMode", false)
+        get() = false
         set(v) = sp.edit().putBoolean("twoPlayerMode", v).apply()
 
     /** User-level 太鼓の動き override; empty = follow the skin config (flash/bounce/none). */
