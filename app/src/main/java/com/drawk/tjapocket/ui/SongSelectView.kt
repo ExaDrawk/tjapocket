@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
 import android.app.Dialog
 import android.view.Gravity
 import android.view.KeyEvent
@@ -42,6 +43,8 @@ import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+private const val SELECT_FLASH_MS = 700L
 
 internal fun playStatsSummary(attempt: PlayHistoryEntry): String =
     "前回 良 ${attempt.perfect} / 可 ${attempt.good} / 不可 ${attempt.bad} / 最大コンボ ${attempt.maxCombo}"
@@ -161,16 +164,23 @@ class SongSelectView(
         addView(actions, LayoutParams(LayoutParams.MATCH_PARENT, dp(78f), Gravity.TOP or Gravity.END))
     }
 
-    private fun skinIconAction(symbol: String, description: String, size: Float = 27f, callback: () -> Unit): TextView =
+    private fun skinIconAction(symbol: String, description: String, size: Float = 24f, callback: () -> Unit): TextView =
         TextView(context).apply {
             text = symbol
             textSize = sp(size)
-            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(Color.argb(225, 255, 255, 255))
             contentDescription = description
             isClickable = true
             isFocusable = true
+            // Quiet glass chips so the controls read as part of the skin,
+            // not floating system text.
+            background = GradientDrawable().apply {
+                setColor(Color.argb(64, 16, 12, 20))
+                cornerRadius = dp(10f).toFloat()
+                setStroke(dp(1f), Color.argb(48, 255, 255, 255))
+            }
             setOnClickListener { callback() }
         }
 
@@ -803,7 +813,7 @@ private class OpenTaikoSongSelectCanvas(
 ) : View(context) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.BOLD)
         color = Color.WHITE
         textAlign = Paint.Align.CENTER
     }
@@ -811,6 +821,9 @@ private class OpenTaikoSongSelectCanvas(
     private val virtualHeight = skin.config.resolution.y.coerceAtLeast(1f)
     private var scale = 1f
     private var offsetX = 0f
+    // Song-select highlight flash state (OpenTaiko's ctBarFlash).
+    private var lastRenderedSelection = Int.MIN_VALUE
+    private var selectFlashStartedMs = 0L
     private var offsetY = 0f
     private var selectedIndex = 0
     private var selectedCourseIndex = 0
@@ -926,15 +939,29 @@ private class OpenTaikoSongSelectCanvas(
             drawCenteredText(canvas, status, 180f, 16f, 24f, 300f)
         }
 
-        val selectedX = skin.config.decimal("SongSelect_Bar_Select", 464f)
-        val selectedY = skin.config.decimal("SongSelect_Bar_Select", 353f, 1)
+        // OpenTaiko's select frame (CActSelect曲リスト): the upper half is the
+        // standing highlight; the lower half only flashes when the selection
+        // moves, so it must not be drawn permanently.
+        val selectedX = skin.config.decimal("SongSelect_Bar_Select", 309f)
+        val selectedY = skin.config.decimal("SongSelect_Bar_Select", 235f, 1)
         val selected = skin.bitmap(OpenTaikoAsset.SONG_BAR_SELECTED)
         if (selected != null) {
             val halfHeight = selected.height / 2
             drawSource(canvas, OpenTaikoAsset.SONG_BAR_SELECTED,
                 Rect(0, 0, selected.width, halfHeight), selectedX, selectedY)
-            drawSource(canvas, OpenTaikoAsset.SONG_BAR_SELECTED,
-                Rect(0, halfHeight, selected.width, selected.height), selectedX, selectedY)
+            if (lastRenderedSelection != selectedIndex) {
+                lastRenderedSelection = selectedIndex
+                selectFlashStartedMs = SystemClock.elapsedRealtime()
+            }
+            val flashElapsed = SystemClock.elapsedRealtime() - selectFlashStartedMs
+            if (flashElapsed in 0..SELECT_FLASH_MS) {
+                val alpha = (255f * (1f - flashElapsed / SELECT_FLASH_MS.toFloat())).toInt()
+                drawSource(canvas, OpenTaikoAsset.SONG_BAR_SELECTED,
+                    Rect(0, halfHeight, selected.width, selected.height), selectedX, selectedY, alpha)
+                // The list redraws on demand; keep frames coming until the flash
+                // ends so the stale flash frame is replaced by the standing one.
+                postInvalidateOnAnimation()
+            }
         }
 
         val selectedSong = currentSongs[selectedIndex]

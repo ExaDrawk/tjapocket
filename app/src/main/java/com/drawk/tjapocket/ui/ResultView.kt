@@ -172,7 +172,7 @@ class ResultView(
         TextView(context).apply {
             text = label
             textSize = sp(17f)
-            typeface = Typeface.create("sans-serif", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.BOLD)
             gravity = Gravity.CENTER
             setTextColor(Color.rgb(32, 18, 24))
             minHeight = dp(56f)
@@ -202,7 +202,7 @@ class ResultView(
         content.addView(TextView(context).apply {
             text = "PLAY RESULT"
             textSize = sp(12f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(UiTheme.Cyan)
             letterSpacing = 0.18f
             includeFontPadding = false
@@ -218,7 +218,7 @@ class ResultView(
                 else -> "もう一度"
             }
             textSize = sp(38f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(when {
                 result.allPerfect -> UiTheme.Gold
                 result.fullCombo -> UiTheme.Vermilion
@@ -234,7 +234,7 @@ class ResultView(
         content.addView(TextView(context).apply {
             text = songTitle
             textSize = sp(19f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(UiTheme.Ink)
             gravity = Gravity.CENTER
             maxLines = 1
@@ -267,7 +267,7 @@ class ResultView(
         scoreCard.addView(TextView(context).apply {
             text = "%07d".format(result.score)
             textSize = sp(48f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(UiTheme.Ink)
             includeFontPadding = false
         })
@@ -275,7 +275,7 @@ class ResultView(
             scoreCard.addView(TextView(context).apply {
                 text = if (newBest) "Best $bestScore!" else "Best $bestScore"
                 textSize = sp(15f)
-                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
                 setTextColor(if (newBest) UiTheme.Gold else UiTheme.Muted)
             })
         }
@@ -306,7 +306,7 @@ class ResultView(
             card2.addView(TextView(context).apply {
                 text = "%07d".format(r2.score)
                 textSize = sp(34f)
-                typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+                typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
                 setTextColor(UiTheme.Ink)
                 includeFontPadding = false
             })
@@ -448,13 +448,13 @@ class ResultView(
         cell.addView(TextView(context).apply {
             text = label
             textSize = sp(14f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(color)
         })
         cell.addView(TextView(context).apply {
             text = value.toString()
             textSize = sp(29f)
-            typeface = Typeface.create("sans-serif-condensed", Typeface.BOLD)
+            typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
             setTextColor(UiTheme.Ink)
             includeFontPadding = false
         })
@@ -467,7 +467,7 @@ class ResultView(
         text = label
         contentDescription = label
         textSize = sp(16f)
-        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.BOLD)
         gravity = Gravity.CENTER
         setTextColor(UiTheme.Ink)
         background = UiTheme.button(context, UiTheme.SurfaceRaised, UiTheme.SurfaceStrong, UiTheme.Rule, 14f)
@@ -528,7 +528,7 @@ private class OpenTaikoResultCanvas(
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val small = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create("sans-serif", Typeface.BOLD)
+        typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.BOLD)
     }
     private var scale = 1f
     private var offX = 0f
