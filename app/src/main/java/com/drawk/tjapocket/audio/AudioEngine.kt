@@ -6,9 +6,22 @@ import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.SoundPool
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import com.drawk.tjapocket.data.SongLibrary
 import java.io.File
+
+/** Largest listed combo threshold at or below [comboCount]; null when none applies. */
+internal fun comboVoiceFor(comboCount: Int, thresholds: List<Int>): Int? =
+    thresholds.filter { it <= comboCount }.maxOrNull()
+
+/** Return the bounded correction to apply when MediaPlayer reports media time. */
+internal fun mediaClockCorrection(predictedMs: Double, mediaPositionMs: Int): Double? {
+    if (mediaPositionMs <= 0) return null
+    val drift = mediaPositionMs.toDouble() - predictedMs
+    return drift.takeIf { kotlin.math.abs(it) < 400.0 }?.times(0.25)
+}
 
 /**
  * Song + SE audio. Song via MediaPlayer (frame-sync corrected), SE via SoundPool.
@@ -19,6 +32,11 @@ class AudioEngine(private val context: Context) {
     private var player: MediaPlayer? = null
     private var soundPool: SoundPool? = null
     private var donId = 0; private var katId = 0; private var bigDonId = 0; private var balloonId = 0; private var comboId = 0
+    private var skinDonId = 0; private var skinKatId = 0; private var skinBalloonId = 0; private var skinComboId = 0
+    private var skinDonFile: File? = null; private var skinKatFile: File? = null
+    private var skinBalloonFile: File? = null; private var skinComboFile: File? = null
+    private var skinComboVoices: List<Pair<Int, Int>> = emptyList()
+    private var skinComboVoiceFiles: List<File> = emptyList()
 
     // clock
     private var startRealMs = 0L
@@ -28,6 +46,28 @@ class AudioEngine(private val context: Context) {
     private var lastMpPos = 0
     private var lastMpPosReal = 0L
     private var prepared = false
+    private var songVol = 1.0f
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var playbackGeneration = 0L
+    private var playbackFailureReported = false
+
+    var lastPrepareFailure: AudioPrepareFailure? = null
+        private set
+
+    /** Called on the main thread when prepared audio fails during playback. */
+    var onPlaybackError: ((AudioPrepareFailure) -> Unit)? = null
+
+    private fun reportPlaybackFailure(generation: Long = playbackGeneration) {
+        if (generation != playbackGeneration || playbackFailureReported) return
+        playbackFailureReported = true
+        playing = false
+        prepared = false
+        lastPrepareFailure = AudioPrepareFailure.DECODE_FAILED
+        val callback = onPlaybackError ?: return
+        mainHandler.post {
+            if (generation == playbackGeneration) callback(AudioPrepareFailure.DECODE_FAILED)
+        }
+    }
 
     init {
         loadSe()
@@ -45,11 +85,36 @@ class AudioEngine(private val context: Context) {
         katId = sp.load(writeWav(File(dir, "kat.wav"), synthKat()).absolutePath, 1)
         bigDonId = sp.load(writeWav(File(dir, "bdon.wav"), synthDon(big = true)).absolutePath, 1)
         balloonId = sp.load(writeWav(File(dir, "balloon.wav"), synthPop()).absolutePath, 1)
+        comboId = sp.load(writeWav(File(dir, "combo.wav"), synthCombo()).absolutePath, 1)
     }
 
     fun setSeVolume(percent: Int) {
         val v = percent.coerceIn(0, 100) / 100f
         seVol = v
+    }
+
+    fun setComboVolume(percent: Int) {
+        val v = percent.coerceIn(0, 100) / 100f
+        comboVol = v
+    }
+
+    /** Prefer the active skin's own hit sounds (OpenTaiko: Sounds/Taiko/dong.ogg, ka.ogg).
+     *  Null entries fall back to the synthesized sounds; re-loading unloads the previous set. */
+    fun loadSeOverride(don: File?, kat: File?, balloon: File?, combo: File?, comboVoices: List<Pair<Int, File>> = emptyList()) {
+        val sp = soundPool ?: return
+        val sameFiles = don == skinDonFile && kat == skinKatFile &&
+            balloon == skinBalloonFile && combo == skinComboFile && comboVoices.map { it.second } == skinComboVoiceFiles
+        if (sameFiles) return
+        (skinComboVoices.map { it.second } + skinComboId).forEach { if (it != 0) sp.unload(it) }
+        skinDonFile = don; skinKatFile = kat; skinBalloonFile = balloon; skinComboFile = combo
+        skinDonId = don?.let { sp.load(it.absolutePath, 1) } ?: 0
+        skinKatId = kat?.let { sp.load(it.absolutePath, 1) } ?: 0
+        skinBalloonId = balloon?.let { sp.load(it.absolutePath, 1) } ?: 0
+        skinComboId = combo?.let { sp.load(it.absolutePath, 1) } ?: 0
+        skinComboVoices = comboVoices
+            .map { (n, f) -> n to sp.load(f.absolutePath, 1) }
+            .sortedBy { it.first }
+        skinComboVoiceFiles = comboVoices.map { it.second }
     }
 
     private var seVol = 0.8f
@@ -135,15 +200,48 @@ class AudioEngine(private val context: Context) {
     fun playSe(don: Boolean, big: Boolean = false) {
         val sp = soundPool ?: return
         val id = when {
-            don && big -> bigDonId
-            don -> donId
-            else -> katId
+            don && big -> if (skinDonId != 0) skinDonId else bigDonId
+            don -> if (skinDonId != 0) skinDonId else donId
+            else -> if (skinKatId != 0) skinKatId else katId
         }
         sp.play(id, seVol, seVol, 1, 0, 1f)
     }
 
     fun playBalloonSe() {
-        soundPool?.play(balloonId, seVol, seVol, 1, 0, 1f)
+        val sp = soundPool ?: return
+        val id = if (skinBalloonId != 0) skinBalloonId else balloonId
+        sp.play(id, seVol, seVol, 1, 0, 1f)
+    }
+
+    /** Combo milestone chime; independently volume-controlled (Daijiro コンボ音量).
+     *  Numbered skin voices (Characters/<char>/Sounds/Combo/<n>.ogg) play the largest
+     *  threshold at or below the combo; a single skin file or the synth is the fallback. */
+    fun playComboSe(comboCount: Int) {
+        val sp = soundPool ?: return
+        val voiceThreshold = comboVoiceFor(comboCount, skinComboVoices.map { it.first })
+        val voiceId = voiceThreshold?.let { threshold -> skinComboVoices.firstOrNull { it.first == threshold }?.second }
+        val id = when {
+            voiceId != null && voiceId != 0 -> voiceId
+            skinComboId != 0 -> skinComboId
+            else -> comboId
+        }
+        sp.play(id, comboVol, comboVol, 1, 0, 1f)
+    }
+
+    private var comboVol = 1.0f
+
+    private fun synthCombo(): ShortArray {
+        val sr = 44100
+        val len = (sr * 0.12).toInt()
+        val out = ShortArray(len)
+        for (i in 0 until len) {
+            val t = i.toDouble() / sr
+            val freq = if (t < 0.05) 880.0 else 1320.0
+            val env = Math.exp(-t * 26)
+            val v = Math.sin(2 * Math.PI * freq * t) * env
+            out[i] = (v * 26000).toInt().toShort()
+        }
+        return out
     }
 
     // ---- song ----
@@ -151,31 +249,50 @@ class AudioEngine(private val context: Context) {
     /** Prepare the song audio. Returns false when the audio cannot be played. */
     fun prepareSong(ref: SongLibrary.AudioRef?, speed: Float): Boolean {
         releaseSong()
-        this.speed = speed
-        if (ref == null) return false
+        lastPrepareFailure = null
+        this.speed = speed.coerceIn(0.5f, 2.0f)
+        if (ref == null) {
+            lastPrepareFailure = AudioPrepareFailure.MISSING_SOURCE
+            return false
+        }
+        var mp: MediaPlayer? = null
         try {
-            val mp = MediaPlayer()
-            mp.setAudioAttributes(
+            val mediaPlayer = MediaPlayer()
+            mp = mediaPlayer
+            mediaPlayer.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build()
             )
             when (ref) {
-                is SongLibrary.AudioRef.PathRef -> mp.setDataSource(ref.path)
-                is SongLibrary.AudioRef.UriRef -> mp.setDataSource(context, ref.docUri)
+                is SongLibrary.AudioRef.PathRef -> mediaPlayer.setDataSource(ref.path)
+                is SongLibrary.AudioRef.UriRef -> mediaPlayer.setDataSource(context, ref.docUri)
             }
-            mp.prepare()
-            if (speed != 1.0f) {
-                val p = mp.playbackParams
-                p.speed = speed
-                mp.playbackParams = p
+            mediaPlayer.prepare()
+            if (this.speed != 1.0f) {
+                val p = mediaPlayer.playbackParams
+                p.speed = this.speed
+                mediaPlayer.playbackParams = p
             }
-            player = mp
+            mediaPlayer.setVolume(songVol, songVol)
+            mediaPlayer.setOnCompletionListener {
+                playing = false
+                songTimeAtStart = try { it.duration.toDouble() } catch (e: Exception) { songTimeAtStart }
+            }
+            val generation = playbackGeneration
+            mediaPlayer.setOnErrorListener { _, _, _ ->
+                reportPlaybackFailure(generation)
+                true
+            }
+            player = mediaPlayer
+            mp = null
             prepared = true
             return true
         } catch (e: Exception) {
+            try { mp?.release() } catch (ignored: Exception) {}
             prepared = false
+            lastPrepareFailure = AudioPrepareFailure.DECODE_FAILED
             return false
         }
     }
@@ -190,7 +307,9 @@ class AudioEngine(private val context: Context) {
             lastMpPosReal = startRealMs
             mp.start()
             playing = true
-        } catch (e: Exception) { playing = false }
+        } catch (e: Exception) {
+            reportPlaybackFailure()
+        }
     }
 
     /** Current song time in ms, smoothed against MediaPlayer position. */
@@ -200,19 +319,20 @@ class AudioEngine(private val context: Context) {
         val real = SystemClock.elapsedRealtime()
         var t = songTimeAtStart + (real - startRealMs) * speed
         // drift correction toward mp.currentPosition (reported in media time)
-        val pos = try { mp.currentPosition } catch (e: Exception) { lastMpPos }
-        if (pos > 0) {
-            if (lastMpPosReal + 2000 < real) {
-                // snap occasionally (source of truth)
-                val mpT = songTimeAtStart + pos
-                if (Math.abs(mpT - t) < 400) {
-                    songTimeAtStart += (mpT - t) * 0.25
-                    t = songTimeAtStart + (real - startRealMs) * speed
-                }
-                lastMpPosReal = real
-            }
-            lastMpPos = pos
+        val pos = try { mp.currentPosition } catch (e: Exception) {
+            reportPlaybackFailure()
+            lastMpPos
         }
+        if (lastMpPosReal + 2000 < real) {
+            // currentPosition is already the absolute media timeline position,
+            // including a seek/resume offset; do not add songTimeAtStart again.
+            mediaClockCorrection(t, pos)?.let { correction ->
+                songTimeAtStart += correction
+                t = songTimeAtStart + (real - startRealMs) * speed
+            }
+            lastMpPosReal = real
+        }
+        lastMpPos = pos
         return t
     }
 
@@ -230,13 +350,19 @@ class AudioEngine(private val context: Context) {
         if (!playing && prepared) {
             try {
                 startRealMs = SystemClock.elapsedRealtime()
+                lastMpPos = try { player?.currentPosition ?: lastMpPos } catch (e: Exception) { lastMpPos }
+                lastMpPosReal = startRealMs
                 player?.start()
                 playing = true
-            } catch (e: Exception) {}
+            } catch (e: Exception) {
+                reportPlaybackFailure()
+            }
         }
     }
 
     fun releaseSong() {
+        playbackGeneration++
+        playbackFailureReported = false
         try { player?.release() } catch (e: Exception) {}
         player = null
         prepared = false
@@ -244,9 +370,9 @@ class AudioEngine(private val context: Context) {
     }
 
     fun setSongVolume(percent: Int) {
+        songVol = percent.coerceIn(0, 100) / 100f
         try {
-            val v = (percent.coerceIn(0, 100)) / 100f
-            player?.setVolume(v, v)
+            player?.setVolume(songVol, songVol)
         } catch (e: Exception) {}
     }
 

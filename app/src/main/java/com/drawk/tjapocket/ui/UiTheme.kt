@@ -7,25 +7,25 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.util.TypedValue
 
-/** One small visual vocabulary shared by every non-game screen and the playfield. */
+/** Fallback vocabulary used only when no OpenTaiko skin has been selected. */
 object UiTheme {
-    val Background = Color.rgb(7, 13, 23)
-    val BackgroundRaised = Color.rgb(13, 22, 35)
-    val Surface = Color.rgb(18, 31, 46)
-    val SurfaceRaised = Color.rgb(27, 43, 59)
-    val SurfaceStrong = Color.rgb(35, 52, 68)
-    val Ink = Color.rgb(245, 242, 231)
-    val Muted = Color.rgb(157, 173, 185)
-    val Rule = Color.rgb(59, 79, 96)
-    val Vermilion = Color.rgb(226, 70, 55)
-    val VermilionDeep = Color.rgb(133, 39, 40)
-    val Cyan = Color.rgb(103, 205, 211)
-    val CyanDeep = Color.rgb(37, 105, 119)
-    val Gold = Color.rgb(239, 181, 68)
-    val Balloon = Color.rgb(235, 126, 116)
-    val Green = Color.rgb(101, 198, 120)
-    val Purple = Color.rgb(167, 119, 216)
-    val Bad = Color.rgb(177, 183, 190)
+    val Background = Color.BLACK
+    val BackgroundRaised = Color.rgb(31, 15, 21)
+    val Surface = Color.rgb(48, 22, 30)
+    val SurfaceRaised = Color.rgb(74, 27, 26)
+    val SurfaceStrong = Color.rgb(108, 38, 27)
+    val Ink = Color.WHITE
+    val Muted = Color.rgb(220, 205, 205)
+    val Rule = Color.rgb(154, 88, 80)
+    val Vermilion = Color.rgb(230, 60, 40)
+    val VermilionDeep = Color.rgb(125, 28, 26)
+    val Cyan = Color.rgb(70, 145, 220)
+    val CyanDeep = Color.rgb(31, 77, 142)
+    val Gold = Color.rgb(255, 213, 62)
+    val Balloon = Color.rgb(246, 118, 92)
+    val Green = Color.rgb(100, 204, 118)
+    val Purple = Color.rgb(180, 106, 190)
+    val Bad = Color.rgb(255, 150, 130)
 
     fun Context.dp(value: Float): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -45,7 +45,9 @@ object UiTheme {
         context: Context? = null
     ): GradientDrawable = GradientDrawable().apply {
         setColor(fill)
-        cornerRadius = if (context == null) radiusDp else context.dp(radiusDp.toFloat()).toFloat()
+        // OpenTaiko's panels are hard-edged; the fallback follows that geometry
+        // so the app never presents a generic rounded-card treatment.
+        cornerRadius = 0f
         if (stroke != null) {
             val width = if (context == null) strokeDp.toInt().coerceAtLeast(1) else context.dp(strokeDp).coerceAtLeast(1)
             setStroke(width, stroke)
