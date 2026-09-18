@@ -167,7 +167,7 @@ class SongSelectView(
     private fun skinIconAction(symbol: String, description: String, size: Float = 24f, callback: () -> Unit): TextView =
         TextView(context).apply {
             text = symbol
-            textSize = sp(size)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, size)
             typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setTextColor(Color.argb(225, 255, 255, 255))

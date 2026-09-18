@@ -147,36 +147,42 @@ class ResultView(
             FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
         // OpenTaiko's result stage has no Android card footer. Keep the two
-        // mobile actions in the header hit area so the original result panel
-        // remains the visual source of truth.
+        // mobile actions in the lower-right over the panel's empty gradient,
+        // where they read as part of the skin instead of clipping the header.
         val actions = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8f), dp(18f), dp(8f))
+            setPadding(0, dp(8f), dp(24f), dp(48f))
         }
         onReplay?.let { callback ->
-            actions.addView(skinAction("リプレイ", "保存した演奏を再生", callback), LinearLayout.LayoutParams(dp(116f), dp(52f)).apply {
-                rightMargin = dp(8f)
+            actions.addView(skinAction("リプレイ", "保存した演奏を再生", callback), LinearLayout.LayoutParams(dp(160f), dp(54f)).apply {
+                rightMargin = dp(10f)
             })
         }
-        actions.addView(skinAction("もう一度", "同じ譜面をもう一度演奏", onRetry), LinearLayout.LayoutParams(dp(116f), dp(52f)).apply {
-            rightMargin = dp(8f)
+        actions.addView(skinAction("もう一度", "同じ譜面をもう一度演奏", onRetry), LinearLayout.LayoutParams(dp(160f), dp(54f)).apply {
+            rightMargin = dp(10f)
         })
-        actions.addView(skinAction("曲選択", "曲選択に戻る", onBack), LinearLayout.LayoutParams(dp(104f), dp(52f)))
+        actions.addView(skinAction("曲選択", "曲選択に戻る", onBack), LinearLayout.LayoutParams(dp(148f), dp(54f)))
         registerResultActions(actions)
-        stage.addView(actions, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(76f), Gravity.TOP or Gravity.END))
+        stage.addView(actions, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(76f), Gravity.BOTTOM or Gravity.END))
         addView(stage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     private fun skinAction(label: String, description: String, callback: () -> Unit): TextView =
         TextView(context).apply {
             text = label
-            textSize = sp(17f)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 15f)
             typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif", Typeface.BOLD)
             gravity = Gravity.CENTER
-            setTextColor(Color.rgb(32, 18, 24))
-            minHeight = dp(56f)
-            background = UiTheme.button(context, Color.argb(228, 255, 255, 255), Color.WHITE, Color.rgb(120, 30, 24), 4f)
+            setTextColor(Color.argb(235, 255, 255, 255))
+            minHeight = dp(46f)
+            // Quiet glass chips matching the song-select controls, so the mobile
+            // actions blend into the result panel instead of floating over it.
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.argb(74, 16, 12, 20))
+                cornerRadius = dp(12f).toFloat()
+                setStroke(dp(1f), Color.argb(52, 255, 255, 255))
+            }
             contentDescription = description
             isClickable = true
             isFocusable = true
@@ -407,7 +413,7 @@ class ResultView(
                 }
                 examCard.addView(TextView(context).apply {
                     text = "${examTypeName(row.exam.type)} ${"%.1f".format(row.value)} — $statusText"
-                    textSize = sp(16f)
+                    textSize = sp(14f)
                     setTextColor(statusColor)
                     setPadding(0, dp(6f), 0, 0)
                 })
