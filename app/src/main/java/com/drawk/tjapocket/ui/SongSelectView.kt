@@ -45,6 +45,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private const val SELECT_FLASH_MS = 700L
+private const val BG_FADE_MS = 600L
+private const val BG_SCROLL_PX_PER_SEC = 60.0
 
 internal fun playStatsSummary(attempt: PlayHistoryEntry): String =
     "前回 良 ${attempt.perfect} / 可 ${attempt.good} / 不可 ${attempt.bad} / 最大コンボ ${attempt.maxCombo}"
@@ -877,17 +879,60 @@ private class OpenTaikoSongSelectCanvas(
         canvas.translate(offsetX, offsetY)
         canvas.scale(scale, scale)
         skin.draw(canvas, OpenTaikoAsset.SONG_BACKGROUND, RectF(0f, 0f, virtualWidth, virtualHeight))
-        // OpenTaiko tints the song-select backdrop with the selected song's
-        // genre color, so the field shifts hue as the selection moves.
-        visibleSongs.getOrNull(selectedIndex)?.let { selected ->
-            paint.color = pastel(genreColor(selected.genre), 0.4f)
-            paint.alpha = 52
-            canvas.drawRect(0f, 0f, virtualWidth, virtualHeight, paint)
-            paint.alpha = 255
-        }
+        // OpenTaiko's scrolling genre backdrop (CStageSongSelect txGenreBack):
+        // the field is tiled with the selected song's genre texture, crossfading
+        // when the selection moves to a different genre.
+        visibleSongs.getOrNull(selectedIndex)?.let { drawGenreBackdrop(canvas, it.genre) }
         skin.drawNative(canvas, OpenTaikoAsset.SONG_HEADER, 0f, 0f)
         if (courseVisible) drawCourse(canvas) else drawSongList(canvas)
         canvas.restore()
+    }
+
+    // Scrolling genre backdrop state (OpenTaiko's txGenreBack/ctBackgroundFade).
+    private var bgGenreIdx = Int.MIN_VALUE
+    private var bgPrevGenreIdx = -1
+    private var bgGenreSwapMs = 0L
+
+    /** Scrolls the genre backdrop and keeps frames coming while it moves. */
+    private fun drawGenreBackdrop(canvas: Canvas, genre: String?) {
+        val idx = genreIndex(genre)
+        val now = SystemClock.elapsedRealtime()
+        if (bgGenreIdx == Int.MIN_VALUE) bgGenreIdx = idx
+        if (idx != bgGenreIdx) {
+            bgPrevGenreIdx = bgGenreIdx
+            bgGenreSwapMs = now
+            bgGenreIdx = idx
+        }
+        drawTiledGenreBg(canvas, bgGenreIdx, 255, now)
+        val sinceSwap = now - bgGenreSwapMs
+        if (bgPrevGenreIdx >= 0 && sinceSwap < BG_FADE_MS) {
+            drawTiledGenreBg(canvas, bgPrevGenreIdx,
+                (255 * (1f - sinceSwap / BG_FADE_MS.toFloat())).toInt(), now)
+        }
+        // The backdrop scrolls continuously (OpenTaiko's 背景スクロール用タイマー);
+        // keep frames coming at ~30fps while the screen is shown.
+        postInvalidateDelayed(33)
+    }
+
+    private fun drawTiledGenreBg(canvas: Canvas, index: Int, alpha: Int, timeMs: Long) {
+        val path = "3_SongSelect/Genre_Background/GenreBackground_$index.png"
+        val tex = skin.bitmap(path) ?: run {
+            // Fallback when the skin ships no genre backdrop: a flat wash of
+            // the genre color keeps the field from feeling inert.
+            paint.color = pastel(genreColor(null), 0.4f)
+            paint.alpha = 52
+            canvas.drawRect(0f, 0f, virtualWidth, virtualHeight, paint)
+            paint.alpha = 255
+            return
+        }
+        val tileH = virtualHeight
+        val tileW = tex.width * (tileH / tex.height.toFloat())
+        val scroll = ((timeMs * BG_SCROLL_PX_PER_SEC) % tileW).toFloat()
+        var x = -scroll
+        while (x < virtualWidth) {
+            skin.draw(canvas, path, RectF(x, 0f, x + tileW, tileH), null, alpha)
+            x += tileW
+        }
     }
 
     private fun drawSongList(canvas: Canvas) {
