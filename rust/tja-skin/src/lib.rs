@@ -16,6 +16,39 @@ pub use select::{SelectSkin, SongBar};
 pub use texture::{decode_png, from_file, LoadError};
 
 impl GameSkin {
+    /// Draw the judge popup row (0=良, 1=可, 2=不可) with slide + fade.
+    /// Judge.png is 5 rows of judge text images (CActImplJudgeText).
+    pub fn draw_judge_popup(
+        &self,
+        frame: &mut Frame,
+        row: usize,
+        x: f32,
+        y: f32,
+        gs: f32,
+        progress: f32,
+    ) {
+        let Some(tex) = &self.judge else { return };
+        let rows = 5usize;
+        let ch = tex.height / rows;
+        // CubicEaseOut(t) - 1 gives the slide-in offset (OpenTaiko moveValue).
+        let t = progress.clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3) - 1.0;
+        let alpha = if progress < 360.0 / 410.0 {
+            255.0
+        } else {
+            (255.0 * (1.0 - (progress - 360.0 / 410.0) / (50.0 / 410.0))).max(0.0)
+        };
+        let dx = x * gs + ease * self.judge_move.0 * gs;
+        let dy = y * gs + ease * self.judge_move.1 * gs;
+        let fade = (alpha / 255.0) as f32;
+        let mut blended = tex.clone();
+        for px in blended.pixels.iter_mut() {
+            let a = (((*px >> 24) & 0xFF) as f32 * fade) as u32;
+            *px = (a << 24) | (*px & 0x00FF_FFFF);
+        }
+        blended.blit(frame, 0, row * ch, tex.width, ch, dx, dy, tex.width as f32 * gs, ch as f32 * gs);
+    }
+
     /// Draw the SENote label for `row` above the note top-left (x, y).
     pub fn draw_senote(&self, frame: &mut Frame, row: usize, x: f32, y: f32, gs: f32) {
         let Some(tex) = &self.senotes else { return };
@@ -59,6 +92,9 @@ pub struct GameSkin {
     pub senotes: Option<Texture>,
     pub senote_cell: (u32, u32),
     pub senote_offset: (f32, f32),
+    /// Judge popup slide (Game_Judge_Move) and position (Game_Judge_X/Y).
+    pub judge_move: (f32, f32),
+    pub judge_pos: (f32, f32),
     /// Game_Notes_Size = [w, h] per cell (GameConfig.ini).
     pub notes_cell_w: u32,
     pub notes_cell_h: u32,
@@ -91,6 +127,24 @@ impl GameSkin {
             };
             (get("Game_SENotes_Offset_X"), get("Game_SENotes_Offset_Y"))
         };
+        let judge_single = |key: &str, default: f32| -> f32 {
+            config
+                .get(key)
+                .and_then(|v| v.split(',').next())
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
+        let judge_move = {
+            let raw = config.get("Game_Judge_Move");
+            let parts: Vec<f32> = raw
+                .map(|v| v.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect())
+                .unwrap_or_default();
+            (
+                parts.first().copied().unwrap_or(0.0),
+                parts.get(1).copied().unwrap_or(30.0),
+            )
+        };
+        let judge_pos = (judge_single("Game_Judge_X", 546.0), judge_single("Game_Judge_Y", 228.0));
         Ok(GameSkin {
             notes,
             judge,
@@ -99,6 +153,8 @@ impl GameSkin {
             senotes,
             senote_cell: (senote_w, senote_h),
             senote_offset,
+            judge_move,
+            judge_pos,
             notes_cell_w: cw,
             notes_cell_h: ch,
             resolution: config.resolution(),

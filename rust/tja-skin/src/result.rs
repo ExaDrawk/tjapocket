@@ -77,7 +77,17 @@ impl ResultSkin {
         gs: f32,
         result: &PlayResultTja,
         _now_ms: f64,
+        anim: f32,
     ) {
+        // Count-up animation: numbers roll from 0 to their final value
+        // (OpenTaiko's CActResultParameterPanel counter, sliced to one phase).
+        let anim_count = |v: i64| -> i64 { (v as f32 * anim.clamp(0.0, 1.0)).round() as i64 };
+        let score = anim_count(result.score);
+        let perfect = anim_count(result.perfect);
+        let good = anim_count(result.good);
+        let bad = anim_count(result.bad);
+        let roll_hits = anim_count(result.roll_hits);
+        let max_combo = anim_count(result.max_combo);
         let p = 0usize; // 1P
 
         // background + panel + header
@@ -147,7 +157,7 @@ impl ResultSkin {
         self.draw_number_right(
             frame,
             &self.score_number,
-            result.score,
+            score,
             10,
             self.pos("Result_Score", p).0 * gs,
             self.pos("Result_Score", p).1 * gs,
@@ -162,11 +172,11 @@ impl ResultSkin {
         let num_cell_h = self.number.height as f32 / 2.0;
         let count_interval = self.interval("Result_Number_Interval");
         let rows: [(&str, i64); 5] = [
-            ("Result_Perfect", result.perfect),
-            ("Result_Good", result.good),
-            ("Result_Miss", result.bad),
-            ("Result_Roll", result.roll_hits),
-            ("Result_MaxCombo", result.max_combo),
+            ("Result_Perfect", perfect),
+            ("Result_Good", good),
+            ("Result_Miss", bad),
+            ("Result_Roll", roll_hits),
+            ("Result_MaxCombo", max_combo),
         ];
         for (key, value) in rows {
             let (cx, cy) = self.pos(key, p);

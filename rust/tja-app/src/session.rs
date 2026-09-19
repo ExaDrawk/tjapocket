@@ -20,6 +20,10 @@ pub struct Session {
     skin_error: Option<String>,
     frame_counter: u32,
     last_hit_frame: u32,
+    /// Judge popup currently animating (row, start frame).
+    judge_anim: Option<(usize, u32)>,
+    /// Frame at which the result screen first rendered (count-up animation).
+    result_start_frame: Option<u32>,
     /// Set once the chart end check inside update() flips the engine.
     end_seen: bool,
 }
@@ -102,6 +106,8 @@ impl Session {
             skin_error,
             frame_counter: 0,
             last_hit_frame: u32::MAX,
+            judge_anim: None,
+            result_start_frame: None,
             end_seen: false,
         })
     }
@@ -147,6 +153,14 @@ impl Session {
     /// Player hit at the current playhead. Returns the judge for popups.
     pub fn tap(&mut self, don: bool) -> Option<Judge> {
         let judge = self.engine.tap(self.now_ms(), don);
+        if let Some(j) = judge {
+            let row = match j {
+                Judge::Perfect => 0,
+                Judge::Good => 1,
+                Judge::Bad => 2,
+            };
+            self.judge_anim = Some((row, self.frame_counter));
+        }
         if judge.is_some() || self.engine.active_roll(self.now_ms()).is_some() {
             self.last_hit_frame = self.frame_counter;
         }
@@ -183,6 +197,9 @@ impl Session {
             self.end_seen = true;
         }
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        if self.end_seen && self.result_start_frame.is_none() {
+            self.result_start_frame = Some(self.frame_counter);
+        }
 
         // Aspect-fit the 1920x1080 config space into the render buffer.
         let scale = (width as f32 / self.layout.resolution_x)
@@ -225,18 +242,34 @@ impl Session {
         let since_hit = self.frame_counter.wrapping_sub(self.last_hit_frame);
         scene.don_flash = since_hit < layout.drum_flash_frames;
         scene.kat_flash = false;
+        if let Some((row, start)) = self.judge_anim {
+            if self.frame_counter.wrapping_sub(start) > 26 {
+                self.judge_anim = None;
+            }
+        }
         scene.gogo = self.engine.gogo();
 
         let mut frame = Frame::new(pixels, width, height);
         if self.end_seen {
             // Result screen: skin background/panel/numbers over the play.
+            // Numbers count up over the first ~1.2s (75 frames at 60fps).
             if let (Some(_game), Some(result_skin)) = (&self.skin, &self.result_skin) {
-                result_skin.draw(&mut frame, scale, &self.engine.result(), t);
+                let elapsed = self
+                    .result_start_frame
+                    .map(|s| self.frame_counter.wrapping_sub(s))
+                    .unwrap_or(0);
+                let anim = (elapsed as f32 / 75.0).clamp(0.0, 1.0);
+                result_skin.draw(&mut frame, scale, &self.engine.result(), t, anim);
                 return;
             }
         }
         if let Some(skin) = &self.skin {
-            draw_skin_gameplay(&mut frame, &layout, skin, &scene, &skin_notes, t, scale);
+            let judge_anim = self.judge_anim.map(|(row, start)| {
+                (row, ((self.frame_counter.wrapping_sub(start)) as f32 / 26.0).clamp(0.0, 1.0))
+            });
+            draw_skin_gameplay(
+                &mut frame, &layout, skin, &scene, &skin_notes, t, scale, judge_anim,
+            );
             return;
         }
         draw_gameplay(&mut frame, &layout, &scene);
@@ -253,6 +286,7 @@ fn draw_skin_gameplay(
     skin_notes: &[(tja_core::NoteType, f32, f32, f32, Option<i32>)],
     now_ms: f64,
     scale: f32,
+    judge_anim: Option<(usize, f32)>,
 ) {
     frame.fill(layout.background_color);
 
@@ -336,6 +370,18 @@ fn draw_skin_gameplay(
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
         }
+    }
+
+    // Judge popup (良/可/不可 image) sliding over the lane (CActImplJudgeText).
+    if let Some((row, progress)) = judge_anim {
+        skin.draw_judge_popup(
+            frame,
+            row,
+            layout.judge_x / scale,
+            layout.lane_y / scale,
+            scale,
+            progress,
+        );
     }
 
     let flash = scene.don_flash || scene.kat_flash;
