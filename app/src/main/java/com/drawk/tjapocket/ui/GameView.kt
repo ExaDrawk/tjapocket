@@ -997,6 +997,11 @@ class GameView(
                 val rollY = noteOriginY() + judgeOffsetY + rollOffset.second
                 drawRoll(c, n, t, st != com.drawk.tjapocket.core.NoteState.PENDING)
                 drawOpenTaikoSENote(c, n, rollX, rollY, suddenAlpha(n, t, rollX))
+                // Daijiro 3 guides rolls too (カッ for the rim); the label rides
+                // the roll's head while it is still pending.
+                if (noteLabelsF && st == com.drawk.tjapocket.core.NoteState.PENDING) {
+                    drawNoteTapLabel(c, n.type, rollX + 60f, suddenAlpha(n, t, rollX))
+                }
                 continue
             }
             // notes before judge already judged: fade out quickly
@@ -1012,13 +1017,18 @@ class GameView(
         drawJudgeFrame(c)
     }
 
-    /** ド/カッ(大) tap guide under the note's lane position. */
+    /** ド/カッ(大) tap guide under the note's lane position. Rolls are rim
+     *  hits (カッ) like Daijiro 3 shows; balloons pop with the face (ド). */
     private fun drawNoteTapLabel(c: Canvas, type: NoteType, x: Float, alpha: Int) {
         val label = when (type) {
             NoteType.DON, NoteType.DON_HAND, NoteType.KADON -> "ド"
             NoteType.DON_BIG -> "ド(大)"
             NoteType.KAT, NoteType.KAT_HAND -> "カッ"
             NoteType.KAT_BIG -> "カッ(大)"
+            NoteType.ROLL, NoteType.ROLL_KAT, NoteType.ROLL_CLAP -> "カッ"
+            NoteType.ROLL_BIG -> "カッ(大)"
+            NoteType.BALLOON, NoteType.KUSUDAMA -> "ド"
+            NoteType.FUSE_ROLL -> "カッ"
             else -> return
         }
         pText.textSize = 30f
