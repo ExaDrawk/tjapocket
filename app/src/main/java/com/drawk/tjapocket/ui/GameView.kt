@@ -165,6 +165,7 @@ class GameView(
     // fx state
     private var judgeFx: Judge? = null
     private var judgeFxTime = -1e9
+    private var observedJudgeTime = -1e9
     private var hitFxDon = -1e9
     private var hitFxKat = -1e9
     private var comboScale = 1f
@@ -433,6 +434,13 @@ class GameView(
             engine.update(t)
             engine2?.update(t)
             engine.danJudgeTick()
+            // Autoplay judgments bypass tap(); surface them as judge popups
+            // the same way OpenTaiko shows 良/可/不可 for auto hits.
+            if (engine.lastJudgeTime != observedJudgeTime && engine.lastJudge != null) {
+                observedJudgeTime = engine.lastJudgeTime
+                judgeFx = engine.lastJudge
+                judgeFxTime = SystemClock.elapsedRealtime().toDouble()
+            }
             if (engine.balloonPopCount > seenBalloonPopCount) {
                 seenBalloonPopCount = engine.balloonPopCount
                 audio.playBalloonSe()
