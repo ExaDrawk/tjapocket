@@ -58,12 +58,22 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, skinDir, leadIn)
     }
 
-    /** Copies the bundled OpenTaiko skin assets to filesDir once. */
+    /** Copies the bundled OpenTaiko skin assets to filesDir once. Extraction
+     *  goes through a temp dir and is renamed atomically so an interrupted
+     *  copy (process death, lifecycle interruption) never looks complete. */
     private fun ensureSkinExtracted(): String {
         val out = File(filesDir, "skin")
         val marker = File(out, "Graphics/5_Game/Notes.png")
-        if (marker.exists()) return out.absolutePath
-        copyAssets("open-taiko", out)
+        if (marker.exists() && marker.length() > 0) return out.absolutePath
+        out.deleteRecursively()
+        val tmp = File(filesDir, "skin_tmp")
+        tmp.deleteRecursively()
+        copyAssets("open-taiko", tmp)
+        if (!tmp.renameTo(out)) {
+            // rename can fail across mount points; fall back to a manual move
+            if (tmp.isDirectory) tmp.copyRecursively(out, overwrite = true)
+            tmp.deleteRecursively()
+        }
         return out.absolutePath
     }
 
@@ -160,6 +170,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 val diag = IntArray(5)
                 NativeBridge.nativeDiag(handle, diag)
                 android.util.Log.i("TjaSlice", "diag skin=${diag[4]} probeLen=${diag[0]} probeBg=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight arr=${px.size}")
+                if (diag[4] == 0) {
+                    android.util.Log.i("TjaSlice", "skinError=${NativeBridge.nativeSkinError(handle)}")
+                }
                 runCatching {
                     val f = File(getExternalFilesDir(null), "frame_${dumpFrames}.png")
                     f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }

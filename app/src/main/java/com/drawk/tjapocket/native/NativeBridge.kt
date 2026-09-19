@@ -37,5 +37,7 @@ object NativeBridge {
 
     external fun nativeEndSeen(handle: Long): Boolean
 
+    external fun nativeSkinError(handle: Long): String?
+
     external fun nativeDestroy(handle: Long)
 }

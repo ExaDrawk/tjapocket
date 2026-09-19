@@ -186,6 +186,22 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiag(
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSkinError<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    _handle: jlong,
+) -> JString<'local> {
+    let text = with_session(|session| session.skin_error()).unwrap_or_default();
+    match env.new_string(&text) {
+        Ok(s) => s,
+        Err(_) => match env.new_string("") {
+            Ok(s) => s,
+            Err(_) => return JString::default(),
+        },
+    }
+}
+
 /// Final PlayResult for the result screen: 20 longs, gauge as raw bits,
 /// booleans as 0/1, dan overall status as ordinal+1 (0 = none).
 #[no_mangle]

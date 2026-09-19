@@ -14,6 +14,8 @@ pub struct Session {
     se_kat: Option<DecodedAudio>,
     /// OpenTaiko skin sprites; circles are used when absent.
     skin: Option<tja_skin::GameSkin>,
+    /// Load failure reason, surfaced through JNI diagnostics.
+    skin_error: Option<String>,
     frame_counter: u32,
     last_hit_frame: u32,
     /// Set once the chart end check inside update() flips the engine.
@@ -68,10 +70,11 @@ impl Session {
         let mut clock = AudioClock::new(sample_rate);
         clock.reset(-lead_in_ms / 1000.0);
 
+        let mut skin_error: Option<String> = None;
         let skin = skin_dir.and_then(|dir| match tja_skin::GameSkin::load(dir) {
             Ok(s) => Some(s),
             Err(e) => {
-                eprintln!("tja-skin: {e}");
+                skin_error = Some(e);
                 None
             }
         });
@@ -84,6 +87,7 @@ impl Session {
             se_don,
             se_kat,
             skin,
+            skin_error,
             frame_counter: 0,
             last_hit_frame: u32::MAX,
             end_seen: false,
@@ -117,6 +121,10 @@ impl Session {
 
     pub fn skin_loaded(&self) -> bool {
         self.skin.is_some()
+    }
+
+    pub fn skin_error(&self) -> Option<String> {
+        self.skin_error.clone()
     }
 
     /// Final PlayResult for the result screen.
@@ -253,24 +261,45 @@ fn draw_skin_gameplay(
         frame.fill_rect(*x, layout.lane_y - lane_height / 2.0, 3.0, lane_height, layout.bar_color);
     }
 
+    // The last sprite row is the hit-flash image; animation cycles rows 0..n-1
+    // (OpenTaiko Game_Notes_Anime frames).
     let rows = (skin.notes.height / skin.notes_cell_h as usize).max(1);
-    let anim_row = (now_ms.max(0.0) as usize / 64) % rows;
+    let anim_rows = if rows >= 4 { rows - 1 } else { rows };
+    let anim_row = (now_ms.max(0.0) as usize / 64) % anim_rows;
+    let cell_scale = (layout.note_radius * 2.0) / skin.notes_cell_h as f32;
     for (kind, x, y, radius) in skin_notes {
-        skin.draw_note(frame, *kind, tja_skin::note_column(*kind), anim_row, *x, *y, *radius);
+        let big_scale = if kind.big() { 1.35f32 } else { 1.0 };
+        skin.draw_note(
+            frame,
+            *kind,
+            tja_skin::note_column(*kind),
+            anim_row,
+            *x,
+            *y,
+            skin.notes_cell_h as f32 * cell_scale * big_scale / 2.0,
+        );
     }
 
     match &skin.judge {
-        Some(judge) => judge.blit(
-            frame,
-            0,
-            0,
-            judge.width,
-            judge.height,
-            layout.judge_x - layout.note_radius,
-            layout.lane_y - layout.note_radius,
-            layout.note_radius * 2.0,
-            layout.note_radius * 2.0,
-        ),
+        Some(judge) => {
+            // Judge.png is a horizontal cell sheet; cell 0 is the idle frame.
+            let cw = skin.notes_cell_w as usize;
+            let ch = skin.notes_cell_h as usize;
+            let cols = (judge.width / cw.max(1)).max(1);
+            let sw = judge.width.min(cw * cols).min(cw);
+            let sh = judge.height.min(ch);
+            judge.blit(
+                frame,
+                0,
+                0,
+                sw,
+                sh,
+                layout.judge_x - layout.note_radius,
+                layout.lane_y - layout.note_radius,
+                layout.note_radius * 2.0,
+                layout.note_radius * 2.0,
+            )
+        }
         None => {
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
