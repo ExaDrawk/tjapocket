@@ -75,6 +75,29 @@ impl SkinConfig {
         }
     }
 
+    /// Immutable copy of all parsed values for downstream loaders.
+    pub fn values_snapshot(&self) -> HashMap<String, String> {
+        self.values.clone()
+    }
+
+    /// `key=x,y,w,h` → (x, y, w, h).
+    pub fn rect4(&self, key: &str, default: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+        match self.get(key) {
+            Some(v) => {
+                let parts: Vec<u32> = v
+                    .split(',')
+                    .map(|s| s.trim().parse().unwrap_or(0))
+                    .collect();
+                if parts.len() == 4 {
+                    (parts[0], parts[1], parts[2], parts[3])
+                } else {
+                    default
+                }
+            }
+            None => default,
+        }
+    }
+
     /// `Resolution=1920,1080` → (1920.0, 1080.0).
     pub fn resolution(&self) -> (f32, f32) {
         match self.get("Resolution") {

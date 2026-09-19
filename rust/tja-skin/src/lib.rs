@@ -3,12 +3,14 @@
 //! cell math matching OpenTaiko's NotesManager (reference commit `56904e4`).
 
 pub mod config;
+pub mod result;
 pub mod texture;
 
 use tja_core::NoteType;
 use tja_render::{Frame, Texture};
 
 pub use config::SkinConfig;
+pub use result::ResultSkin;
 pub use texture::{decode_png, from_file, LoadError};
 
 /// OpenTaiko Notes.png column layout (NotesManager.NoteTextureColumn):

@@ -14,6 +14,8 @@ pub struct Session {
     se_kat: Option<DecodedAudio>,
     /// OpenTaiko skin sprites; circles are used when absent.
     skin: Option<tja_skin::GameSkin>,
+    /// Result screen skin, loaded alongside the game skin.
+    result_skin: Option<tja_skin::ResultSkin>,
     /// Load failure reason, surfaced through JNI diagnostics.
     skin_error: Option<String>,
     frame_counter: u32,
@@ -78,6 +80,15 @@ impl Session {
                 None
             }
         });
+        let result_skin = skin_dir.and_then(|dir| match tja_skin::ResultSkin::load(dir) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                if skin_error.is_none() {
+                    skin_error = Some(e);
+                }
+                None
+            }
+        });
 
         Ok(Session {
             engine,
@@ -87,6 +98,7 @@ impl Session {
             se_don,
             se_kat,
             skin,
+            result_skin,
             skin_error,
             frame_counter: 0,
             last_hit_frame: u32::MAX,
@@ -215,6 +227,13 @@ impl Session {
         scene.kat_flash = false;
 
         let mut frame = Frame::new(pixels, width, height);
+        if self.end_seen {
+            // Result screen: skin background/panel/numbers over the play.
+            if let (Some(_game), Some(result_skin)) = (&self.skin, &self.result_skin) {
+                result_skin.draw(&mut frame, scale, &self.engine.result(), t);
+                return;
+            }
+        }
         if let Some(skin) = &self.skin {
             draw_skin_gameplay(&mut frame, &layout, skin, &scene, &skin_notes, t);
             return;

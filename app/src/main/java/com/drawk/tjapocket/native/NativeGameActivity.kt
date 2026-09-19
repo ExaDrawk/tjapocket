@@ -170,9 +170,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 val diag = IntArray(5)
                 NativeBridge.nativeDiag(handle, diag)
                 android.util.Log.i("TjaSlice", "diag skin=${diag[4]} probeLen=${diag[0]} probeBg=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight arr=${px.size}")
-                if (diag[4] == 0) {
-                    android.util.Log.i("TjaSlice", "skinError=${NativeBridge.nativeSkinError(handle)}")
-                }
+                android.util.Log.i("TjaSlice", "skinError=${NativeBridge.nativeSkinError(handle)}")
                 runCatching {
                     val f = File(getExternalFilesDir(null), "frame_${dumpFrames}.png")
                     f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
@@ -217,35 +215,17 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private fun showResult() {
         if (resultShown) return
         resultShown = true
-        playing = false
-        Choreographer.getInstance().removeFrameCallback(this)
-        audioTrack?.let { try { it.stop(); it.release() } catch (_: Exception) {} }
-        audioTrack = null
+        // The Rust core keeps rendering the skinned result screen; this shell
+        // only overlays the two navigation buttons after the result appears.
 
         val out = LongArray(20)
         NativeBridge.nativeResult(handle, out)
         fun bits(v: Long) = Double.fromBits(v)
 
-        val pad = (resources.displayMetrics.density * 16).toInt()
         val col = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
-            setGravity(android.view.Gravity.CENTER)
-            setBackgroundColor(0xEE201818.toInt())
+            setGravity(android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL)
         }
-        fun label(text: String, size: Float): android.widget.TextView =
-            android.widget.TextView(this).apply {
-                this.text = text
-                textSize = size
-                setTextColor(0xFFF5EFE6.toInt())
-                setPadding(pad / 2, pad / 4, pad / 2, pad / 4)
-            }
-        col.addView(label("演奏結果", 34f))
-        col.addView(label("スコア ${out[0]}", 30f))
-        col.addView(label("良 ${out[1]}　可 ${out[2]}　不可 ${out[3]}", 24f))
-        col.addView(label("最大コンボ ${out[7]}　連打 ${out[4]}", 22f))
-        col.addView(label(if (out[9] == 1L) "クリア" else "失敗", 26f))
-        if (out[13] == 1L) col.addView(label("全良！", 24f))
-        else if (out[12] == 1L) col.addView(label("フルコンボ", 24f))
         val row = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
             setGravity(android.view.Gravity.CENTER)
@@ -255,7 +235,14 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         row.addView(button("もう一度") { recreate() })
         row.addView(button("やめる") { finish() })
         col.addView(row)
-        setContentView(col)
+
+        // Keep the skinned result screen rendered behind a transparent button
+        // layer; the Rust core owns everything else on screen.
+        col.setBackgroundColor(0x00000000)
+        addContentView(
+            col,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
     }
 
     override fun onPause() {
