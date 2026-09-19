@@ -18,3 +18,17 @@ replay_pid*
 
 # Downloaded third-party OpenTaiko installation and checkouts
 OpenTaiko/
+
+# Local debug captures and manual-test media at the repo root
+/*.png
+/*.jpg
+/*.xml
+/*.txt
+/*.mp4
+/*.zip
+/*.wav
+/*.ogg
+/*.flac
+/*.m4a
+/tools/
+/SAFTest/
