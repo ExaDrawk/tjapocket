@@ -1,7 +1,7 @@
 //! Gameplay session: engine + mixer + audio clock + slice renderer, bound
 //! together behind a small state machine the platform shell drives.
 
-use tja_audio::{decode_audio, AudioClock, DecodedAudio, Mixer};
+use tja_audio::{AudioClock, DecodedAudio, Mixer};
 use tja_core::{GameEngine, GameSettings, Judge, NoteState};
 use tja_render::{draw_gameplay, note_x, Frame, GameplayLayout, SceneState};
 
@@ -12,6 +12,8 @@ pub struct Session {
     clock: AudioClock,
     se_don: Option<DecodedAudio>,
     se_kat: Option<DecodedAudio>,
+    /// OpenTaiko skin sprites; circles are used when absent.
+    skin: Option<tja_skin::GameSkin>,
     frame_counter: u32,
     last_hit_frame: u32,
     /// Set once the chart end check inside update() flips the engine.
@@ -22,8 +24,6 @@ pub struct Session {
 pub struct CreateError(pub String);
 
 impl Session {
-    /// `lead_in_ms` of silence precedes BGM frame 0 so the first notes have
-    /// runway; the clock maps that silence to negative song time.
     pub fn new(
         chart_text: &str,
         layout_ini: &str,
@@ -31,6 +31,20 @@ impl Session {
         se_don: Option<DecodedAudio>,
         se_kat: Option<DecodedAudio>,
         lead_in_ms: f64,
+    ) -> Result<Session, CreateError> {
+        Session::new_with_skin(chart_text, layout_ini, bgm, se_don, se_kat, lead_in_ms, None)
+    }
+
+    /// Same as [`Session::new`] with an optional OpenTaiko skin directory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_skin(
+        chart_text: &str,
+        layout_ini: &str,
+        bgm: Option<DecodedAudio>,
+        se_don: Option<DecodedAudio>,
+        se_kat: Option<DecodedAudio>,
+        lead_in_ms: f64,
+        skin_dir: Option<&std::path::Path>,
     ) -> Result<Session, CreateError> {
         let song = tja_core::parse_with(
             chart_text,
@@ -54,6 +68,14 @@ impl Session {
         let mut clock = AudioClock::new(sample_rate);
         clock.reset(-lead_in_ms / 1000.0);
 
+        let skin = skin_dir.and_then(|dir| match tja_skin::GameSkin::load(dir) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("tja-skin: {e}");
+                None
+            }
+        });
+
         Ok(Session {
             engine,
             layout: GameplayLayout::from_ini(layout_ini),
@@ -61,6 +83,7 @@ impl Session {
             clock,
             se_don,
             se_kat,
+            skin,
             frame_counter: 0,
             last_hit_frame: u32::MAX,
             end_seen: false,
@@ -92,6 +115,10 @@ impl Session {
         self.end_seen
     }
 
+    pub fn skin_loaded(&self) -> bool {
+        self.skin.is_some()
+    }
+
     /// Final PlayResult for the result screen.
     pub fn result(&self) -> tja_core::PlayResultTja {
         self.engine.result()
@@ -114,22 +141,17 @@ impl Session {
     }
 
     /// Mix the next `out.len()/2` stereo frames (i16). Called from the
-    /// platform audio pump.
+    /// platform audio pump. Silence during the lead-in (negative song time).
     pub fn fill(&mut self, out: &mut [i16]) -> usize {
         let mut f32buf = vec![0.0f32; out.len()];
-        let consumed_frames;
-        let played_song_secs = self.clock.played_time();
-        if played_song_secs < 0.0 {
-            // lead-in silence still counts toward the timeline
-            consumed_frames = 0;
-        } else {
-            consumed_frames = self.mixer.fill(&mut f32buf);
+        if self.clock.played_time() >= 0.0 {
+            self.mixer.fill(&mut f32buf);
         }
         for (dst, src) in out.iter_mut().zip(f32buf.iter()) {
             *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
         }
         self.clock.note_written((out.len() / 2) as u64);
-        consumed_frames
+        0
     }
 
     /// Render one gameplay frame into an ARGB8888 buffer.
@@ -142,26 +164,25 @@ impl Session {
         }
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        let mut scene = SceneState::empty();
-        let course = self.engine.course();
-        // Scene coordinates are computed in the scaled space the renderer uses.
+        // Aspect-fit the 1920x1080 config space into the render buffer.
         let scale = (width as f32 / self.layout.resolution_x)
             .min(height as f32 / self.layout.resolution_y);
         let layout = self.layout.scaled(scale);
+        let mut scene = SceneState::empty();
+        let mut skin_notes: Vec<(tja_core::NoteType, f32, f32, f32)> = Vec::new();
+        let course = self.engine.course();
         for idx in self.engine.visible_note_indices(t - 1500.0, t + 6000.0) {
             let n = self.engine.note_at(idx);
             if self.engine.state_of(idx) != NoteState::Pending {
                 continue;
             }
             let x = note_x(&layout, n.time_ms, t, n.bpm, n.scroll);
+            let radius = if n.kind.big() { layout.big_note_radius } else { layout.note_radius };
+            skin_notes.push((n.kind, x, layout.lane_y, radius));
             scene.notes.push(tja_render::NoteDraw {
                 x,
                 y: layout.lane_y,
-                radius: if n.kind.big() {
-                    self.layout.big_note_radius
-                } else {
-                    self.layout.note_radius
-                },
+                radius,
                 don: matches!(
                     n.kind,
                     tja_core::NoteType::Don
@@ -182,16 +203,99 @@ impl Session {
             }
         }
         let since_hit = self.frame_counter.wrapping_sub(self.last_hit_frame);
-        scene.don_flash = since_hit < self.layout.drum_flash_frames;
+        scene.don_flash = since_hit < layout.drum_flash_frames;
         scene.kat_flash = false;
 
-        // Aspect-fit the 1920x1080 config space into the render buffer.
-        let scale = (width as f32 / self.layout.resolution_x)
-            .min(height as f32 / self.layout.resolution_y);
-        let layout = self.layout.scaled(scale);
         let mut frame = Frame::new(pixels, width, height);
+        if let Some(skin) = &self.skin {
+            draw_skin_gameplay(&mut frame, &layout, skin, &scene, &skin_notes, t);
+            return;
+        }
         draw_gameplay(&mut frame, &layout, &scene);
     }
+}
+
+/// Skin-driven gameplay painter: lane texture, sprite notes, judge frame and
+/// touch drum follow the same draw order as the circle fallback.
+fn draw_skin_gameplay(
+    frame: &mut Frame,
+    layout: &tja_render::GameplayLayout,
+    skin: &tja_skin::GameSkin,
+    scene: &SceneState,
+    skin_notes: &[(tja_core::NoteType, f32, f32, f32)],
+    now_ms: f64,
+) {
+    frame.fill(layout.background_color);
+
+    let lane_height = layout.note_radius * 2.0 + 24.0;
+    match &skin.lane {
+        Some(lane) => lane.blit(
+            frame,
+            0,
+            0,
+            lane.width,
+            lane.height,
+            0.0,
+            layout.lane_y - lane_height / 2.0,
+            layout.resolution_x,
+            lane_height,
+        ),
+        None => frame.fill_rect(
+            0.0,
+            layout.lane_y - lane_height / 2.0,
+            layout.resolution_x,
+            lane_height,
+            layout.lane_color,
+        ),
+    }
+
+    for x in &scene.bars {
+        frame.fill_rect(*x, layout.lane_y - lane_height / 2.0, 3.0, lane_height, layout.bar_color);
+    }
+
+    let rows = (skin.notes.height / skin.notes_cell_h as usize).max(1);
+    let anim_row = (now_ms.max(0.0) as usize / 64) % rows;
+    for (kind, x, y, radius) in skin_notes {
+        skin.draw_note(frame, *kind, tja_skin::note_column(*kind), anim_row, *x, *y, *radius);
+    }
+
+    match &skin.judge {
+        Some(judge) => judge.blit(
+            frame,
+            0,
+            0,
+            judge.width,
+            judge.height,
+            layout.judge_x - layout.note_radius,
+            layout.lane_y - layout.note_radius,
+            layout.note_radius * 2.0,
+            layout.note_radius * 2.0,
+        ),
+        None => {
+            frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
+            frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
+        }
+    }
+
+    let flash = scene.don_flash || scene.kat_flash;
+    let flash_grow = if flash { 14.0 } else { 0.0 };
+    frame.fill_circle(
+        layout.drum_cx,
+        layout.drum_cy,
+        layout.drum_radius + flash_grow / 2.0,
+        layout.drum_rim_color,
+    );
+    let face_color = if flash {
+        tja_render::blend_colors(layout.drum_face_color, 0xFF, 0xD0, 0x60, 0.45)
+    } else {
+        layout.drum_face_color
+    };
+    frame.fill_circle(
+        layout.drum_cx,
+        layout.drum_cy,
+        layout.drum_radius - 14.0 + flash_grow,
+        face_color,
+    );
 }
 
 #[cfg(test)]
@@ -217,8 +321,6 @@ mod tests {
     #[test]
     fn notes_flow_through_renderer_once_playhead_reaches_them() {
         let mut session = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
-        // simulate 3 seconds of playback
-        session.report_played(48_000 * 3 / 2); // 1.5s stereo
         session.report_played(48_000 * 3);
         let mut px = vec![0u32; 640 * 360];
         session.render(&mut px, 640, 360);
@@ -232,39 +334,14 @@ mod tests {
         session.fill(&mut out);
         assert!(out.iter().any(|v| *v != 0), "bgm samples present");
     }
-}
-
-#[cfg(test)]
-mod debug_probe {
-    use super::*;
 
     #[test]
-    fn probe_render_coverage() {
-        let mut session = Session::new(
-            "BPM:120\nCOURSE:Oni\n#START\n11111111,\n#END\n",
-            "",
-            Some(DecodedAudio { samples: vec![0.1; 48000 * 2 * 5], channels: 2, sample_rate: 48000 }),
-            None,
-            None,
-            0.0,
-        )
-        .unwrap();
-        session.report_played(48_000); // 1s stereo → played_time = 1.0s
-        let mut px = vec![0u32; 1280 * 720];
-        session.render(&mut px, 1280, 720);
-        let bg = 0xFF20_18_18u32;
-        let bg_count = px.iter().filter(|&&p| p == bg).count();
-        let zeros = px.iter().filter(|p| **p == 0).count();
-        println!("bg={} zeros={} total={}", bg_count, zeros, px.len());
-        // find bounding box of non-zero pixels
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
-        for (i, p) in px.iter().enumerate() {
-            if *p != 0 {
-                max_x = max_x.max(i % 1280);
-                max_y = max_y.max(i / 1280);
-            }
-        }
-        println!("content bbox max_x={} max_y={}", max_x, max_y);
+    fn fallback_circle_paints_pure_note_colour() {
+        let mut session = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
+        session.report_played(48_000); // 1.0s: first note at the judge line
+        let mut px = vec![0u32; 640 * 360];
+        session.render(&mut px, 640, 360);
+        let reds = px.iter().filter(|&&p| p == 0xFFE63C28).count();
+        assert!(reds > 50, "fallback don circle should paint pure red pixels");
     }
 }

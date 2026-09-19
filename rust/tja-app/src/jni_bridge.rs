@@ -27,6 +27,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
     bgm: JByteArray,
     don: JByteArray,
     kat: JByteArray,
+    skin_dir: JString,
     lead_in_ms: jdouble,
 ) -> jlong {
     let chart: String = match env.get_string(&chart) {
@@ -37,6 +38,17 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         Ok(s) => s.into(),
         Err(_) => return 0,
     };
+    let skin: Option<String> = match env.get_string(&skin_dir) {
+        Ok(s) => {
+            let p: String = s.into();
+            if p.is_empty() {
+                None
+            } else {
+                Some(p)
+            }
+        }
+        Err(_) => None,
+    };
     let read = |arr: &JByteArray| -> Vec<u8> { env.convert_byte_array(arr).unwrap_or_default() };
     let bgm_bytes = read(&bgm);
     let don_bytes = read(&don);
@@ -46,7 +58,15 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
     let se_don = if don_bytes.is_empty() { None } else { tja_audio::decode_audio(&don_bytes).ok() };
     let se_kat = if kat_bytes.is_empty() { None } else { tja_audio::decode_audio(&kat_bytes).ok() };
 
-    match Session::new(&chart, &layout, bgm, se_don, se_kat, lead_in_ms) {
+    match Session::new_with_skin(
+        &chart,
+        &layout,
+        bgm,
+        se_don,
+        se_kat,
+        lead_in_ms,
+        skin.as_deref().map(std::path::Path::new),
+    ) {
         Ok(session) => {
             *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
             1
@@ -151,7 +171,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiag(
         Ok(l) => l as usize,
         Err(_) => return,
     };
-    let mut diag = [0i32; 4];
+    let mut diag = [0i32; 5];
     with_session(|session| {
         let mut probe = vec![7u32; 100 * 100];
         session.render(&mut probe, 100, 100);
@@ -159,8 +179,9 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiag(
         diag[1] = probe.iter().filter(|&&p| p == 0xFF20_18_18).count() as i32;
         diag[2] = session.now_ms() as i32;
         diag[3] = session.score() as i32;
+        diag[4] = session.skin_loaded() as i32;
     });
-    if len >= 4 {
+    if len >= 5 {
         let _ = env.set_int_array_region(&out, 0, &diag);
     }
 }

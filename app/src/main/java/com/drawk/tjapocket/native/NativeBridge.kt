@@ -12,6 +12,7 @@ object NativeBridge {
         bgm: ByteArray,
         don: ByteArray,
         kat: ByteArray,
+        skinDir: String,
         leadInMs: Double
     ): Long
 

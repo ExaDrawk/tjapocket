@@ -163,6 +163,62 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// RGBA texture decoded from a skin asset. Pixels are straight-alpha ARGB u32.
+#[derive(Clone, Debug)]
+pub struct Texture {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+impl Texture {
+    /// Nearest-neighbour scaled blit of the source rect onto the frame.
+    /// Per-pixel alpha compositing; realtime-safe (no allocation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit(
+        &self,
+        frame: &mut Frame,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+    ) {
+        if dw <= 0.0 || dh <= 0.0 || sw == 0 || sh == 0 {
+            return;
+        }
+        let x0 = dx.max(0.0);
+        let y0 = dy.max(0.0);
+        let x1 = (dx + dw).min(frame.width as f32);
+        let y1 = (dy + dh).min(frame.height as f32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let xr = sw as f32 / dw;
+        let yr = sh as f32 / dh;
+        let mut yy = y0;
+        while yy < y1 {
+            let sy_i = sy + (((yy - dy) * yr) as usize).min(sh - 1);
+            let mut xx = x0;
+            while xx < x1 {
+                let sx_i = sx + (((xx - dx) * xr) as usize).min(sw - 1);
+                let color = self.pixels[sy_i * self.width + sx_i];
+                let a = (color >> 24) & 0xFF;
+                if a == 0 {
+                    xx += 1.0;
+                    continue;
+                }
+                frame.set(xx as i32, yy as i32, color);
+                xx += 1.0;
+            }
+            yy += 1.0;
+        }
+    }
+}
+
 fn red(c: u32) -> u32 {
     (c >> 16) & 0xFF
 }
@@ -173,6 +229,10 @@ fn green(c: u32) -> u32 {
 
 fn blue(c: u32) -> u32 {
     c & 0xFF
+}
+
+pub fn blend_colors(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
+    blend(dst, r, g, b, alpha)
 }
 
 fn blend(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
@@ -297,7 +357,7 @@ mod tests {
     fn config_overrides_apply() {
         let layout = GameplayLayout::from_ini("[Gameplay]\njudge_x=640\nnote_color_don=#00FF00\n");
         assert_eq!(layout.judge_x, 640.0);
-        assert_eq!(layout.note_color_don, 0x00FF00);
+        assert_eq!(layout.note_color_don, 0xFF00FF00); // 6-digit gains opaque alpha
         assert_eq!(layout.px_per_beat, GameplayLayout::default().px_per_beat);
     }
 }

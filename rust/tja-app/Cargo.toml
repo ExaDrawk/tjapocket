@@ -11,6 +11,7 @@ crate-type = ["lib", "cdylib"]
 tja-core = { path = "../tja-core" }
 tja-audio = { path = "../tja-audio" }
 tja-render = { path = "../tja-render" }
+tja-skin = { path = "../tja-skin" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

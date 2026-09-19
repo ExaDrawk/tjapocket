@@ -53,8 +53,31 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val kat = readAssetOrFile(intent.getStringExtra(EXTRA_KAT), "se/ka.ogg")
         val layout = assets.open("layout/gameplay.ini").bufferedReader().use { it.readText() }
         val leadIn = intent.getDoubleExtra(EXTRA_LEAD_IN, 2000.0)
+        val skinDir = ensureSkinExtracted()
 
-        handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, leadIn)
+        handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, skinDir, leadIn)
+    }
+
+    /** Copies the bundled OpenTaiko skin assets to filesDir once. */
+    private fun ensureSkinExtracted(): String {
+        val out = File(filesDir, "skin")
+        val marker = File(out, "Graphics/5_Game/Notes.png")
+        if (marker.exists()) return out.absolutePath
+        copyAssets("open-taiko", out)
+        return out.absolutePath
+    }
+
+    private fun copyAssets(assetPath: String, target: File) {
+        val children = assets.list(assetPath) ?: return
+        if (children.isEmpty()) {
+            target.parentFile?.mkdirs()
+            assets.open(assetPath).use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            return
+        }
+        target.mkdirs()
+        for (child in children) copyAssets("$assetPath/$child", File(target, child))
     }
 
     private fun readOrNull(path: String?): ByteArray? =
@@ -134,9 +157,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             NativeBridge.nativeRender(handle, px, renderWidth, renderHeight)
             bmp.setPixels(px, 0, renderWidth, 0, 0, renderWidth, renderHeight)
             if (dumpFrames % 90 == 0) {
-                val diag = IntArray(4)
+                val diag = IntArray(5)
                 NativeBridge.nativeDiag(handle, diag)
-                android.util.Log.i("TjaSlice", "diag probeLen=${diag[0]} probeBg=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight arr=${px.size}")
+                android.util.Log.i("TjaSlice", "diag skin=${diag[4]} probeLen=${diag[0]} probeBg=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight arr=${px.size}")
                 runCatching {
                     val f = File(getExternalFilesDir(null), "frame_${dumpFrames}.png")
                     f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
