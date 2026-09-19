@@ -757,8 +757,9 @@ mod tests {
         ];
         course.init_derived();
         assert_eq!(course.musical_position_at(500.0, 0), 4.0);
-        // A branch with no samples keeps the BPM fallback (Kotlin oracle).
-        assert_eq!(course.musical_position_at(500.0, 1), 60.0);
+        // Per-branch views include the common (branch < 0) samples, so branch 1
+        // interpolates the same clock like the Kotlin oracle.
+        assert_eq!(course.musical_position_at(500.0, 1), 4.0);
     }
 
     #[test]
