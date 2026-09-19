@@ -704,6 +704,35 @@ impl TjaSong {
     }
 }
 
+/// Result of one finished playthrough (Kotlin `PlayResult`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayResultTja {
+    pub score: i64,
+    pub perfect: i64,
+    pub good: i64,
+    pub bad: i64,
+    pub roll_hits: i64,
+    pub mine: i64,
+    pub mine_avoid: i64,
+    pub max_combo: i64,
+    pub gauge: f64,
+    pub cleared: bool,
+    pub total_notes: i64,
+    pub branch: i32,
+    pub full_combo: bool,
+    pub all_perfect: bool,
+    pub dan_exam_results: Vec<DanExamResult>,
+    /// Segment index whose exam made the run unqualifiable; -1 while alive.
+    pub dan_failed_segment: i32,
+    pub dan_failure_song_title: Option<String>,
+    /// 金合格 / 赤合格 / 失格 for Dan-i; None outside Dan-i.
+    pub dan_overall_status: Option<DanExamStatus>,
+    /// Tower mode: lives remaining / max at the end; -1 outside Tower.
+    pub tower_failed: bool,
+    pub tower_lives_remaining: i64,
+    pub tower_lives_max: i64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
