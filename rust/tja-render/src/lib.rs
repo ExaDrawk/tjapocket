@@ -172,6 +172,11 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Solid-colour texture (used for empty fallbacks).
+    pub fn solid(width: usize, height: usize, color: u32) -> Texture {
+        Texture { width, height, pixels: vec![color; width * height] }
+    }
+
     /// Nearest-neighbour scaled blit of the source rect onto the frame.
     /// Per-pixel alpha compositing; realtime-safe (no allocation).
     #[allow(clippy::too_many_arguments)]

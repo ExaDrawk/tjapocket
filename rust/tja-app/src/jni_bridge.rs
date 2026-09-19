@@ -261,3 +261,100 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeEndSee
 ) -> jboolean {
     with_session(|session| session.end_seen()) as u8
 }
+
+// ---- song select session ----
+
+use crate::select_session::SelectSession;
+
+static SELECT: Mutex<Option<SelectSession>> = Mutex::new(None);
+
+fn with_select<R>(f: impl FnOnce(&mut SelectSession) -> R) -> R {
+    let mut guard = SELECT.lock().unwrap_or_else(|e| e.into_inner());
+    let session = guard.as_mut().expect("select session not created");
+    f(session)
+}
+
+/// Entries are "\n"-separated lines of "title<TAB>genre<TAB>path".
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreateSelect(
+    mut env: JNIEnv,
+    _class: JClass,
+    skin_dir: JString,
+    entries: JString,
+) -> jlong {
+    let skin: String = match env.get_string(&skin_dir) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let raw: String = match env.get_string(&entries) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let mut list = Vec::new();
+    for line in raw.split('\n').filter(|l| !l.is_empty()) {
+        let mut parts = line.split('\t');
+        let title = parts.next().unwrap_or("").to_string();
+        let genre: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let path = parts.next().unwrap_or("").to_string();
+        list.push((title, genre, path));
+    }
+    let path = std::path::PathBuf::from(&skin);
+    *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(SelectSession::new(&path, list));
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectRender(
+    env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    pixels: JIntArray,
+    width: jint,
+    height: jint,
+    now_ms: jdouble,
+) {
+    let len = match env.get_array_length(&pixels) {
+        Ok(l) => l as usize,
+        Err(_) => return,
+    };
+    let mut buf = vec![0u32; len];
+    with_select(|session| session.render(&mut buf, width as usize, height as usize, now_ms));
+    // SAF: u32/i32 share layout; reinterpret for the JNI bulk copy.
+    let as_i32 = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const i32, buf.len()) };
+    let _ = env.set_int_array_region(&pixels, 0, as_i32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectMove(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    delta: jint,
+) {
+    with_select(|session| session.move_cursor(delta));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectDecide<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    _handle: jlong,
+) -> JString<'local> {
+    let path = with_select(|session| session.decide()).unwrap_or_default();
+    match env.new_string(&path) {
+        Ok(s) => s,
+        Err(_) => match env.new_string("") {
+            Ok(s) => s,
+            Err(_) => return JString::default(),
+        },
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) {
+    *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}

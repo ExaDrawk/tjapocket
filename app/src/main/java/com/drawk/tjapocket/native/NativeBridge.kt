@@ -40,4 +40,12 @@ object NativeBridge {
     external fun nativeSkinError(handle: Long): String?
 
     external fun nativeDestroy(handle: Long)
+
+    // ---- song select session ----
+
+    external fun nativeCreateSelect(skinDir: String, entries: String): Long
+    external fun nativeSelectRender(handle: Long, pixels: IntArray, width: Int, height: Int, nowMs: Double)
+    external fun nativeSelectMove(handle: Long, delta: Int)
+    external fun nativeSelectDecide(handle: Long): String?
+    external fun nativeSelectDestroy(handle: Long)
 }

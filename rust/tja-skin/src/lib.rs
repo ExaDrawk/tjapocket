@@ -4,6 +4,7 @@
 
 pub mod config;
 pub mod result;
+pub mod select;
 pub mod texture;
 
 use tja_core::NoteType;
@@ -11,6 +12,7 @@ use tja_render::{Frame, Texture};
 
 pub use config::SkinConfig;
 pub use result::ResultSkin;
+pub use select::{SelectSkin, SongBar};
 pub use texture::{decode_png, from_file, LoadError};
 
 /// OpenTaiko Notes.png column layout (NotesManager.NoteTextureColumn):

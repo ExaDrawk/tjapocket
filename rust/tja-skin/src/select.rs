@@ -1,0 +1,184 @@
+//! Song select skin: background, genre bars and selection frame laid out by
+//! SongSelectConfig.ini's 9-slot coordinates (OpenTaiko CStageSongSelect).
+
+use tja_render::{Frame, Texture};
+
+use crate::config::SkinConfig;
+use crate::texture;
+
+/// One song row shown in the bar list.
+#[derive(Clone, Debug)]
+pub struct SongBar {
+    pub title: String,
+    /// Index into the skin's Bar_Genre textures (wraps around).
+    pub genre: usize,
+}
+
+pub struct SelectSkin {
+    pub background: Texture,
+    pub bar_select: Option<Texture>,
+    /// Bar_Genre_0..N textures (948x138 strips in SimpleStyle).
+    pub bar_genres: Vec<Texture>,
+    /// Per-slot centre X in skin space (SongSelect_Bar_X).
+    pub slot_x: Vec<f32>,
+    /// Per-slot centre Y (SongSelect_Bar_Y).
+    pub slot_y: Vec<f32>,
+    /// Bar_Select top-left position + size (SongSelect_Bar_Select + native).
+    pub select_pos: (f32, f32),
+    pub select_size: Option<(f32, f32)>,
+    /// Default bar size when no genre art exists (Bar_Genre native size).
+    pub bar_size: (f32, f32),
+}
+
+impl SelectSkin {
+    /// No-skin fallback: paints a dark background and skips bars.
+    pub fn empty() -> SelectSkin {
+        SelectSkin {
+            background: Texture::solid(4, 4, 0xFF10_10_10),
+            bar_select: None,
+            bar_genres: Vec::new(),
+            slot_x: Vec::new(),
+            slot_y: Vec::new(),
+            select_pos: (0.0, 0.0),
+            select_size: None,
+            bar_size: (948.0, 138.0),
+        }
+    }
+
+    pub fn load(dir: &std::path::Path) -> Result<SelectSkin, String> {
+        let config = SkinConfig::load(dir)?;
+        let base = dir.join("Graphics/3_SongSelect");
+
+        let mut bar_genres = Vec::new();
+        let mut genre_index = 0usize;
+        loop {
+            match texture::from_file(&base.join(format!("Bar_Genre/Bar_Genre_{genre_index}.png"))) {
+                Ok(t) => {
+                    let size = (t.width as f32, t.height as f32);
+                    bar_genres.push(t);
+                    let _ = size;
+                    genre_index += 1;
+                }
+                Err(_) => break,
+            }
+        }
+
+        let slot_list = |key: &str| -> Vec<f32> {
+            config
+                .get(key)
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().parse::<f32>().unwrap_or(0.0))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let slot_x = slot_list("SongSelect_Bar_X");
+        let slot_y = slot_list("SongSelect_Bar_Y");
+
+        let select_pos = config
+            .get("SongSelect_Bar_Select")
+            .map(|v| {
+                let parts: Vec<f32> =
+                    v.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+                (parts.first().copied().unwrap_or(0.0), parts.get(1).copied().unwrap_or(0.0))
+            })
+            .unwrap_or((0.0, 0.0));
+
+        let bar_size = (
+            bar_genres.first().map(|t| t.width as f32).unwrap_or(948.0),
+            bar_genres.first().map(|t| t.height as f32).unwrap_or(138.0),
+        );
+
+        Ok(SelectSkin {
+            background: texture::from_file(&base.join("Background.png"))
+                .map_err(|e| e.to_string())?,
+            bar_select: texture::from_file(&base.join("Bar_Select.png")).ok(),
+            bar_genres,
+            slot_x,
+            slot_y,
+            select_pos,
+            select_size: None,
+            bar_size,
+        })
+    }
+
+    /// Draw the select screen. `cursor` is the selected song index; the centre
+    /// slot (middle of the slot list) holds it, neighbours radiate outward.
+    pub fn draw(
+        &self,
+        frame: &mut Frame,
+        gs: f32,
+        songs: &[SongBar],
+        cursor: usize,
+        _now_ms: f64,
+    ) {
+        self.background.blit(
+            frame,
+            0,
+            0,
+            self.background.width,
+            self.background.height,
+            0.0,
+            0.0,
+            frame.width as f32,
+            frame.height as f32,
+        );
+
+        if self.slot_x.is_empty() || self.slot_y.is_empty() {
+            return;
+        }
+        let center_slot = self.slot_y.len() / 2;
+
+        for (slot, sx) in self.slot_x.iter().enumerate() {
+            let sy = match self.slot_y.get(slot) {
+                Some(y) => y,
+                None => continue,
+            };
+            let offset = slot as i64 - center_slot as i64;
+            let song_index = cursor as i64 + offset;
+            if song_index < 0 || song_index >= songs.len() as i64 {
+                continue;
+            }
+            let song = &songs[song_index as usize];
+            let tex = if self.bar_genres.is_empty() {
+                continue;
+            } else {
+                &self.bar_genres[song.genre % self.bar_genres.len()]
+            };
+            let w = self.bar_size.0 * gs;
+            let h = self.bar_size.1 * gs;
+            tex.blit(
+                frame,
+                0,
+                0,
+                tex.width,
+                tex.height,
+                sx * gs - w / 2.0,
+                sy * gs - h / 2.0,
+                w,
+                h,
+            );
+        }
+
+        // Selection frame on top of the centre slot. Bar_Select.png stacks two
+        // frames vertically (normal / pressed); draw the top cell only.
+        if let Some(select) = &self.bar_select {
+            let (dw, dh) = self
+                .select_size
+                .unwrap_or((select.width as f32, select.height as f32 / 2.0));
+            select.blit(
+                frame,
+                0,
+                0,
+                select.width,
+                (select.height / 2).max(1),
+                self.select_pos.0 * gs,
+                self.select_pos.1 * gs,
+                dw * gs,
+                dh * gs,
+            );
+        }
+    }
+}

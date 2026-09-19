@@ -8,6 +8,11 @@
         android:allowBackup="true"
         android:supportsRtl="false">
         <activity
+            android:name=".native.NativeSelectActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity
             android:name=".native.NativeGameActivity"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
