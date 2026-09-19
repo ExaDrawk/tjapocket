@@ -7,11 +7,13 @@
 //! playback positions; all timing decisions live here.
 
 pub mod clock;
+pub mod decode;
 pub mod mixer;
 pub mod ring;
 pub mod wav;
 
 pub use clock::AudioClock;
+pub use decode::decode_audio;
 pub use mixer::{Mixer, SeVoice};
 pub use ring::SpscRing;
 pub use wav::{decode_wav, DecodedAudio, WavError};
@@ -29,6 +31,14 @@ mod tests {
         assert!((clock.played_time() - 0.5).abs() < 1e-9);
         clock.reset(0.0);
         assert_eq!(clock.song_time(), 0.0);
+    }
+
+    #[test]
+    fn unified_decode_reads_wav() {
+        let wav = wav::tests_support::sample_wav();
+        let audio = decode_audio(&wav).unwrap();
+        assert_eq!(audio.sample_rate, 44100);
+        assert_eq!(audio.channels, 2);
     }
 
     #[test]

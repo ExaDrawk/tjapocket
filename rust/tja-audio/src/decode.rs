@@ -1,0 +1,126 @@
+//! Unified audio decoder entry: WAV (own decoder) + OGG/Vorbis, MP3 and FLAC
+//! via symphonia. Everything converts to interleaved f32 at the source rate —
+//! resampling is a later, measured addition (TJA audio is typically 44.1/48k,
+//! matching device output).
+
+use crate::wav::{decode_wav, DecodedAudio, WavError};
+
+pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
+    if let Ok(audio) = decode_wav(bytes) {
+        return Ok(audio);
+    }
+    decode_symphonia(bytes)
+}
+
+fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), MediaSourceStreamOptions::default());
+    let hint = Hint::new();
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    );
+    let mut probed = probed.map_err(|e| WavError(format!("probe: {e}")))?;
+
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| WavError("no audio track".into()))?;
+    let track_id = track.id;
+    let sample_rate = track
+        .codec_params
+        .sample_rate
+        .ok_or_else(|| WavError("unknown sample rate".into()))?;
+    let mut channels: u16 = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(2);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| WavError(format!("decoder: {e}")))?;
+
+    let mut samples: Vec<f32> = Vec::new();
+    loop {
+        let packet = match probed.format.next_packet() {
+            Ok(p) => p,
+            Err(symphonia::core::errors::Error::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(symphonia::core::errors::Error::ResetRequired) => break,
+            Err(e) => return Err(WavError(format!("packet: {e}"))),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                channels = spec.channels.count() as u16;
+                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                buf.copy_interleaved_ref(decoded);
+                samples.extend_from_slice(buf.samples());
+            }
+            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(e) => return Err(WavError(format!("decode: {e}"))),
+        }
+    }
+
+    if samples.is_empty() {
+        return Err(WavError("empty stream".into()));
+    }
+    if channels == 0 {
+        channels = 2;
+    }
+    Ok(DecodedAudio { samples, channels, sample_rate })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wav_still_decodes_through_unified_entry() {
+        let wav = crate::wav::tests_support::sample_wav();
+        let audio = decode_audio(&wav).unwrap();
+        assert_eq!(audio.sample_rate, 44100);
+    }
+
+    #[test]
+    fn garbage_reports_error_without_panicking() {
+        assert!(decode_audio(b"JUNKJUNKJUNK").is_err());
+        assert!(decode_audio(&[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_probe {
+    use super::*;
+
+    /// Throwaway on-demand check against a real skin sound; skipped when the
+    /// local asset is absent so CI never depends on it.
+    #[test]
+    fn decodes_real_ogg_when_present() {
+        let path = "../../app/src/main/assets/open-taiko/Sounds/Taiko/dong.ogg";
+        let Ok(bytes) = std::fs::read(path) else {
+            println!("skip: no local ogg asset");
+            return;
+        };
+        let audio = decode_audio(&bytes).expect("real ogg decodes");
+        assert!([32000, 44100, 48000].contains(&audio.sample_rate));
+        assert!(audio.duration_secs() > 0.05);
+    }
+}

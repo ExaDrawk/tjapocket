@@ -5,3 +5,4 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+symphonia = { version = "0.5.4", features = ["ogg", "vorbis", "mp3", "flac"] }

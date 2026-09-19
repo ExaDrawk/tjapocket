@@ -167,3 +167,28 @@ mod tests {
         assert!((audio.samples[0] - 0.25).abs() < 1e-6);
     }
 }
+
+/// Test support: a minimal valid PCM16 stereo WAV used across modules.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    pub fn sample_wav() -> Vec<u8> {
+        let frames: [i16; 4] = [0, 16384, -16384, 32767];
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&((36 + frames.len() * 2) as u32).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&44100u32.to_le_bytes());
+        b.extend_from_slice(&((44100u32 * 2 * 2)).to_le_bytes());
+        b.extend_from_slice(&4u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&((frames.len() * 2) as u32).to_le_bytes());
+        for f in frames {
+            b.extend_from_slice(&f.to_le_bytes());
+        }
+        b
+    }
+}
