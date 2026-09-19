@@ -12,7 +12,7 @@ class RollLookChartTest {
             SUBTITLE:cycle
             BPM:120
             WAVE:
-            OFFSET:-2000
+            OFFSET:-2
             COURSE:Hard
             LEVEL:3
             #START
