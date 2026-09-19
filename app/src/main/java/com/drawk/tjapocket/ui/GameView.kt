@@ -14,6 +14,8 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
+import android.util.Log
+import com.drawk.tjapocket.BuildConfig
 import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -415,6 +417,24 @@ class GameView(
         }
     }
 
+    // ---- frame pacing instrumentation (debug builds) ----
+    private val frameDeltasMs = LongArray(128)
+    private var frameDeltaIdx = 0
+    private var lastFrameNs = 0L
+
+    private fun recordFrameDelta(frameTimeNanos: Long) {
+        if (lastFrameNs != 0L) {
+            frameDeltasMs[frameDeltaIdx and 127] = (frameTimeNanos - lastFrameNs) / 1_000_000L
+            frameDeltaIdx++
+            if (frameDeltaIdx % 128 == 0 && BuildConfig.DEBUG) {
+                val sb = StringBuilder(640).append("frame-ms:")
+                for (i in 0 until 128) sb.append(' ').append(frameDeltasMs[i])
+                Log.d("TjaFrame", sb.toString())
+            }
+        }
+        lastFrameNs = frameTimeNanos
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
         scheduleFrame()
     }
@@ -431,6 +451,7 @@ class GameView(
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
         if (!running) return
+        recordFrameDelta(frameTimeNanos)
         val t = songTime()
         if (!paused) {
             replay?.let { tape ->
@@ -499,9 +520,7 @@ class GameView(
     // ================= drawing =================
 
     private fun drawFrame(c: Canvas, t: Double) {
-        val jpos = judgePosition(t)
-        judgeOffsetX = jpos.first
-        judgeOffsetY = jpos.second
+        computeJudgePosition(t)
         // Layer order follows OpenTaiko's CStage演奏ドラム画面: background →
         // lane/taiko → gauge → notes → combo/score/judge → overlays.
         drawBackground(c, t)
@@ -675,8 +694,9 @@ class GameView(
         }
     }
 
-    /** Interpolated JPOSSCROLL movement; overlapping moves accumulate naturally. */
-    private fun judgePosition(t: Double): Pair<Float, Float> {
+    /** Interpolated JPOSSCROLL movement; overlapping moves accumulate naturally.
+     *  Writes straight into the judge offset fields to stay allocation-free. */
+    private fun computeJudgePosition(t: Double) {
         var x = 0f
         var y = 0f
         for (move in course.jposScrolls) {
@@ -687,7 +707,8 @@ class GameView(
             x += move.deltaX * progress.toFloat()
             y += move.deltaY * progress.toFloat()
         }
-        return x to y
+        judgeOffsetX = x
+        judgeOffsetY = y
     }
 
     private fun drawBackground(c: Canvas, t: Double) {
@@ -902,21 +923,27 @@ class GameView(
     }
 
     private fun noteX(n: TjaNote, t: Double): Float =
-        renderJudgeX() + directedOffsets(n, t).first
+        renderJudgeX() + directedOffsetsInto(n, t)[0]
 
     private fun noteY(n: TjaNote, t: Double): Float {
         val originY = if (skin == null) LANE_Y else skinScrollField.y
-        return originY + judgeOffsetY + directedOffsets(n, t).second
+        return originY + judgeOffsetY + directedOffsetsInto(n, t)[1]
     }
 
+    /** Scratch pair for directedOffsetsInto; read the component right after
+     *  each call before any other call can overwrite it. */
+    private val offsetsTmp = FloatArray(2)
+    private val offsetsTmp2 = FloatArray(2)
+
     /** OpenTaiko CStage演奏ドラム画面's nScrollDirection transform. */
-    private fun directedOffsets(
+    private fun directedOffsetsInto(
         n: TjaNote,
         t: Double,
         targetTimeMs: Double = n.timeMs,
         targetScrollPosition: Double = n.scrollPosition,
-        applyDirection: Boolean = true
-    ): Pair<Float, Float> {
+        applyDirection: Boolean = true,
+        out: FloatArray = offsetsTmp
+    ): FloatArray {
         val horizontalReference = if (
             n.suddenMoveMs.isFinite() && t < n.timeMs - n.suddenMoveMs
         ) t + n.suddenMoveMs else t
@@ -939,26 +966,32 @@ class GameView(
             branch = n.branch,
             t = t
         )
-        if (!applyDirection) return horizontal to vertical
-        return when (n.scrollDirection) {
-            1 -> 0f to -horizontal
-            2 -> 0f to horizontal
-            3 -> horizontal to -horizontal
-            4 -> horizontal to horizontal
-            5 -> -horizontal to 0f
-            6 -> -horizontal to -horizontal
-            7 -> -horizontal to horizontal
-            else -> horizontal to vertical
+        if (!applyDirection) {
+            out[0] = horizontal; out[1] = vertical
+            return out
         }
+        when (n.scrollDirection) {
+            1 -> { out[0] = 0f; out[1] = -horizontal }
+            2 -> { out[0] = 0f; out[1] = horizontal }
+            3 -> { out[0] = horizontal; out[1] = -horizontal }
+            4 -> { out[0] = horizontal; out[1] = horizontal }
+            5 -> { out[0] = -horizontal; out[1] = 0f }
+            6 -> { out[0] = -horizontal; out[1] = -horizontal }
+            7 -> { out[0] = -horizontal; out[1] = horizontal }
+            else -> { out[0] = horizontal; out[1] = vertical }
+        }
+        return out
     }
 
     private fun noteOriginY(): Float = if (skin == null) LANE_Y else skinScrollField.y
 
-    private fun rollEndPosition(n: TjaNote, t: Double, endScrollPosition: Double): Pair<Float, Float> {
-        // OpenTaiko's roll path bypasses nScrollDirection; only ordinary chips
-        // use that transform.
-        val offset = directedOffsets(n, t, n.endTimeMs, endScrollPosition, applyDirection = false)
-        return renderJudgeX() + offset.first to noteOriginY() + judgeOffsetY + offset.second
+    /** Roll/balloon tail position in canvas coordinates. OpenTaiko's roll path
+     *  bypasses nScrollDirection; only ordinary chips use that transform. */
+    private fun rollEndPositionInto(n: TjaNote, t: Double, endScrollPosition: Double, out: FloatArray): FloatArray {
+        directedOffsetsInto(n, t, n.endTimeMs, endScrollPosition, applyDirection = false, out = out)
+        out[0] += renderJudgeX()
+        out[1] += noteOriginY() + judgeOffsetY
+        return out
     }
 
     private fun drawLaneAndNotes(c: Canvas, t: Double) {
@@ -1008,15 +1041,17 @@ class GameView(
             c.drawRect(jx, jy - 104f, SPAWN_X, jy - 100f, p)
         }
 
-        val visible = viewEngine.visibleNotes(t - 500, t + 6000)
-        for ((idx, n) in visible) {
+        val visible = viewEngine.visibleNoteIndices(t - 500, t + 6000)
+        for (k in visible.indices) {
+            val idx = visible[k]
+            val n = viewEngine.noteAt(idx)
             val st = viewEngine.stateOf(idx)
             val x = noteX(n, t)
             val y = noteY(n, t)
             if (n.type.isRoll) {
-                val rollOffset = directedOffsets(n, t, applyDirection = false)
-                val rollX = renderJudgeX() + rollOffset.first
-                val rollY = noteOriginY() + judgeOffsetY + rollOffset.second
+                val rollOff = directedOffsetsInto(n, t, applyDirection = false)
+                val rollX = renderJudgeX() + rollOff[0]
+                val rollY = noteOriginY() + judgeOffsetY + rollOff[1]
                 drawRoll(c, n, t, st != com.drawk.tjapocket.core.NoteState.PENDING)
                 drawOpenTaikoSENote(c, n, rollX, rollY, suddenAlpha(n, t, rollX))
                 // Daijiro 3 guides rolls too (カッ for the rim); the label rides
@@ -1439,12 +1474,14 @@ class GameView(
         } else n.scrollPosition
         // OpenTaiko's roll renderer bypasses the ordinary #DIRECTION
         // transform. Only the chart chip path uses direction values.
-        val start = directedOffsets(n, t, applyDirection = false)
-        val end = rollEndPosition(n, t, endScrollPosition)
-        val x1 = renderJudgeX() + start.first
-        val y = noteOriginY() + judgeOffsetY + start.second
-        val endX = end.first
-        val endY = end.second
+        val startOff = directedOffsetsInto(n, t, applyDirection = false, out = offsetsTmp)
+        val startX = startOff[0]
+        val startY = startOff[1]
+        val endOff = rollEndPositionInto(n, t, endScrollPosition, offsetsTmp2)
+        val endX = endOff[0]
+        val endY = endOff[1]
+        val x1 = renderJudgeX() + startX
+        val y = noteOriginY() + judgeOffsetY + startY
         val x2 = if (n.type.isBalloon) x1 + NOTE_R * 2 else endX
         val y2 = if (n.type.isBalloon) y else endY
         val col = when (n.type) {
@@ -1502,13 +1539,13 @@ class GameView(
         } else n.scrollPosition
         // OpenTaiko draws generic rolls through a separate path; DIRECTION is
         // intentionally not applied to their head/body/tail coordinates.
-        val start = directedOffsets(n, t, applyDirection = false)
-        val end = rollEndPosition(n, t, endScrollPosition)
+        val startOff = directedOffsetsInto(n, t, applyDirection = false, out = offsetsTmp)
+        val endOff = rollEndPositionInto(n, t, endScrollPosition, offsetsTmp2)
         val alpha = if (done) 85 else 255
         val cellW = skinNotesSize.x.toInt().coerceAtLeast(1)
         val cellH = skinNotesSize.y.toInt().coerceAtLeast(1)
-        var x1 = renderJudgeX() + start.first
-        var y1 = noteOriginY() + judgeOffsetY + start.second
+        var x1 = renderJudgeX() + startOff[0]
+        var y1 = noteOriginY() + judgeOffsetY + startOff[1]
         if (n.type == NoteType.BALLOON || n.type == NoteType.KUSUDAMA) {
             // OpenTaiko holds a balloon at the judgement origin while its
             // window is active, then places it at the roll end.
@@ -1516,8 +1553,8 @@ class GameView(
                 x1 = renderJudgeX()
                 y1 = noteOriginY() + judgeOffsetY
             } else if (t > n.endTimeMs) {
-                x1 = end.first
-                y1 = end.second
+                x1 = endOff[0]
+                y1 = endOff[1]
             }
             val width = cellW * 2
             val destination = RectF(x1, y1, x1 + width, y1 + cellH)
@@ -1546,8 +1583,8 @@ class GameView(
             return
         }
 
-        val x2 = end.first
-        val y2 = end.second
+        val x2 = endOff[0]
+        val y2 = endOff[1]
         val length = hypot((x2 - x1).toDouble(), (y2 - y1).toDouble()).toFloat()
         val angle = Math.toDegrees(atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())).toFloat()
         val isFuse = n.type == NoteType.FUSE_ROLL

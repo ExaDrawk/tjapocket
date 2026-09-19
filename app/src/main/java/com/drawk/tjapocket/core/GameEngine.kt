@@ -746,17 +746,22 @@ class GameEngine(
         processSectionsThrough(t)
     }
 
-    /** Notes visible in [fromMs, toMs] for rendering. */
-    fun visibleNotes(fromMs: Double, toMs: Double): List<Pair<Int, TjaNote>> {
-        val out = ArrayList<Pair<Int, TjaNote>>()
+    /** Indices of notes visible in [fromMs, toMs] for rendering. The returned
+     *  list is a shared buffer reused across frames: consume it before the
+     *  next call (single draw pass per frame, P1 then P2 sequentially). */
+    private val visibleIdxBuf = ArrayList<Int>()
+    fun visibleNoteIndices(fromMs: Double, toMs: Double): List<Int> {
+        visibleIdxBuf.clear()
         val start = (pendingFrom - 8).coerceAtLeast(0)
         for (i in start until activeNotes.size) {
             val n = activeNotes[i]
             if (n.timeMs > toMs && n.endTimeMs > toMs) break
-            if (n.endTimeMs >= fromMs && n.timeMs <= toMs) out.add(i to n)
+            if (n.endTimeMs >= fromMs && n.timeMs <= toMs) visibleIdxBuf.add(i)
         }
-        return out
+        return visibleIdxBuf
     }
+
+    fun noteAt(idx: Int): TjaNote = activeNotes[idx]
 
     fun stateOf(idx: Int): NoteState = noteState.getOrNull(idx) ?: NoteState.DONE
 
