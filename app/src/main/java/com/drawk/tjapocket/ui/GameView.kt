@@ -119,7 +119,7 @@ class GameView(
     /** The engine the drawing functions render; swapped for the P2 lane in 2P. */
     private var viewEngine: GameEngine = engine
 
-    private val drumLayout: DrumLayout = DrumLayout.fromSkin(skin?.config)
+    private val drumLayout: DrumLayout = DrumLayout.fromSkin(skin?.config, VW, VH)
     /** Per-player bottom drums in 2P: P1 left, P2 right. */
     private val drumLayoutP1: DrumLayout = drumLayout.copy(cx = VW * 0.25f)
     private val drumLayoutP2: DrumLayout = drumLayout.copy(cx = VW * 0.75f)
@@ -168,6 +168,12 @@ class GameView(
     private var observedJudgeTime = -1e9
     private var hitFxDon = -1e9
     private var hitFxKat = -1e9
+    // OpenTaiko Mtaiko pads: left/right halves of the judge drum light up
+    // independently (stパッド状態 0=Ka_L 1=Ka_R 2=Don_L 3=Don_R).
+    private var hitFxDonL = -1e9
+    private var hitFxDonR = -1e9
+    private var hitFxKatL = -1e9
+    private var hitFxKatR = -1e9
     private var comboScale = 1f
     private var lastCombo = 0
     private var seenBalloonPopCount = 0
@@ -335,6 +341,7 @@ class GameView(
         judgeFx = null
         judgeFxTime = -1e9
         hitFxDon = -1e9; hitFxKat = -1e9
+        hitFxDonL = -1e9; hitFxDonR = -1e9; hitFxKatL = -1e9; hitFxKatR = -1e9
         seenBalloonPopCount = 0
         gogoVisualActive = false
         gogoVisualStartMs = 0.0
@@ -1293,18 +1300,36 @@ class GameView(
             SkinPoint(0f, 276f)
         )
         activeSkin.drawNative(c, OpenTaikoAsset.TAIKO_BACKGROUND, background.x, background.y)
-        activeSkin.drawNative(c, OpenTaikoAsset.TAIKO_BASE, skinTaiko.x + judgeOffsetX, skinTaiko.y + judgeOffsetY)
-        // Only light the Don/Ka face overlay while the hit flash is active;
-        // drawing it all the time made the drum look permanently pressed.
-        val hitDon = (SystemClock.elapsedRealtime().toDouble() - hitFxDon) < 120
-        val hitKat = (SystemClock.elapsedRealtime().toDouble() - hitFxKat) < 120
-        val overlay = when {
-            hitDon -> OpenTaikoAsset.TAIKO_DON
-            hitKat -> OpenTaikoAsset.TAIKO_KA
-            else -> null
+        val x = skinTaiko.x + judgeOffsetX
+        val y = skinTaiko.y + judgeOffsetY
+        activeSkin.drawNative(c, OpenTaikoAsset.TAIKO_BASE, x, y)
+        // OpenTaiko Mtaiko (CActImplMtaiko): Don/Ka sprites split into left and
+        // right halves, each pad fading linearly over 8 x 20ms frames.
+        val now = SystemClock.elapsedRealtime().toDouble()
+        drawTaikoPad(c, activeSkin, OpenTaikoAsset.TAIKO_DON, x, y, now, hitFxDonL, hitFxDonR)
+        drawTaikoPad(c, activeSkin, OpenTaikoAsset.TAIKO_KA, x, y, now, hitFxKatL, hitFxKatR)
+    }
+
+    private fun mtaikoPadAlpha(now: Double, hitAt: Double): Int {
+        val fade = (now - hitAt) / 160.0
+        return if (fade >= 1.0) 0 else (255.0 * (1.0 - fade)).toInt().coerceIn(0, 255)
+    }
+
+    private fun drawTaikoPad(
+        c: Canvas, activeSkin: OpenTaikoSkin, path: String,
+        x: Float, y: Float, now: Double, leftAt: Double, rightAt: Double
+    ) {
+        val image = activeSkin.bitmap(path) ?: return
+        val halfW = image.width / 2f
+        val alphaL = mtaikoPadAlpha(now, leftAt)
+        if (alphaL > 0) {
+            scratchRectF.set(x, y, x + halfW, y + image.height)
+            activeSkin.drawCell(c, path, 0, 0, image.width / 2, image.height, scratchRectF, alphaL)
         }
-        if (overlay != null) {
-            activeSkin.drawNative(c, overlay, skinTaiko.x + judgeOffsetX, skinTaiko.y + judgeOffsetY)
+        val alphaR = mtaikoPadAlpha(now, rightAt)
+        if (alphaR > 0) {
+            scratchRectF.set(x + halfW, y, x + halfW * 2f, y + image.height)
+            activeSkin.drawCell(c, path, 1, 0, image.width / 2, image.height, scratchRectF, alphaR)
         }
     }
 
@@ -1350,28 +1375,18 @@ class GameView(
         }
         val x = layout.cx; val y = layout.cy
         val r = layout.bodyR * bounce
-        // Daijiro 3 look: translucent dark-gray disc with a rim ring, a light
-        // face split by a center line, over the sky background.
-        p.color = UiTheme.alpha(Color.argb(255, 96, 96, 96), 170)
+        // Daijiro 3 look: black outer rim, huge white face.
+        p.color = Color.argb(255, 34, 34, 34)
         c.drawCircle(x, y, r, p)
-        pStroke.strokeWidth = r * 0.16f
-        pStroke.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 210)
-        c.drawCircle(x, y, r * 0.72f, pStroke)
-        pStroke.strokeWidth = r * 0.05f
-        pStroke.color = if (hitKat) 0xFFFFE0A0.toInt() else UiTheme.alpha(Color.WHITE, 170)
-        c.drawCircle(x, y, r * 0.62f, pStroke)
         val faceR = layout.faceR * bounce
         if (layout.faceImage != null && activeSkin != null && activeSkin.bitmap(layout.faceImage) != null) {
             drawFaceImage(c, activeSkin, layout.faceImage, layout)
         } else {
-            p.color = if (hitDon) 0xFFE63C28.toInt() else 0xFFB4B4B4.toInt()
+            p.color = if (hitDon) 0xFFE63C28.toInt() else Color.WHITE
             c.drawCircle(x, y, faceR, p)
-            pStroke.strokeWidth = 5f
-            pStroke.color = UiTheme.alpha(Color.WHITE, 200)
+            pStroke.strokeWidth = r * 0.05f
+            pStroke.color = if (hitKat) 0xFFFFE0A0.toInt() else Color.argb(255, 34, 34, 34)
             c.drawCircle(x, y, faceR, pStroke)
-            pStroke.strokeWidth = r * 0.035f
-            pStroke.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 230)
-            c.drawLine(x, y - faceR + 6f, x, y + faceR - 6f, pStroke)
         }
     }
 
@@ -2443,14 +2458,14 @@ class GameView(
         if (partner != null) {
             // Two drums: the left half drives P1, the right half drives P2.
             if (vx < VW / 2f) {
-                tap(drumLayoutP1.faceIsDon(vx, vy), eng = engine, fxLayout = drumLayoutP1)
+                tap(drumLayoutP1.faceIsDon(vx, vy), eng = engine, fxLayout = drumLayoutP1, touchX = vx)
             } else {
-                tap(drumLayoutP2.faceIsDon(vx, vy), eng = partner, fxLayout = drumLayoutP2)
+                tap(drumLayoutP2.faceIsDon(vx, vy), eng = partner, fxLayout = drumLayoutP2, touchX = vx)
             }
             return
         }
         val don = drumLayout.faceIsDon(vx, vy)
-        tap(don)
+        tap(don, touchX = vx)
     }
 
     private fun tap(
@@ -2458,7 +2473,8 @@ class GameView(
         eventTimeMs: Double? = null,
         fromReplay: Boolean = false,
         eng: GameEngine = engine,
-        fxLayout: DrumLayout = drumLayout
+        fxLayout: DrumLayout = drumLayout,
+        touchX: Float? = null
     ) {
         if (replay != null && !fromReplay) return
         val t = eventTimeMs ?: songTime()
@@ -2466,7 +2482,17 @@ class GameView(
             recordedReplay.add(ReplayEvent(t, don, if (eng == engine2) 1 else 0))
         }
         audio.playSe(don)
-        if (don) hitFxDon = SystemClock.elapsedRealtime().toDouble() else hitFxKat = SystemClock.elapsedRealtime().toDouble()
+        val now = SystemClock.elapsedRealtime().toDouble()
+        if (don) hitFxDon = now else hitFxKat = now
+        // Touch side drives which half of the judge drum flashes; inputs
+        // without a position (keyboard, replay) light both halves.
+        when (touchX?.let { it <= fxLayout.cx }) {
+            true -> if (don) hitFxDonL = now else hitFxKatL = now
+            false -> if (don) hitFxDonR = now else hitFxKatR = now
+            null -> {
+                if (don) { hitFxDonL = now; hitFxDonR = now } else { hitFxKatL = now; hitFxKatR = now }
+            }
+        }
         val j = eng.tap(t, don)
         if (j != null) {
             judgeFx = j; judgeFxTime = SystemClock.elapsedRealtime().toDouble()
@@ -2671,19 +2697,28 @@ internal data class DrumLayout(
     }
 
     companion object {
-        // Daijiro 3 exact geometry, measured from its gameplay on a 2400x1080
-        // capture: center at (11.1%, 34.8%) of the field, body radius 10% of
-        // the height, face radius 6%. Overlaps the lane translucently.
-        val DEFAULT = DrumLayout(cx = 214f, cy = 376f, bodyR = 108f, faceR = 65f)
+        // Daijiro 3 exact geometry, circle-fitted from its sample-song capture:
+        // face center at (49.94% width, 95.22% height — center just above the
+        // bottom edge), white face r=39.03% of height, thin dark outline out
+        // to 40.11%. X follows the field width, Y and radii the height.
+        fun relative(fieldW: Float, fieldH: Float): DrumLayout = DrumLayout(
+            cx = fieldW * 0.4994f,
+            cy = fieldH * 0.9522f,
+            bodyR = fieldH * 0.4011f,
+            faceR = fieldH * 0.3903f
+        )
 
-        fun fromSkin(config: OpenTaikoSkinConfig?): DrumLayout {
-            if (config == null) return DEFAULT
-            val bodyR = config.decimal("TjaPocket_Drum_BodyR", DEFAULT.bodyR).coerceAtLeast(60f)
+        val DEFAULT = relative(1920f, 1080f)
+
+        fun fromSkin(config: OpenTaikoSkinConfig?, fieldW: Float = 1920f, fieldH: Float = 1080f): DrumLayout {
+            val fallback = relative(fieldW, fieldH)
+            if (config == null) return fallback
+            val bodyR = config.decimal("TjaPocket_Drum_BodyR", fallback.bodyR).coerceAtLeast(60f)
             return DrumLayout(
-                cx = config.decimal("TjaPocket_Drum_X", DEFAULT.cx),
-                cy = config.decimal("TjaPocket_Drum_Y", DEFAULT.cy),
+                cx = config.decimal("TjaPocket_Drum_X", fallback.cx),
+                cy = config.decimal("TjaPocket_Drum_Y", fallback.cy),
                 bodyR = bodyR,
-                faceR = config.decimal("TjaPocket_Drum_FaceR", DEFAULT.faceR)
+                faceR = config.decimal("TjaPocket_Drum_FaceR", fallback.faceR)
                     .coerceIn(30f, bodyR),
                 flashMs = config.integer("TjaPocket_Drum_FlashMs", DEFAULT.flashMs).coerceAtLeast(1),
                 image = config.value("TjaPocket_Drum_Image").ifEmpty { null },

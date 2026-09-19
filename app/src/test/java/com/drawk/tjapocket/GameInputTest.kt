@@ -3,6 +3,7 @@ package com.drawk.tjapocket
 import android.view.MotionEvent
 import com.drawk.tjapocket.ui.DrumLayout
 import com.drawk.tjapocket.ui.pauseControlCanTrigger
+import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -34,13 +35,15 @@ class GameInputTest {
     }
 
     @Test fun defaultDrumMatchesDaijiroPlacement() {
-        // Measured from Daijiro 3's own gameplay: the drum sits at (11%, 35%)
-        // with a body radius of 10% of the field height, overlapping the lane
-        // translucently. Sizes here are the virtual 1920x1080 equivalents.
+        // Circle-fitted from Daijiro 3's sample-song capture: face center at
+        // (49.94% width, 95.22% height), face r=39.03% of height, outline to
+        // 40.11%. X is relative to the field width, Y/radii to the height.
         val d = DrumLayout.DEFAULT
-        assertEquals(214f, d.cx)
-        assertEquals(376f, d.cy)
-        assertEquals(108f, d.bodyR)
+        assertEquals(DrumLayout.relative(1920f, 1080f), d)
+        assertTrue(abs(d.cx - 958f) < 1f)
+        assertTrue(abs(d.cy - 1028f) < 1f)
+        assertTrue(abs(d.bodyR - 433f) < 1f)
+        assertTrue(abs(d.faceR - 421f) < 1f)
         assertTrue(d.faceIsDon(d.cx, d.cy))
     }
 
