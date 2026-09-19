@@ -32,3 +32,6 @@ OpenTaiko/
 /*.m4a
 /tools/
 /SAFTest/
+
+# Rust build artifacts
+rust/target/
