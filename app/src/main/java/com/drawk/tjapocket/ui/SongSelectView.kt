@@ -829,6 +829,8 @@ private class OpenTaikoSongSelectCanvas(
     private var offsetY = 0f
     private var selectedIndex = 0
     private var selectedCourseIndex = 0
+    /** OpenTaiko's b裏譜面: which face of the shared Oni/Edit slot is shown. */
+    private var showingUra = false
     private var courseVisible = false
     private var favoriteOnly = false
     private var recentOnly = false
@@ -1140,12 +1142,22 @@ private class OpenTaikoSongSelectCanvas(
             drawDifficultyBackPanel(canvas, position)
         }
 
+        // SimpleStyle stacks Oni and Edit on one slot; OpenTaiko switches the
+        // slot between them (b裏譜面). The switch badge on the card flips it.
+        val courseList = song.playableCourses(twoPlayerMode)
+        val oni = courseList.firstOrNull { it.index == 3 }
+        val ura = courseList.firstOrNull { it.index == 4 }
+        val oniPresent = oni != null
+        val uraPresent = ura != null
+        val showUraCard = showingUra && uraPresent
+        val showOniCard = !showUraCard && oniPresent
+
         val difficultyBar = skin.bitmap(OpenTaikoAsset.SONG_DIFFICULTY_BAR)
         if (difficultyBar != null) {
             drawDifficultyCard(canvas, difficultyBar, 0,
-                skin.config.rectangleXYWH("SongSelect_Difficulty_Bar_Back_Rect", SkinRect(0f, 0f, 129f, 354f)))
+                skin.config.rectangleXYWH("SongSelect_Difficulty_Bar_Back_Rect", SkinRect(0f, 0f, 129f, 354f)), 0f, 255)
             drawDifficultyCard(canvas, difficultyBar, 1,
-                skin.config.rectangleXYWH("SongSelect_Difficulty_Bar_Option_Rect", SkinRect(129f, 0f, 258f, 354f)))
+                skin.config.rectangleXYWH("SongSelect_Difficulty_Bar_Option_Rect", SkinRect(129f, 0f, 258f, 354f)), 0f, 255)
             for (index in 0..4) {
                 val sourceSpec = when (index) {
                     0 -> "SongSelect_Difficulty_Bar_Easy_Rect" to SkinRect(257f, 0f, 464f, 354f)
@@ -1155,13 +1167,25 @@ private class OpenTaikoSongSelectCanvas(
                     else -> "SongSelect_Difficulty_Bar_Edit_Rect" to SkinRect(1115f, 0f, 1320f, 354f)
                 }
                 val source = skin.config.rectangleXYWH(sourceSpec.first, sourceSpec.second)
-                val available = visibleSongs[selectedIndex].playableCourses(twoPlayerMode).any { it.index == index }
-                drawDifficultyCard(canvas, difficultyBar, index + 2, source, if (available) 255 else 105)
+                val available = courseList.any { it.index == index }
+                val drawn = when (index) {
+                    3 -> showOniCard
+                    4 -> showUraCard
+                    else -> true
+                }
+                drawDifficultyCard(canvas, difficultyBar, index + 2, source, 0f,
+                    if (drawn && available) 255 else if (drawn) 105 else 0)
             }
         }
 
-        for (course in song.playableCourses(twoPlayerMode)) {
+        for (course in courseList) {
             val index = course.index.coerceIn(0, 4)
+            val hide = when {
+                course.index == 3 && !showOniCard -> true
+                course.index == 4 && !showUraCard -> true
+                else -> false
+            }
+            if (hide) continue
             val position = index + 2
             drawDifficultyNumber(canvas, course.level, index)
             drawDifficultyStars(canvas, course.level, index)
@@ -1172,6 +1196,21 @@ private class OpenTaikoSongSelectCanvas(
                     x + skin.config.decimal("SongSelect_Branch_Text_Offset", 0f),
                     y + skin.config.decimal("SongSelect_Branch_Text_Offset", 0f, 1))
             }
+        }
+
+        // The switch badge: pressing it flips the Oni slot between 表 and 裏.
+        val switchHit = oniSwitchRect(oniPresent, uraPresent)
+        if (switchHit != null) {
+            paint.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 225)
+            canvas.drawCircle(switchHit.centerX(), switchHit.centerY(), 30f, paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3f
+            paint.color = UiTheme.alpha(Color.WHITE, 200)
+            canvas.drawCircle(switchHit.centerX(), switchHit.centerY(), 30f, paint)
+            paint.style = Paint.Style.FILL
+            textPaint.textSize = 26f
+            textPaint.color = Color.WHITE
+            canvas.drawText(if (showUraCard) "表" else "裏", switchHit.centerX(), switchHit.centerY() + 9f, textPaint)
         }
 
         val titleY = skin.config.decimal("SongSelect_Difficulty_Select_Title", 210f, 1)
@@ -1209,8 +1248,8 @@ private class OpenTaikoSongSelectCanvas(
         }
     }
 
-    private fun drawDifficultyCard(canvas: Canvas, image: android.graphics.Bitmap, position: Int, source: SkinRect, alpha: Int = 255) {
-        val x = skin.config.decimal("SongSelect_Difficulty_Bar_X", 383f, position)
+    private fun drawDifficultyCard(canvas: Canvas, image: android.graphics.Bitmap, position: Int, source: SkinRect, xOffset: Float = 0f, alpha: Int = 255) {
+        val x = skin.config.decimal("SongSelect_Difficulty_Bar_X", 383f, position) + xOffset
         val y = skin.config.decimal("SongSelect_Difficulty_Bar_Y", 405f, position)
         val sourceRect = rect(source)
         drawSource(canvas, OpenTaikoAsset.SONG_DIFFICULTY_BAR, image, sourceRect, x, y,
@@ -1225,10 +1264,10 @@ private class OpenTaikoSongSelectCanvas(
         drawSource(canvas, OpenTaikoAsset.SONG_DIFFICULTY, rect(source), x, y)
     }
 
-    private fun drawDifficultyNumber(canvas: Canvas, level: Int, index: Int) {
+    private fun drawDifficultyNumber(canvas: Canvas, level: Int, index: Int, xOffset: Float = 0f) {
         val image = skin.bitmap(OpenTaikoAsset.SONG_DIFFICULTY_NUMBER) ?: return
         val cellWidth = image.width / 10
-        val x = skin.config.decimal("SongSelect_Difficulty_Number_X", 747f, index)
+        val x = skin.config.decimal("SongSelect_Difficulty_Number_X", 747f, index) + xOffset
         val y = skin.config.decimal("SongSelect_Difficulty_Number_Y", 653f, index)
         val intervalX = skin.config.decimal("SongSelect_Difficulty_Number_Interval", 17f)
         val intervalY = skin.config.decimal("SongSelect_Difficulty_Number_Interval", 0f, 1)
@@ -1243,9 +1282,9 @@ private class OpenTaikoSongSelectCanvas(
         }
     }
 
-    private fun drawDifficultyStars(canvas: Canvas, level: Int, index: Int) {
+    private fun drawDifficultyStars(canvas: Canvas, level: Int, index: Int, xOffset: Float = 0f) {
         val star = skin.bitmap(OpenTaikoAsset.SONG_DIFFICULTY_STAR) ?: return
-        val x = skin.config.decimal("SongSelect_Difficulty_Star_X", 666f, index)
+        val x = skin.config.decimal("SongSelect_Difficulty_Star_X", 666f, index) + xOffset
         val y = skin.config.decimal("SongSelect_Difficulty_Star_Y", 689f, index)
         val intervalX = skin.config.decimal("SongSelect_Difficulty_Star_Interval", 15f)
         val intervalY = skin.config.decimal("SongSelect_Difficulty_Star_Interval", 0f, 1)
@@ -1284,14 +1323,14 @@ private class OpenTaikoSongSelectCanvas(
                     if (abs(delta) > 40f) {
                         if (visibleSongs.isNotEmpty()) {
                             selectedIndex = wrap(selectedIndex + if (delta > 0f) 1 else -1, visibleSongs.size)
-                            selectedCourseIndex = visibleSongs[selectedIndex].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
+                            syncUraState(); selectedCourseIndex = visibleSongs[selectedIndex].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
                             refreshDescription()
                             invalidate()
                         }
                     } else {
                         songAt(point.first, point.second)?.let { index ->
                             selectedIndex = index
-                            selectedCourseIndex = visibleSongs[index].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
+                            syncUraState(); selectedCourseIndex = visibleSongs[index].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
                             setCourseVisible(visibleSongs[index].playableCourses(twoPlayerMode).isNotEmpty())
                         }
                     }
@@ -1351,7 +1390,7 @@ private class OpenTaikoSongSelectCanvas(
     private fun moveSong(direction: Int) {
         if (visibleSongs.isEmpty()) return
         selectedIndex = wrap(selectedIndex + direction, visibleSongs.size)
-        selectedCourseIndex = visibleSongs[selectedIndex].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
+        syncUraState(); selectedCourseIndex = visibleSongs[selectedIndex].playableCourses(twoPlayerMode).firstOrNull()?.index ?: 0
         refreshDescription()
         invalidate()
     }
@@ -1369,6 +1408,15 @@ private class OpenTaikoSongSelectCanvas(
         selectedCourse(song)?.let { onPlay(song, it) }
     }
 
+    /** The flip badge sits on the Oni card's top-right corner when the song
+     *  carries both Oni and Edit courses. */
+    private fun oniSwitchRect(oniPresent: Boolean, uraPresent: Boolean): RectF? {
+        if (!oniPresent || !uraPresent) return null
+        val cardX = skin.config.decimal("SongSelect_Difficulty_Bar_X", 383f, 5)
+        val cardY = skin.config.decimal("SongSelect_Difficulty_Bar_Y", 405f, 5)
+        return RectF(cardX + 207f - 64f, cardY + 8f, cardX + 207f - 8f, cardY + 64f)
+    }
+
     private fun courseTap(x: Float, y: Float) {
         val song = visibleSongs.getOrNull(selectedIndex) ?: return
         val closeX = skin.config.decimal("SongSelect_Difficulty_Bar_X", 383f)
@@ -1377,8 +1425,28 @@ private class OpenTaikoSongSelectCanvas(
             setCourseVisible(false)
             return
         }
-        for (course in song.playableCourses(twoPlayerMode)) {
+        val courseList = song.playableCourses(twoPlayerMode)
+        val oni = courseList.firstOrNull { it.index == 3 }
+        val ura = courseList.firstOrNull { it.index == 4 }
+        // The Oni slot is the flip button: tapping the badge turns the card
+        // between 表 (Oni) and 裏 (Edit), tapping the card body plays it.
+        oniSwitchRect(oni != null, ura != null)?.let { badge ->
+            if (x in badge.left..badge.right && y in badge.top..badge.bottom) {
+                showingUra = !showingUra
+                selectedCourseIndex = if (showingUra) 4 else 3
+                refreshDescription()
+                invalidate()
+                return
+            }
+        }
+        for (course in courseList) {
             val position = course.index.coerceIn(0, 4) + 2
+            val hidden = when {
+                course.index == 3 && !showOniCard(oni, ura) -> true
+                course.index == 4 && !showUraCard(ura) -> true
+                else -> false
+            }
+            if (hidden) continue
             val cardX = skin.config.decimal("SongSelect_Difficulty_Bar_X", 639f, position)
             val cardY = skin.config.decimal("SongSelect_Difficulty_Bar_Y", 405f, position)
             if (x in cardX..(cardX + 207f) && y in cardY..(cardY + 354f)) {
@@ -1388,6 +1456,11 @@ private class OpenTaikoSongSelectCanvas(
             }
         }
     }
+
+    private fun showOniCard(oni: CourseMeta?, ura: CourseMeta?): Boolean =
+        oni != null && !(ura != null && showingUra)
+
+    private fun showUraCard(ura: CourseMeta?): Boolean = ura != null && showingUra
 
     private fun songAt(x: Float, y: Float): Int? {
         if (visibleSongs.isEmpty()) return null
@@ -1440,14 +1513,14 @@ private class OpenTaikoSongSelectCanvas(
 
     fun refresh() {
         selectedIndex = selectedIndex.coerceIn(0, (visibleSongs.size - 1).coerceAtLeast(0))
-        selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
+        syncUraState(); selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
         setCourseVisible(false)
     }
 
     fun toggleFavoriteFilter() {
         favoriteOnly = !favoriteOnly
         selectedIndex = selectedIndex.coerceIn(0, (visibleSongs.size - 1).coerceAtLeast(0))
-        selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
+        syncUraState(); selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
         setCourseVisible(false)
         refreshDescription()
         invalidate()
@@ -1456,7 +1529,7 @@ private class OpenTaikoSongSelectCanvas(
     fun setRecentOnly(enabled: Boolean) {
         recentOnly = enabled
         selectedIndex = selectedIndex.coerceIn(0, (visibleSongs.size - 1).coerceAtLeast(0))
-        selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
+        syncUraState(); selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
         setCourseVisible(false)
         refreshDescription()
         invalidate()
@@ -1465,7 +1538,7 @@ private class OpenTaikoSongSelectCanvas(
     fun setSearchQuery(query: String) {
         searchQuery = query.trim()
         selectedIndex = selectedIndex.coerceIn(0, (visibleSongs.size - 1).coerceAtLeast(0))
-        selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
+        syncUraState(); selectedCourseIndex = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode)?.firstOrNull()?.index ?: 0
         setCourseVisible(false)
         refreshDescription()
         invalidate()
@@ -1487,6 +1560,12 @@ private class OpenTaikoSongSelectCanvas(
         } else {
             "${listDescription}選択中 ${song.title}${if (isFavorite(song)) "。お気に入り" else ""}。上下キーまたはスワイプで曲を選択、決定またはタップで難易度選択${selectedBestScore(song)?.let { "。自己ベスト $it" } ?: ""}${selectedPlayStats(song)?.let { "。${playStatsSummary(it)}" } ?: ""}${song.playCount.takeIf { it > 0 }?.let { "。プレイ ${it}回" } ?: ""}"
         }
+    }
+
+    /** OpenTaiko starts on the ura face only when the song has no omote. */
+    private fun syncUraState() {
+        val courses = visibleSongs.getOrNull(selectedIndex)?.playableCourses(twoPlayerMode) ?: return
+        showingUra = courses.none { it.index == 3 } && courses.any { it.index == 4 }
     }
 
     private fun selectedCourse(song: SongEntry): CourseMeta? =

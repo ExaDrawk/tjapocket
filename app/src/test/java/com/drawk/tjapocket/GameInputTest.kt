@@ -17,7 +17,7 @@ class GameInputTest {
     @Test fun drumFaceIsDon() {
         val d = DrumLayout.DEFAULT
         assertTrue(d.faceIsDon(d.cx, d.cy))
-        assertTrue(d.faceIsDon(d.cx - 60f, d.cy + 40f))
+        assertTrue(d.faceIsDon(d.cx - 20f, d.cy + 15f))
     }
 
     @Test fun rimAndRestOfScreenAreKat() {
@@ -33,10 +33,15 @@ class GameInputTest {
         assertTrue(DrumLayout.DEFAULT.faceR < DrumLayout.DEFAULT.bodyR)
     }
 
-    @Test fun defaultDrumCoversDaijiroScale() {
-        // Daijiro 3's 中 drum is ~600px wide on a 1280 field; ours must stay in that league.
+    @Test fun defaultDrumMatchesDaijiroPlacement() {
+        // Measured from Daijiro 3's own gameplay: the drum sits at (11%, 35%)
+        // with a body radius of 10% of the field height, overlapping the lane
+        // translucently. Sizes here are the virtual 1920x1080 equivalents.
         val d = DrumLayout.DEFAULT
-        assertTrue(d.bodyR * 2f >= 600f)
+        assertEquals(214f, d.cx)
+        assertEquals(376f, d.cy)
+        assertEquals(108f, d.bodyR)
+        assertTrue(d.faceIsDon(d.cx, d.cy))
     }
 
     @Test fun bounceMotionPeaksAtTheHitAndDecays() {

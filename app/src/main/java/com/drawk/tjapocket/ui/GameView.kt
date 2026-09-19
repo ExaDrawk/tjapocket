@@ -1294,11 +1294,18 @@ class GameView(
         )
         activeSkin.drawNative(c, OpenTaikoAsset.TAIKO_BACKGROUND, background.x, background.y)
         activeSkin.drawNative(c, OpenTaikoAsset.TAIKO_BASE, skinTaiko.x + judgeOffsetX, skinTaiko.y + judgeOffsetY)
+        // Only light the Don/Ka face overlay while the hit flash is active;
+        // drawing it all the time made the drum look permanently pressed.
         val hitDon = (SystemClock.elapsedRealtime().toDouble() - hitFxDon) < 120
         val hitKat = (SystemClock.elapsedRealtime().toDouble() - hitFxKat) < 120
-        val overlay = if (hitKat) OpenTaikoAsset.TAIKO_KA else OpenTaikoAsset.TAIKO_DON
-        activeSkin.drawNative(c, overlay, skinTaiko.x + judgeOffsetX, skinTaiko.y + judgeOffsetY,
-            alpha = if (hitDon || hitKat) 255 else 235)
+        val overlay = when {
+            hitDon -> OpenTaikoAsset.TAIKO_DON
+            hitKat -> OpenTaikoAsset.TAIKO_KA
+            else -> null
+        }
+        if (overlay != null) {
+            activeSkin.drawNative(c, overlay, skinTaiko.x + judgeOffsetX, skinTaiko.y + judgeOffsetY)
+        }
     }
 
     /** Dan-i medleys show which #NEXTSONG song is currently playing. */
@@ -1343,42 +1350,33 @@ class GameView(
         }
         val x = layout.cx; val y = layout.cy
         val r = layout.bodyR * bounce
-        p.color = UiTheme.alpha(Color.BLACK, 110)
-        c.drawCircle(x + 8f, y + 14f, r + 22f, p)
-        p.color = UiTheme.VermilionDeep
-        c.drawCircle(x, y, r + 20f, p)
-        p.color = UiTheme.Ink
-        c.drawCircle(x, y, r + 10f, p)
-        p.color = if (hitKat) UiTheme.Gold else UiTheme.Vermilion
+        // Daijiro 3 look: translucent dark-gray disc with a rim ring, a light
+        // face split by a center line, over the sky background.
+        p.color = UiTheme.alpha(Color.argb(255, 96, 96, 96), 170)
         c.drawCircle(x, y, r, p)
-        // The bounce factor only moves while a hit flash decays; cache the shader
-        // by its geometry so idle frames never rebuild it.
-        val gradKey = (x.toRawBits().toLong() * 31 + y.toRawBits()) * 31 + r.roundToInt()
-        if (gradKey != bottomDrumGradientKey) {
-            bottomDrumGradientKey = gradKey
-            bottomDrumGradient = RadialGradient(x - r * 0.26f, y - r * 0.32f, r * 1.15f,
-                UiTheme.alpha(Color.WHITE, 60), UiTheme.alpha(UiTheme.VermilionDeep, 40), Shader.TileMode.CLAMP)
-        }
-        p.shader = bottomDrumGradient
-        c.drawCircle(x, y, r, p)
-        p.shader = null
+        pStroke.strokeWidth = r * 0.16f
+        pStroke.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 210)
+        c.drawCircle(x, y, r * 0.72f, pStroke)
+        pStroke.strokeWidth = r * 0.05f
+        pStroke.color = UiTheme.alpha(Color.WHITE, 170)
+        c.drawCircle(x, y, r * 0.62f, pStroke)
         val faceR = layout.faceR * bounce
         if (layout.faceImage != null && activeSkin != null && activeSkin.bitmap(layout.faceImage) != null) {
             drawFaceImage(c, activeSkin, layout.faceImage, layout)
         } else {
-            p.color = if (hitDon) 0xFFE63C28.toInt() else 0xFFFAEED2.toInt()
+            p.color = when {
+                hitDon -> 0xFFE63C28.toInt()
+                hitKat -> 0xFF78B4E0.toInt()
+                else -> 0xFFB4B4B4.toInt()
+            }
             c.drawCircle(x, y, faceR, p)
-            pStroke.strokeWidth = 6f
-            pStroke.color = if (hitDon) UiTheme.Vermilion else UiTheme.alpha(UiTheme.Ink, 130)
+            pStroke.strokeWidth = 5f
+            pStroke.color = UiTheme.alpha(Color.WHITE, 200)
             c.drawCircle(x, y, faceR, pStroke)
-            pStroke.strokeWidth = 3f
-            pStroke.color = UiTheme.alpha(UiTheme.Ink, 110)
-            c.drawLine(x, y - faceR + 10f, x, y + faceR - 10f, pStroke)
+            pStroke.strokeWidth = r * 0.035f
+            pStroke.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 230)
+            c.drawLine(x, y - faceR + 6f, x, y + faceR - 6f, pStroke)
         }
-        p.color = UiTheme.alpha(Color.BLACK, 26)
-        c.drawCircle(x, y + r * 0.34f, r * 0.10f, p)
-        c.drawCircle(x - r * 0.62f, y + r * 0.55f, r * 0.09f, p)
-        c.drawCircle(x + r * 0.62f, y + r * 0.55f, r * 0.09f, p)
     }
 
     private fun drawFaceImage(c: Canvas, activeSkin: OpenTaikoSkin, path: String, layout: DrumLayout) {
@@ -2677,7 +2675,10 @@ internal data class DrumLayout(
     }
 
     companion object {
-        val DEFAULT = DrumLayout(cx = 960f, cy = 740f, bodyR = 340f, faceR = 255f)
+        // Daijiro 3 exact geometry, measured from its gameplay on a 2400x1080
+        // capture: center at (11.1%, 34.8%) of the field, body radius 10% of
+        // the height, face radius 6%. Overlaps the lane translucently.
+        val DEFAULT = DrumLayout(cx = 214f, cy = 376f, bodyR = 108f, faceR = 65f)
 
         fun fromSkin(config: OpenTaikoSkinConfig?): DrumLayout {
             if (config == null) return DEFAULT
