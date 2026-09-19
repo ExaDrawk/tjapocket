@@ -189,7 +189,7 @@ impl Session {
             .min(height as f32 / self.layout.resolution_y);
         let layout = self.layout.scaled(scale);
         let mut scene = SceneState::empty();
-        let mut skin_notes: Vec<(tja_core::NoteType, f32, f32, f32)> = Vec::new();
+        let mut skin_notes: Vec<(tja_core::NoteType, f32, f32, f32, Option<i32>)> = Vec::new();
         let course = self.engine.course();
         for idx in self.engine.visible_note_indices(t - 1500.0, t + 6000.0) {
             let n = self.engine.note_at(idx);
@@ -198,7 +198,7 @@ impl Session {
             }
             let x = note_x(&layout, n.time_ms, t, n.bpm, n.scroll);
             let radius = if n.kind.big() { layout.big_note_radius } else { layout.note_radius };
-            skin_notes.push((n.kind, x, layout.lane_y, radius));
+            skin_notes.push((n.kind, x, layout.lane_y, radius, n.fixed_senote));
             scene.notes.push(tja_render::NoteDraw {
                 x,
                 y: layout.lane_y,
@@ -225,6 +225,7 @@ impl Session {
         let since_hit = self.frame_counter.wrapping_sub(self.last_hit_frame);
         scene.don_flash = since_hit < layout.drum_flash_frames;
         scene.kat_flash = false;
+        scene.gogo = self.engine.gogo();
 
         let mut frame = Frame::new(pixels, width, height);
         if self.end_seen {
@@ -235,7 +236,7 @@ impl Session {
             }
         }
         if let Some(skin) = &self.skin {
-            draw_skin_gameplay(&mut frame, &layout, skin, &scene, &skin_notes, t);
+            draw_skin_gameplay(&mut frame, &layout, skin, &scene, &skin_notes, t, scale);
             return;
         }
         draw_gameplay(&mut frame, &layout, &scene);
@@ -249,13 +250,15 @@ fn draw_skin_gameplay(
     layout: &tja_render::GameplayLayout,
     skin: &tja_skin::GameSkin,
     scene: &SceneState,
-    skin_notes: &[(tja_core::NoteType, f32, f32, f32)],
+    skin_notes: &[(tja_core::NoteType, f32, f32, f32, Option<i32>)],
     now_ms: f64,
+    scale: f32,
 ) {
     frame.fill(layout.background_color);
 
     let lane_height = layout.note_radius * 2.0 + 24.0;
-    match &skin.lane {
+    let lane_texture = if scene.gogo { skin.lane_gogo.as_ref() } else { skin.lane.as_ref() };
+    match lane_texture {
         Some(lane) => lane.blit(
             frame,
             0,
@@ -286,7 +289,7 @@ fn draw_skin_gameplay(
     let anim_rows = if rows >= 4 { rows - 1 } else { rows };
     let anim_row = (now_ms.max(0.0) as usize / 64) % anim_rows;
     let cell_scale = (layout.note_radius * 2.0) / skin.notes_cell_h as f32;
-    for (kind, x, y, radius) in skin_notes {
+    for (kind, x, y, radius, senote) in skin_notes {
         let big_scale = if kind.big() { 1.35f32 } else { 1.0 };
         skin.draw_note(
             frame,
@@ -297,6 +300,16 @@ fn draw_skin_gameplay(
             *y,
             skin.notes_cell_h as f32 * cell_scale * big_scale / 2.0,
         );
+        // SENote label above the note when the chart pins a row.
+        if let Some(row) = senote.and_then(|r| usize::try_from(r).ok()) {
+            skin.draw_senote(
+                frame,
+                row,
+                x - radius + skin.senote_offset.0 * scale,
+                y - radius + skin.senote_offset.1 * scale,
+                scale,
+            );
+        }
     }
 
     match &skin.judge {

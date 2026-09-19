@@ -1,6 +1,7 @@
 //! Song select skin: background, genre bars and selection frame laid out by
 //! SongSelectConfig.ini's 9-slot coordinates (OpenTaiko CStageSongSelect).
 
+use tja_render::font::draw_text;
 use tja_render::{Frame, Texture};
 
 use crate::config::SkinConfig;
@@ -28,6 +29,8 @@ pub struct SelectSkin {
     pub select_size: Option<(f32, f32)>,
     /// Default bar size when no genre art exists (Bar_Genre native size).
     pub bar_size: (f32, f32),
+    /// Song title offset inside the bar (SongSelect_Bar_Title_Offset).
+    pub title_offset: (f32, f32),
 }
 
 impl SelectSkin {
@@ -42,6 +45,7 @@ impl SelectSkin {
             select_pos: (0.0, 0.0),
             select_size: None,
             bar_size: (948.0, 138.0),
+            title_offset: (474.0, 93.0),
         }
     }
 
@@ -91,6 +95,15 @@ impl SelectSkin {
             bar_genres.first().map(|t| t.height as f32).unwrap_or(138.0),
         );
 
+        let title_offset = config
+            .get("SongSelect_Bar_Title_Offset")
+            .map(|v| {
+                let parts: Vec<f32> =
+                    v.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect();
+                (parts.first().copied().unwrap_or(0.0), parts.get(1).copied().unwrap_or(0.0))
+            })
+            .unwrap_or((474.0, 93.0));
+
         Ok(SelectSkin {
             background: texture::from_file(&base.join("Background.png"))
                 .map_err(|e| e.to_string())?,
@@ -101,6 +114,7 @@ impl SelectSkin {
             select_pos,
             select_size: None,
             bar_size,
+            title_offset,
         })
     }
 
@@ -149,17 +163,14 @@ impl SelectSkin {
             };
             let w = self.bar_size.0 * gs;
             let h = self.bar_size.1 * gs;
-            tex.blit(
-                frame,
-                0,
-                0,
-                tex.width,
-                tex.height,
-                sx * gs - w / 2.0,
-                sy * gs - h / 2.0,
-                w,
-                h,
-            );
+            let bar_left = sx * gs - w / 2.0;
+            let bar_top = sy * gs - h / 2.0;
+            tex.blit(frame, 0, 0, tex.width, tex.height, bar_left, bar_top, w, h);
+            // Title at the bar's title offset (embedded 3x5 font, slice stage;
+            // non-ASCII characters are skipped for now).
+            let tx = bar_left / gs + self.title_offset.0;
+            let ty = bar_top / gs + self.title_offset.1;
+            draw_text(frame, &song.title, tx * gs, ty * gs, 3.0 * gs.max(0.5), 0xFFFFFFFF);
         }
 
         // Selection frame on top of the centre slot. Bar_Select.png stacks two

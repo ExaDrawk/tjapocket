@@ -3,6 +3,7 @@
 //! from the config INI (OpenTaiko 1920x1080 defaults) — never from code.
 //! The GPU (wgpu) path replaces the blit later; the scene model stays.
 
+pub mod font;
 pub mod ini;
 
 use ini::Ini;
@@ -263,11 +264,19 @@ pub struct SceneState {
     pub bars: Vec<f32>,
     pub don_flash: bool,
     pub kat_flash: bool,
+    /// GOGO time active (lane background swap).
+    pub gogo: bool,
 }
 
 impl SceneState {
     pub fn empty() -> SceneState {
-        SceneState { notes: Vec::new(), bars: Vec::new(), don_flash: false, kat_flash: false }
+        SceneState {
+            notes: Vec::new(),
+            bars: Vec::new(),
+            don_flash: false,
+            kat_flash: false,
+            gogo: false,
+        }
     }
 }
 

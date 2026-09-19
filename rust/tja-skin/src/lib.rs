@@ -15,6 +15,20 @@ pub use result::ResultSkin;
 pub use select::{SelectSkin, SongBar};
 pub use texture::{decode_png, from_file, LoadError};
 
+impl GameSkin {
+    /// Draw the SENote label for `row` above the note top-left (x, y).
+    pub fn draw_senote(&self, frame: &mut Frame, row: usize, x: f32, y: f32, gs: f32) {
+        let Some(tex) = &self.senotes else { return };
+        let (cw, ch) = (self.senote_cell.0 as usize, self.senote_cell.1 as usize);
+        if row * ch + ch > tex.height {
+            return;
+        }
+        let dw = cw as f32 * gs;
+        let dh = ch as f32 * gs;
+        tex.blit(frame, 0, row * ch, cw, ch, x, y, dw, dh);
+    }
+}
+
 /// OpenTaiko Notes.png column layout (NotesManager.NoteTextureColumn):
 /// 1=ドン, 2=カッ, 3=大ドン, 4=大カッ, 5=連打, 11=風船. Column 0 is unused
 /// by the regular path (DrawNoteTexture uses these columns verbatim).
@@ -39,6 +53,12 @@ pub struct GameSkin {
     pub judge: Option<Texture>,
     /// Lane background (Graphics/5_Game/12_Lane/Background_Main.png), optional.
     pub lane: Option<Texture>,
+    /// GOGO lane background swap (12_Lane/Background_GoGo.png), optional.
+    pub lane_gogo: Option<Texture>,
+    /// SENote labels (Graphics/5_Game/SENotes.png): Game_SENote_Size cells.
+    pub senotes: Option<Texture>,
+    pub senote_cell: (u32, u32),
+    pub senote_offset: (f32, f32),
     /// Game_Notes_Size = [w, h] per cell (GameConfig.ini).
     pub notes_cell_w: u32,
     pub notes_cell_h: u32,
@@ -55,11 +75,30 @@ impl GameSkin {
             texture::from_file(&dir.join("Graphics/5_Game/Notes.png"))
                 .map_err(|e| e.to_string())?;
         let judge = texture::from_file(&dir.join("Graphics/5_Game/Judge.png")).ok();
-        let lane = texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_Main.png")).ok();
+        let lane =
+            texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_Main.png")).ok();
+        let lane_gogo =
+            texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_GoGo.png")).ok();
+        let senotes = texture::from_file(&dir.join("Graphics/5_Game/SENotes.png")).ok();
+        let (senote_w, senote_h) = config.size2("Game_SENote_Size", (204, 45));
+        let senote_offset = {
+            let get = |key: &str| -> f32 {
+                config
+                    .get(key)
+                    .and_then(|v| v.split(',').next())
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0.0)
+            };
+            (get("Game_SENotes_Offset_X"), get("Game_SENotes_Offset_Y"))
+        };
         Ok(GameSkin {
             notes,
             judge,
             lane,
+            lane_gogo,
+            senotes,
+            senote_cell: (senote_w, senote_h),
+            senote_offset,
             notes_cell_w: cw,
             notes_cell_h: ch,
             resolution: config.resolution(),
