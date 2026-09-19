@@ -2105,11 +2105,11 @@ class GameView(
         val alpha = (255.0 * (1.0 - elapsed / 380.0)).toInt().coerceIn(0, 255)
         val x = skinJudge.x
         val y = skinJudge.y
-        // Cell size follows the sprite (SimpleStyle ships 5 rows) with a
-        // Game_Judge_Size override so other skins keep working.
+        // Cell size follows OpenTaiko's Tx.Judge convention (height/5 rows,
+        // full sprite width per cell) with a Game_Judge_Size override.
         val judgeImage = skin?.bitmap(OpenTaikoAsset.GAME_JUDGE)
-        val cellW = skin?.config?.decimal("Game_Judge_Size", 135f, 0)?.coerceAtLeast(1f)
-            ?: 135f
+        val cellW = skin?.config?.decimal("Game_Judge_Size",
+            (judgeImage?.width?.toFloat() ?: 135f), 0)?.coerceAtLeast(1f) ?: 135f
         val cellH = skin?.config?.decimal("Game_Judge_Size",
             (judgeImage?.height?.toFloat() ?: 450f) / 5f, 1)?.coerceAtLeast(1f) ?: 90f
         if (judgeImage != null && skin?.drawCell(c, OpenTaikoAsset.GAME_JUDGE, 0, row,
