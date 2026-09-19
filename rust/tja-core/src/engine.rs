@@ -1249,7 +1249,7 @@ impl GameEngine {
         let counters = self.dan_counters();
         let remaining = self.pending_judgeable();
         for live_index in 0..lives_len {
-            let (locked, exam) = {
+            let (locked, exam, _segment) = {
                 let live = &self.dan_lives.as_ref().unwrap()[live_index];
                 (live.locked, live.exam.clone(), live.segment)
             };
