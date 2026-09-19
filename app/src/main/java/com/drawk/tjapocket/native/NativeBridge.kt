@@ -13,6 +13,7 @@ object NativeBridge {
         don: ByteArray,
         kat: ByteArray,
         skinDir: String,
+        autoPlay: Boolean,
         leadInMs: Double
     ): Long
 

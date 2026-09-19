@@ -3,7 +3,7 @@
 
 use tja_audio::{AudioClock, DecodedAudio, Mixer};
 use tja_core::{GameEngine, GameSettings, Judge, NoteState};
-use tja_render::{draw_gameplay, note_x, Frame, GameplayLayout, SceneState};
+use tja_render::{draw_gameplay, draw_text, note_x, Frame, GameplayLayout, SceneState};
 
 pub struct Session {
     engine: GameEngine,
@@ -40,7 +40,7 @@ impl Session {
         se_kat: Option<DecodedAudio>,
         lead_in_ms: f64,
     ) -> Result<Session, CreateError> {
-        Session::new_with_skin(chart_text, layout_ini, bgm, se_don, se_kat, lead_in_ms, None)
+        Session::new_with_skin(chart_text, layout_ini, bgm, se_don, se_kat, lead_in_ms, None, false)
     }
 
     /// Same as [`Session::new`] with an optional OpenTaiko skin directory.
@@ -53,6 +53,7 @@ impl Session {
         se_kat: Option<DecodedAudio>,
         lead_in_ms: f64,
         skin_dir: Option<&std::path::Path>,
+        auto_play: bool,
     ) -> Result<Session, CreateError> {
         let song = tja_core::parse_with(
             chart_text,
@@ -70,7 +71,10 @@ impl Session {
             channels: 2,
             sample_rate,
         });
-        let mut engine = GameEngine::new(course, GameSettings::default());
+        let mut engine = GameEngine::new(
+            course,
+            GameSettings { auto_play, ..GameSettings::default() },
+        );
         engine.start();
 
         let mut clock = AudioClock::new(sample_rate);
@@ -248,6 +252,7 @@ impl Session {
             }
         }
         scene.gogo = self.engine.gogo();
+        scene.combo = self.engine.combo().max(0) as u32;
 
         let mut frame = Frame::new(pixels, width, height);
         if self.end_seen {
@@ -370,6 +375,11 @@ fn draw_skin_gameplay(
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
             frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
         }
+    }
+
+    // Combo counter (temporary font drawing until Combo textures land).
+    if scene.combo > 0 {
+        draw_text(frame, &scene.combo.to_string(), layout.combo_x, layout.combo_y, 4.0, 0xFFFFFFFF);
     }
 
     // Judge popup (良/可/不可 image) sliding over the lane (CActImplJudgeText).

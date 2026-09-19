@@ -55,7 +55,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val leadIn = intent.getDoubleExtra(EXTRA_LEAD_IN, 2000.0)
         val skinDir = ensureSkinExtracted()
 
-        handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, skinDir, leadIn)
+        val autoPlay = intent.getBooleanExtra(EXTRA_AUTO_PLAY, false)
+        handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, skinDir, autoPlay, leadIn)
     }
 
     /** Copies the bundled OpenTaiko skin assets to filesDir once. Extraction
@@ -278,5 +279,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         const val EXTRA_DON = "don"
         const val EXTRA_KAT = "kat"
         const val EXTRA_LEAD_IN = "leadIn"
+        const val EXTRA_AUTO_PLAY = "autoPlay"
     }
 }

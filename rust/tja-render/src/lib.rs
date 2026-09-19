@@ -6,6 +6,7 @@
 pub mod font;
 pub mod ini;
 
+pub use font::draw_text;
 use ini::Ini;
 
 /// OpenTaiko's gameplay layout in the 1920x1080 skin space. Every field is a
@@ -32,6 +33,9 @@ pub struct GameplayLayout {
     pub drum_face_color: u32,
     pub drum_rim_color: u32,
     pub drum_flash_frames: u32,
+    /// Combo counter position in skin space (above the judge circle).
+    pub combo_x: f32,
+    pub combo_y: f32,
 }
 
 impl Default for GameplayLayout {
@@ -55,6 +59,8 @@ impl Default for GameplayLayout {
             drum_face_color: 0xFFF5EFE6,
             drum_rim_color: 0xFF30281F,
             drum_flash_frames: 6,
+            combo_x: 546.0,
+            combo_y: 150.0,
         }
     }
 }
@@ -98,6 +104,8 @@ impl GameplayLayout {
             drum_rim_color: ini.u32_hex("Gameplay", "drum_rim_color", d.drum_rim_color),
             drum_flash_frames: ini.f32("Gameplay", "drum_flash_frames", d.drum_flash_frames as f32)
                 as u32,
+            combo_x: ini.f32("Gameplay", "combo_x", d.combo_x),
+            combo_y: ini.f32("Gameplay", "combo_y", d.combo_y),
         }
     }
 }
@@ -266,6 +274,8 @@ pub struct SceneState {
     pub kat_flash: bool,
     /// GOGO time active (lane background swap).
     pub gogo: bool,
+    /// Current combo count (0 hides the counter).
+    pub combo: u32,
 }
 
 impl SceneState {
@@ -276,6 +286,7 @@ impl SceneState {
             don_flash: false,
             kat_flash: false,
             gogo: false,
+            combo: 0,
         }
     }
 }
@@ -304,6 +315,11 @@ pub fn draw_gameplay(frame: &mut Frame, layout: &GameplayLayout, state: &SceneSt
     for note in &state.notes {
         let color = if note.don { layout.note_color_don } else { layout.note_color_kat };
         frame.fill_circle(note.x, note.y, note.radius, color);
+    }
+
+    // Combo counter (temporary font drawing until Combo textures land).
+    if state.combo > 0 {
+        draw_text(frame, &state.combo.to_string(), layout.combo_x, layout.combo_y, 4.0, 0xFFFFFFFF);
     }
 
     // judge frame ring

@@ -28,6 +28,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
     don: JByteArray,
     kat: JByteArray,
     skin_dir: JString,
+    auto_play: jboolean,
     lead_in_ms: jdouble,
 ) -> jlong {
     let chart: String = match env.get_string(&chart) {
@@ -66,6 +67,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         se_kat,
         lead_in_ms,
         skin.as_deref().map(std::path::Path::new),
+        auto_play != 0,
     ) {
         Ok(session) => {
             *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
