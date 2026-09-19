@@ -43,8 +43,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        val chart = intent.getStringExtra(EXTRA_CHART)?.let(::readOrNull).orEmpty()
-        val audio = intent.getStringExtra(EXTRA_AUDIO)?.let(::readOrNull) ?: ByteArray(0)
+        val chart = intent.getStringExtra(EXTRA_CHART)
+            ?.let { runCatching { File(it).readText() }.getOrNull() }
+            ?: runCatching { File(getExternalFilesDir(null), "bench.tja").readText() }.getOrNull()
+            .orEmptyText()
+        val audio = intent.getStringExtra(EXTRA_AUDIO)?.let(::readOrNull)
+            ?: runCatching { File(getExternalFilesDir(null), "bench.wav").readBytes() }.getOrDefault(ByteArray(0))
         val don = readAssetOrFile(intent.getStringExtra(EXTRA_DON), "se/don.ogg")
         val kat = readAssetOrFile(intent.getStringExtra(EXTRA_KAT), "se/ka.ogg")
         val layout = assets.open("layout/gameplay.ini").bufferedReader().use { it.readText() }
@@ -55,6 +59,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private fun readOrNull(path: String?): ByteArray? =
         path?.let { runCatching { File(it).readBytes() }.getOrNull() }
+
+    private fun String?.orEmptyText(): String = this ?: ""
 
     private fun readAssetOrFile(path: String?, asset: String): ByteArray =
         path?.let { runCatching { File(it).readBytes() }.getOrNull() }
@@ -97,6 +103,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         Choreographer.getInstance().postFrameCallback(this)
     }
 
+    private var dumpFrames = 0
+
     override fun doFrame(frameTimeNanos: Long) {
         if (!playing) return
         val bmp = bitmap
@@ -104,6 +112,17 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         if (bmp != null && px != null && surface.holder.surface.isValid) {
             NativeBridge.nativeRender(handle, px, renderWidth, renderHeight)
             bmp.setPixels(px, 0, renderWidth, 0, 0, renderWidth, renderHeight)
+            if (dumpFrames % 90 == 0) {
+                val diag = IntArray(4)
+                NativeBridge.nativeDiag(handle, diag)
+                android.util.Log.i("TjaSlice", "diag probeLen=${diag[0]} probeBg=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight arr=${px.size}")
+                runCatching {
+                    val f = File(getExternalFilesDir(null), "frame_${dumpFrames}.png")
+                    f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                }
+                android.util.Log.i("TjaSlice", "frame=${dumpFrames} surface=${surface.width}x${surface.height}")
+            }
+            dumpFrames++
             val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) surface.holder.lockHardwareCanvas() else surface.holder.lockCanvas()
             if (canvas != null) {
                 try {

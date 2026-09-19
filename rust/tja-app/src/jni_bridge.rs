@@ -19,7 +19,7 @@ fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeCreateSession(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreateSession(
     mut env: JNIEnv,
     _class: JClass,
     chart: JString,
@@ -56,7 +56,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeCreateSession
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeFill(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeFill(
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
@@ -76,7 +76,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeFill(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeReportPlayed(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeReportPlayed(
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
@@ -86,7 +86,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeReportPlayed(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeTap(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTap(
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
@@ -102,7 +102,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeTap(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeNowMs(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeNowMs(
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
@@ -111,7 +111,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeNowMs(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeRender(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender(
     env: JNIEnv,
     _class: JClass,
     _handle: jlong,
@@ -131,10 +131,36 @@ pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeRender(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeDestroy(
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDestroy(
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
 ) {
     *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Diagnostics for the slice: [len, bg_count, frame_counter, played_ms_bits].
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiag(
+    env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    out: JIntArray,
+) {
+    let len = match env.get_array_length(&out) {
+        Ok(l) => l as usize,
+        Err(_) => return,
+    };
+    let mut diag = [0i32; 4];
+    with_session(|session| {
+        let mut probe = vec![7u32; 100 * 100];
+        session.render(&mut probe, 100, 100);
+        diag[0] = probe.len() as i32;
+        diag[1] = probe.iter().filter(|&&p| p == 0xFF20_18_18).count() as i32;
+        diag[2] = session.now_ms() as i32;
+        diag[3] = session.score() as i32;
+    });
+    if len >= 4 {
+        let _ = env.set_int_array_region(&out, 0, &diag);
+    }
 }

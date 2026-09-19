@@ -29,5 +29,7 @@ object NativeBridge {
     /** Renders one ARGB8888 frame into [pixels] (width*height entries). */
     external fun nativeRender(handle: Long, pixels: IntArray, width: Int, height: Int)
 
+    external fun nativeDiag(handle: Long, out: IntArray)
+
     external fun nativeDestroy(handle: Long)
 }

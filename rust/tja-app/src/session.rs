@@ -151,7 +151,7 @@ impl Session {
             let x = note_x(&layout, n.time_ms, t, n.bpm, n.scroll);
             scene.notes.push(tja_render::NoteDraw {
                 x,
-                y: self.layout.lane_y,
+                y: layout.lane_y,
                 radius: if n.kind.big() {
                     self.layout.big_note_radius
                 } else {
@@ -226,5 +226,40 @@ mod tests {
         let mut out = vec![0i16; 4800];
         session.fill(&mut out);
         assert!(out.iter().any(|v| *v != 0), "bgm samples present");
+    }
+}
+
+#[cfg(test)]
+mod debug_probe {
+    use super::*;
+
+    #[test]
+    fn probe_render_coverage() {
+        let mut session = Session::new(
+            "BPM:120\nCOURSE:Oni\n#START\n11111111,\n#END\n",
+            "",
+            Some(DecodedAudio { samples: vec![0.1; 48000 * 2 * 5], channels: 2, sample_rate: 48000 }),
+            None,
+            None,
+            0.0,
+        )
+        .unwrap();
+        session.report_played(48_000); // 1s stereo → played_time = 1.0s
+        let mut px = vec![0u32; 1280 * 720];
+        session.render(&mut px, 1280, 720);
+        let bg = 0xFF20_18_18u32;
+        let bg_count = px.iter().filter(|&&p| p == bg).count();
+        let zeros = px.iter().filter(|p| **p == 0).count();
+        println!("bg={} zeros={} total={}", bg_count, zeros, px.len());
+        // find bounding box of non-zero pixels
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for (i, p) in px.iter().enumerate() {
+            if *p != 0 {
+                max_x = max_x.max(i % 1280);
+                max_y = max_y.max(i / 1280);
+            }
+        }
+        println!("content bbox max_x={} max_y={}", max_x, max_y);
     }
 }

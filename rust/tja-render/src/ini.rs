@@ -44,11 +44,17 @@ impl Ini {
         self.get(section, key).and_then(|v| v.parse().ok()).unwrap_or(default)
     }
 
+    /// Hex colour. 6-digit values (#RRGGBB) gain the opaque alpha byte; 8-digit
+    /// values (#AARRGGBB) are taken as-is. OpenTaiko configs use 6 digits.
     pub fn u32_hex(&self, section: &str, key: &str, default: u32) -> u32 {
         self.get(section, key)
             .and_then(|v| {
                 let v = v.trim().trim_start_matches('#');
-                u32::from_str_radix(v, 16).ok()
+                match v.len() {
+                    6 => u32::from_str_radix(v, 16).ok().map(|rgb| 0xFF00_0000 | rgb),
+                    8 => u32::from_str_radix(v, 16).ok(),
+                    _ => None,
+                }
             })
             .unwrap_or(default)
     }
@@ -62,7 +68,7 @@ mod tests {
     fn parses_sections_comments_and_hex() {
         let ini = Ini::parse("[Gameplay]\njudge_x=500 // comment\nnote_color=#E63C28\n\n[Other]\nx=1\n");
         assert_eq!(ini.f32("Gameplay", "judge_x", 0.0), 500.0);
-        assert_eq!(ini.u32_hex("Gameplay", "note_color", 0), 0xE63C28);
+        assert_eq!(ini.u32_hex("Gameplay", "note_color", 0), 0xFFE63C28); // 6-digit gains alpha
         assert_eq!(ini.f32("Gameplay", "missing", 7.0), 7.0);
         assert_eq!(ini.get("Other", "x"), Some("1"));
     }
