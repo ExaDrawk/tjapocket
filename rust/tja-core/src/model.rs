@@ -570,9 +570,11 @@ pub struct TjaCourse {
     pub side: Side,
 
     /// Derived in [`TjaCourse::init_derived`]: per-branch sorted clock samples.
-    scroll_points_by_branch: [Vec<TjaScrollPoint>; 3],
+    /// Public so the parser can construct the struct literally; callers must
+    /// run [`TjaCourse::init_derived`] once after construction.
+    pub scroll_points_by_branch: [Vec<TjaScrollPoint>; 3],
     /// Derived: common-path (branch < 0) clock samples, sorted by time.
-    common_scroll_points: Vec<TjaScrollPoint>,
+    pub common_scroll_points: Vec<TjaScrollPoint>,
 }
 
 impl TjaCourse {
