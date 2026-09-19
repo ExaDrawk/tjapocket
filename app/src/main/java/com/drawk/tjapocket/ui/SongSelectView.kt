@@ -906,8 +906,10 @@ private class OpenTaikoSongSelectCanvas(
         drawTiledGenreBg(canvas, bgGenreIdx, 255, now)
         val sinceSwap = now - bgGenreSwapMs
         if (bgPrevGenreIdx >= 0 && sinceSwap < BG_FADE_MS) {
+            // OpenTaiko holds the old backdrop opaque through the first part of
+            // ctBackgroundFade, then fades it out (Opacity = 600 - counter).
             drawTiledGenreBg(canvas, bgPrevGenreIdx,
-                (255 * (1f - sinceSwap / BG_FADE_MS.toFloat())).toInt(), now)
+                (BG_FADE_MS - sinceSwap).toInt().coerceIn(0, 255), now)
         }
         // The backdrop scrolls continuously (OpenTaiko's 背景スクロール用タイマー);
         // keep frames coming at ~30fps while the screen is shown.

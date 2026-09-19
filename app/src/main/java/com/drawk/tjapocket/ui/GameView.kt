@@ -2105,8 +2105,16 @@ class GameView(
         val alpha = (255.0 * (1.0 - elapsed / 380.0)).toInt().coerceIn(0, 255)
         val x = skinJudge.x
         val y = skinJudge.y
-        if (skin?.drawCell(c, OpenTaikoAsset.GAME_JUDGE, 0, row, 135, 90,
-                RectF(x, y, x + 135f, y + 90f), alpha) != true) {
+        // Cell size follows the sprite (SimpleStyle ships 5 rows) with a
+        // Game_Judge_Size override so other skins keep working.
+        val judgeImage = skin?.bitmap(OpenTaikoAsset.GAME_JUDGE)
+        val cellW = skin?.config?.decimal("Game_Judge_Size", 135f, 0)?.coerceAtLeast(1f)
+            ?: 135f
+        val cellH = skin?.config?.decimal("Game_Judge_Size",
+            (judgeImage?.height?.toFloat() ?: 450f) / 5f, 1)?.coerceAtLeast(1f) ?: 90f
+        if (judgeImage != null && skin?.drawCell(c, OpenTaikoAsset.GAME_JUDGE, 0, row,
+                cellW.toInt(), cellH.toInt(),
+                RectF(x, y, x + cellW, y + cellH), alpha) != true) {
             pText.textAlign = Paint.Align.LEFT
             pText.textSize = 32f
             pText.color = Color.argb(alpha, 255, 255, 255)
