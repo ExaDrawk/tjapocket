@@ -13,6 +13,10 @@ pub struct SongBar {
     pub title: String,
     /// Index into the skin's Bar_Genre textures (wraps around).
     pub genre: usize,
+    /// Highest course level in the song (0 = unknown).
+    pub level: i32,
+    /// ASCII course label of the displayed difficulty (ONI/URA/DAN/...).
+    pub course: String,
 }
 
 pub struct SelectSkin {
@@ -171,6 +175,22 @@ impl SelectSkin {
             let tx = bar_left / gs + self.title_offset.0;
             let ty = bar_top / gs + self.title_offset.1;
             draw_text(frame, &song.title, tx * gs, ty * gs, 3.0 * gs.max(0.5), 0xFFFFFFFF);
+            // Difficulty line under the title.
+            if !song.course.is_empty() {
+                let diff = if song.level > 0 {
+                    format!("{} LV{}", song.course, song.level)
+                } else {
+                    song.course.clone()
+                };
+                draw_text(
+                    frame,
+                    &diff,
+                    tx * gs,
+                    (ty + 46.0) * gs,
+                    3.0 * gs.max(0.5),
+                    0xFFFFD24A,
+                );
+            }
         }
 
         // Selection frame on top of the centre slot. Bar_Select.png stacks two

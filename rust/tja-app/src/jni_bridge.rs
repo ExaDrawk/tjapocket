@@ -297,8 +297,10 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         let mut parts = line.split('\t');
         let title = parts.next().unwrap_or("").to_string();
         let genre: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let level: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let course = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("").to_string();
-        list.push((title, genre, path));
+        list.push((title, genre, level, course, path));
     }
     let path = std::path::PathBuf::from(&skin);
     *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(SelectSession::new(&path, list));

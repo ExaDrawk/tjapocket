@@ -47,9 +47,26 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             ?.sortedBy { it.name }
             .orEmpty()
         val entries = charts.joinToString("\n") { f ->
-            val title = f.name.removeSuffix(".tja")
+            val parsed = runCatching {
+                com.drawk.tjapocket.core.TjaParser.parse(f.readText(), f.name)
+            }.getOrNull()
+            val best = parsed?.courses?.maxByOrNull {
+                it.course.index * 100 + it.level * 10 + (if (it.course.label == "Edit") 5 else 0)
+            }
+            val courseAscii = when (best?.course?.index) {
+                0 -> "EASY"
+                1 -> "NORMAL"
+                2 -> "HARD"
+                3 -> "ONI"
+                4 -> "URA"
+                5 -> "DAN"
+                6 -> "TOWER"
+                else -> ""
+            }
+            val title = parsed?.title?.takeIf { it.isNotEmpty() }
+                ?: f.name.removeSuffix(".tja")
             val genre = (title.hashCode().let { if (it < 0) -it else it }) % 10
-            "$title\t$genre\t${f.absolutePath}"
+            "$title\t$genre\t${best?.level ?: 0}\t$courseAscii\t${f.absolutePath}"
         }
         val skinDir = intent.getStringExtra("skinDir") ?: skinDirOrDefault()
         handle = NativeBridge.nativeCreateSelect(skinDir, entries)
