@@ -160,8 +160,27 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var dumpFrames = 0
     private var resultShown = false
 
+    // ---- frame pacing instrumentation (debug builds, TjaFrame equivalent) ----
+    private val frameDeltasMs = LongArray(128)
+    private var frameDeltaIdx = 0
+    private var lastFrameNs = 0L
+
+    private fun recordFrameDelta(frameTimeNanos: Long) {
+        if (lastFrameNs != 0L) {
+            frameDeltasMs[frameDeltaIdx and 127] = (frameTimeNanos - lastFrameNs) / 1_000_000
+            frameDeltaIdx++
+            if (frameDeltaIdx % 128 == 0) {
+                val sb = StringBuilder(640).append("frame-ms:")
+                for (i in 0 until 128) sb.append(' ').append(frameDeltasMs[i])
+                android.util.Log.d("TjaFrameRust", sb.toString())
+            }
+        }
+        lastFrameNs = frameTimeNanos
+    }
+
     override fun doFrame(frameTimeNanos: Long) {
         if (!playing) return
+        recordFrameDelta(frameTimeNanos)
         val bmp = bitmap
         val px = pixels
         if (bmp != null && px != null && surface.holder.surface.isValid) {
