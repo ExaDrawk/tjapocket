@@ -17,6 +17,9 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.drawk.tjapocket.audio.AudioEngine
 import com.drawk.tjapocket.audio.AudioPrepareFailure
 import com.drawk.tjapocket.audio.audioFailureDescription
@@ -95,6 +98,12 @@ class MainActivity : AppCompatActivity() {
         }
         root = FrameLayout(this)
         setContentView(root)
+        // OpenTaiko is a fullscreen game: hide the status and navigation bars
+        // so overlays (clock, battery) never sit on the skin's UI.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
         showLibraryLoading()
         Thread {
             val loadedSkin = runCatching { skinStore.active() }.getOrNull()

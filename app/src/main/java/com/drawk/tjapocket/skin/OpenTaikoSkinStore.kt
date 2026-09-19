@@ -16,6 +16,10 @@ class OpenTaikoSkinStore(private val context: Context) {
         get() = File(baseDirectory, "open-taiko")
 
     fun active(): OpenTaikoSkin? {
+        // The bundled skin grows with each build; fill in files the active
+        // copy is missing without touching files the user may have edited.
+        // Runs before fromDirectory so the new files land in its index.
+        if (activeDirectory.exists()) fillMissingBundled()
         OpenTaikoSkin.fromDirectory(activeDirectory)?.let { return it }
         if (activeDirectory.exists()) return null
         if (!seedBundledDefault()) return null
@@ -48,7 +52,13 @@ class OpenTaikoSkinStore(private val context: Context) {
         }
     }
 
-    private fun copyBundledTree(assetPath: String, destination: File) {
+    /** Copies bundled skin files that do not exist in the active directory. */
+    private fun fillMissingBundled() {
+        if (context.assets.list("open-taiko").isNullOrEmpty()) return
+        runCatching { copyBundledTree("open-taiko", activeDirectory, overwrite = false) }
+    }
+
+    private fun copyBundledTree(assetPath: String, destination: File, overwrite: Boolean = true) {
         val children = context.assets.list(assetPath).orEmpty()
         if (children.isNotEmpty()) {
             require(destination.mkdirs() || destination.isDirectory) { "同梱スキンのフォルダを作成できません" }
@@ -59,6 +69,7 @@ class OpenTaikoSkinStore(private val context: Context) {
         }
         destination.parentFile?.mkdirs()
         context.assets.open(assetPath).use { input ->
+            if (!overwrite && destination.exists()) return
             FileOutputStream(destination).use { output -> input.copyTo(output) }
         }
     }

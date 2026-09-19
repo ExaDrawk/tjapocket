@@ -399,6 +399,7 @@ object OpenTaikoAsset {
     const val GAME_LANE_BLUE = "5_Game/12_Lane/Blue.png"
     const val GAME_LANE_YELLOW = "5_Game/12_Lane/Yellow.png"
     const val GAME_JUDGE = "5_Game/Judge.png"
+    const val GENRE_TEMPLATE = "5_Game/13_GENRE/Template.png"
     const val GAME_JUDGE_METER = "5_Game/Judge_Meter.png"
     const val GAME_CHIP_EFFECT = "5_Game/ChipEffect.png"
     const val GAME_BAR = "5_Game/Bar.png"

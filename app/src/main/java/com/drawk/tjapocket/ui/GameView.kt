@@ -79,7 +79,9 @@ class GameView(
         const val VH = 1080f
         const val JUDGE_X = 560f
         const val LANE_Y = 560f
-        const val SPAWN_X = 2000f
+        // OpenTaiko culls note drawing at the field's right edge (Resolution[0]);
+        // notes appear at the screen edge, never inside the letterbox.
+        const val SPAWN_X = 1920f
         const val PX_PER_BEAT = 180f
         const val NOTE_R = 56f
         const val NOTE_R_BIG = 74f
@@ -187,7 +189,10 @@ class GameView(
 
     // paints (reused, zero alloc per frame)
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val pStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+    private val pStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        textAlign = Paint.Align.CENTER
+    }
     private val pText = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = SkinFonts.medium(context) ?: Typeface.create("sans-serif-condensed", Typeface.BOLD)
         textAlign = Paint.Align.CENTER
@@ -2017,6 +2022,29 @@ class GameView(
         c.drawRoundRect(RectF(bx + 5f, 44f, bx + 13f, 72f), 3f, 3f, p)
     }
 
+    /** OpenTaiko CAct演奏パネル文字列.tTagDict: the canonical genre colours
+     *  used to tint the gameplay genre panel. */
+    private val panelGenreColors = mapOf(
+        "アニメ" to 0xFFFFA0FF.toInt(), "Anime" to 0xFFFFA0FF.toInt(), // (253,145,208)
+        "クラシック" to 0xFFECB414.toInt(), "Classical" to 0xFFECB414.toInt(), // (221,172,4)
+        "バラエティ" to 0xFF30E458.toInt(), "Variety" to 0xFF30E458.toInt(), // (32,218,56)
+        "どうよう" to 0xFFFEC010.toInt(), "キッズ" to 0xFFFEC010.toInt(), // (254,191,3)
+        "Children & Folk" to 0xFFFEC010.toInt(),
+        "ボーカロイド" to 0xFFC0C8E0.toInt(), "VOCALOID" to 0xFFC0C8E0.toInt(),
+        "Vocaloid" to 0xFFC0C8E0.toInt(), // (204,207,222)
+        "ゲームミュージック" to 0xFFC082F0.toInt(), "ゲームバラエティ" to 0xFFC082F0.toInt(),
+        "Game Music" to 0xFFC082F0.toInt(), // (205,138,237)
+        "J-POP" to 0xFF40C8E0.toInt(), "POP" to 0xFF40C8E0.toInt(), // (68,192,209)
+        "ナムコオリジナル" to 0xFFFF461C.toInt(), // (255,70,28)
+        "OpenTaikoオリジナル" to 0xFFF8E828.toInt(), "OpenTaiko Original" to 0xFFF8E828.toInt(), // (249,255,40)
+        "ポップス" to 0xFF40C8E0.toInt(), // (68,192,209)
+        "太鼓タワー" to 0xFFFEC010.toInt(), "Taiko Towers" to 0xFFFEC010.toInt(),
+        "段位道場" to 0xFF2A78A0.toInt(), // (42,122,169)
+    )
+
+    private fun panelGenreColor(genre: String?): Int =
+        panelGenreColors[genre] ?: 0xFFE8609C.toInt()
+
     private fun drawSongInfo(c: Canvas, t: Double) {
         if (skin != null) {
             val titleX = skin.config.decimal("Game_MusicName_X", VW - 30f)
@@ -2027,14 +2055,26 @@ class GameView(
             pText.textSize = titleSize
             pText.color = Color.WHITE
             c.drawText(titleFitMemo.of(song.title, maxWidth, titleSize) { fitText(song.title, maxWidth, pText) }, titleX, titleY, pText)
+            // OpenTaiko CAct演奏パネル文字列: the genre panel sprite is tinted
+            // with the genre's canonical color and the genre text sits centred
+            // on it (Game_GenreText_Offset), white with a black outline.
             val genre = song.genre?.takeIf { it.isNotBlank() }
             if (genre != null) {
+                val genreX = skin.config.decimal("Game_Genre_X", 1523f)
+                val genreY = skin.config.decimal("Game_Genre_Y", 105f)
+                val template = skin.bitmap(OpenTaikoAsset.GENRE_TEMPLATE)
+                if (template != null) {
+                    skin.drawTinted(c, OpenTaikoAsset.GENRE_TEMPLATE,
+                        RectF(genreX, genreY, genreX + template.width, genreY + template.height),
+                        panelGenreColor(genre))
+                }
+                val offset = skin.config.point("Game_GenreText_Offset", default = SkinPoint(218f, 35f))
                 pText.textAlign = Paint.Align.CENTER
                 pText.textSize = skin.config.decimal("Game_GenreText_FontSize", 18f)
+                pStroke.strokeWidth = 2.5f
+                pStroke.color = Color.BLACK
+                c.drawText(genre, genreX + offset.x, genreY + offset.y, pStroke)
                 pText.color = Color.WHITE
-                val genreX = skin.config.decimal("Game_Genre_X", VW - 400f)
-                val genreY = skin.config.decimal("Game_Genre_Y", 105f)
-                val offset = skin.config.point("Game_GenreText_Offset", default = SkinPoint(0f, 35f))
                 c.drawText(genre, genreX + offset.x, genreY + offset.y, pText)
             }
             pText.textAlign = Paint.Align.CENTER
