@@ -1,0 +1,19 @@
+TITLE:Headers Gate
+TITLE_JA:ヘッダーテスト
+TITLE_EN:Headers Gate
+SUBTITLE:--sub
+SUBTITLE_JA:サブ
+BPM:150
+WAVE:audio.ogg
+OFFSET:0.5
+DEMOSTART:3.2
+GENRE:テスト
+SONGVOL:80
+SEVOL:70
+HEADSCROLL:1.5
+// comment line
+COURSE:Oni
+LEVEL:8
+#START
+1111,2222,
+#END

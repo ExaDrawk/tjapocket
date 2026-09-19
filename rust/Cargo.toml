@@ -8,6 +8,7 @@ members = [
     "tja-input",
     "tja-library",
     "tja-app",
+    "difftest",
 ]
 
 [workspace.package]

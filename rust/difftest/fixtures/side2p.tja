@@ -1,0 +1,12 @@
+TITLE:Two Player
+BPM:120
+COURSE:Oni
+SIDE:normal
+#START
+1111,
+#END
+COURSE:Oni
+SIDE:ex
+#START
+2222,
+#END

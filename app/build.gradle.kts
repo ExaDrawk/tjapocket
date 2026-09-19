@@ -56,6 +56,12 @@ android {
     packaging {
         resources.excludes += "META-INF/*"
     }
+    testOptions {
+        unitTests.all {
+            // differential golden generator switch (ParserDiffGoldenTest)
+            it.systemProperty("golden.update", System.getProperty("golden.update") ?: "false")
+        }
+    }
 }
 
 dependencies {

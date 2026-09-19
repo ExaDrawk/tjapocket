@@ -1233,10 +1233,14 @@ impl Parser {
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .collect();
+                    // Kotlin `danActive === danSongs.firstOrNull()`: also true
+                    // when BOTH are null (no medley state yet), which makes an
+                    // opening #NEXTSONG a complete no-op — no curtain shift.
                     let at_start = self.measure_idx == 0
                         && self.note_buffer.is_empty()
                         && self.cur_time() == 0.0
-                        && self.dan_active == Some(0);
+                        && (self.dan_active == Some(0)
+                            || (self.dan_active.is_none() && self.dan_songs.is_empty()));
                     if at_start {
                         if let Some(first) = self.dan_songs.first_mut() {
                             first.title = parts.first().cloned().unwrap_or_default();
