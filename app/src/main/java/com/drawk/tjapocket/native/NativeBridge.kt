@@ -31,5 +31,10 @@ object NativeBridge {
 
     external fun nativeDiag(handle: Long, out: IntArray)
 
+    /** Final PlayResult packed into 20 longs (gauge as bits, flags as 0/1). */
+    external fun nativeResult(handle: Long, out: LongArray)
+
+    external fun nativeEndSeen(handle: Long): Boolean
+
     external fun nativeDestroy(handle: Long)
 }

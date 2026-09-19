@@ -84,16 +84,36 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         track.play()
 
         val shortBuf = ShortArray(2048 * 2)
+        var headBase = 0L
         var framesWritten = 0L
+        var activeTrack = track
         thread(name = "tja-audio") {
             while (playing) {
                 NativeBridge.nativeFill(handle, shortBuf)
                 var offset = 0
                 while (offset < shortBuf.size && playing) {
-                    offset += track.write(shortBuf, offset, shortBuf.size - offset)
+                    val n = activeTrack.write(shortBuf, offset, shortBuf.size - offset)
+                    if (n < 0) {
+                        // Device sink failed: rebuild the track so the clock and
+                        // mix keep flowing (frame continuity via headBase).
+                        headBase += framesWritten
+                        framesWritten = 0
+                        runCatching { activeTrack.stop(); activeTrack.release() }
+                        val rebuilt = AudioTrack.Builder()
+                            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                            .setTransferMode(AudioTrack.MODE_STREAM)
+                            .setBufferSizeInBytes(minBuf)
+                            .build()
+                        audioTrack = rebuilt
+                        rebuilt.play()
+                        activeTrack = rebuilt
+                        continue
+                    }
+                    offset += n
                 }
                 framesWritten += (shortBuf.size / 2).toLong()
-                val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                val head = headBase + (activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
                 NativeBridge.nativeReportPlayed(handle, head)
             }
         }
@@ -104,6 +124,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private var dumpFrames = 0
+    private var resultShown = false
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!playing) return
@@ -123,6 +144,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 android.util.Log.i("TjaSlice", "frame=${dumpFrames} surface=${surface.width}x${surface.height}")
             }
             dumpFrames++
+            if (!resultShown && NativeBridge.nativeEndSeen(handle)) {
+                showResult()
+            }
             val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) surface.holder.lockHardwareCanvas() else surface.holder.lockCanvas()
             if (canvas != null) {
                 try {
@@ -152,6 +176,50 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    private fun showResult() {
+        if (resultShown) return
+        resultShown = true
+        playing = false
+        Choreographer.getInstance().removeFrameCallback(this)
+        audioTrack?.let { try { it.stop(); it.release() } catch (_: Exception) {} }
+        audioTrack = null
+
+        val out = LongArray(20)
+        NativeBridge.nativeResult(handle, out)
+        fun bits(v: Long) = Double.fromBits(v)
+
+        val pad = (resources.displayMetrics.density * 16).toInt()
+        val col = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setGravity(android.view.Gravity.CENTER)
+            setBackgroundColor(0xEE201818.toInt())
+        }
+        fun label(text: String, size: Float): android.widget.TextView =
+            android.widget.TextView(this).apply {
+                this.text = text
+                textSize = size
+                setTextColor(0xFFF5EFE6.toInt())
+                setPadding(pad / 2, pad / 4, pad / 2, pad / 4)
+            }
+        col.addView(label("演奏結果", 34f))
+        col.addView(label("スコア ${out[0]}", 30f))
+        col.addView(label("良 ${out[1]}　可 ${out[2]}　不可 ${out[3]}", 24f))
+        col.addView(label("最大コンボ ${out[7]}　連打 ${out[4]}", 22f))
+        col.addView(label(if (out[9] == 1L) "クリア" else "失敗", 26f))
+        if (out[13] == 1L) col.addView(label("全良！", 24f))
+        else if (out[12] == 1L) col.addView(label("フルコンボ", 24f))
+        val row = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setGravity(android.view.Gravity.CENTER)
+        }
+        fun button(text: String, action: () -> Unit): android.widget.Button =
+            android.widget.Button(this).apply { this.text = text; setOnClickListener { action() } }
+        row.addView(button("もう一度") { recreate() })
+        row.addView(button("やめる") { finish() })
+        col.addView(row)
+        setContentView(col)
     }
 
     override fun onPause() {

@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use jni::objects::{JByteArray, JClass, JIntArray, JShortArray, JString};
+use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JShortArray, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong};
 use jni::JNIEnv;
 
@@ -163,4 +163,64 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiag(
     if len >= 4 {
         let _ = env.set_int_array_region(&out, 0, &diag);
     }
+}
+
+/// Final PlayResult for the result screen: 20 longs, gauge as raw bits,
+/// booleans as 0/1, dan overall status as ordinal+1 (0 = none).
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeResult(
+    env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    out: JLongArray,
+) {
+    use tja_core::DanExamStatus;
+    let len = match env.get_array_length(&out) {
+        Ok(l) => l as usize,
+        Err(_) => return,
+    };
+    if len < 20 {
+        return;
+    }
+    with_session(|session| {
+        let r = session.result();
+        let values: [jlong; 20] = [
+            r.score,
+            r.perfect,
+            r.good,
+            r.bad,
+            r.roll_hits,
+            r.mine,
+            r.mine_avoid,
+            r.max_combo,
+            r.gauge.to_bits() as i64,
+            r.cleared as i64,
+            r.total_notes,
+            r.branch as i64,
+            r.full_combo as i64,
+            r.all_perfect as i64,
+            r.dan_failed_segment as i64,
+            r.tower_failed as i64,
+            r.tower_lives_remaining,
+            r.tower_lives_max,
+            r.dan_exam_results.len() as i64,
+            match r.dan_overall_status {
+                Some(DanExamStatus::Failure) => 1,
+                Some(DanExamStatus::Success) => 2,
+                Some(DanExamStatus::BetterSuccess) => 3,
+                None => 0,
+            },
+        ];
+        let _ = env.set_long_array_region(&out, 0, &values);
+    });
+}
+
+/// True once the chart end check has fired (result screen may show).
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeEndSeen(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) -> jboolean {
+    with_session(|session| session.end_seen()) as u8
 }

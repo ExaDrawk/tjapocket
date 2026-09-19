@@ -92,6 +92,11 @@ impl Session {
         self.end_seen
     }
 
+    /// Final PlayResult for the result screen.
+    pub fn result(&self) -> tja_core::PlayResultTja {
+        self.engine.result()
+    }
+
     /// Player hit at the current playhead. Returns the judge for popups.
     pub fn tap(&mut self, don: bool) -> Option<Judge> {
         let judge = self.engine.tap(self.now_ms(), don);
