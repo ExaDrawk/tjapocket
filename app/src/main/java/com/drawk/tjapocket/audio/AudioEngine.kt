@@ -29,6 +29,14 @@ internal fun mediaClockCorrection(predictedMs: Double, mediaPositionMs: Int): Do
  */
 class AudioEngine(private val context: Context) {
 
+    /** Audio output latency (mixer + driver): the song reaches the speakers
+     *  this many real-time ms after MediaPlayer's clock, so the chart clock
+     *  lags by the same amount to stay in sync with what is heard. */
+    private val outputLatencyMs: Float = run {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        am?.getProperty("android.audio.property.OUTPUT_LATENCY")?.toFloatOrNull() ?: 60f
+    }
+
     private var player: MediaPlayer? = null
     private var soundPool: SoundPool? = null
     private var donId = 0; private var katId = 0; private var bigDonId = 0; private var balloonId = 0; private var comboId = 0
@@ -334,7 +342,9 @@ class AudioEngine(private val context: Context) {
             lastMpPos = pos
             lastMpPosReal = real
         }
-        return t
+        // Shift the chart clock behind the heard audio by the output latency
+        // (real-time latency maps to media-time latency/speed).
+        return (t - outputLatencyMs * speed).coerceAtLeast(songTimeAtStart)
     }
 
     val isPlaying: Boolean get() = playing
