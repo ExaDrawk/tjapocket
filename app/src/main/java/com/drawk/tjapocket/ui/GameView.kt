@@ -961,7 +961,7 @@ class GameView(
         // bar lines
         pStroke.strokeWidth = 2f
         val jx = renderJudgeX()
-        val jy = if (skin == null) LANE_Y + judgeOffsetY else skinLane.y + judgeOffsetY
+        val jy = noteOriginY() + judgeOffsetY
         for (bar in course.bars) {
             if (!bar.visible) continue
             val branch = if (bar.branch >= 0) bar.branch else viewEngine.currentBranch
@@ -979,8 +979,18 @@ class GameView(
                 pStroke.color = UiTheme.alpha(UiTheme.Ink, 90)
                 c.drawLine(x, jy - 110f, x, jy + 110f, pStroke)
             } else {
+                // OpenTaiko t進行描画_チップ_小節線: the bar sprite is centred
+                // on the note cell (x + (Notes_Size_W - Bar_W) / 2), drawn at
+                // NoteOriginY and clipped to the note cell height.
                 val barPath = if (bar.branch >= 0) OpenTaikoAsset.GAME_BAR_BRANCH else OpenTaikoAsset.GAME_BAR
-                skin?.drawNative(c, barPath, x - 2f, jy - 38f, alpha = 180)
+                val barTex = skin?.bitmap(barPath)
+                if (barTex != null) {
+                    val cellW = skinNotesSize.x
+                    val cellH = skinNotesSize.y.toInt().coerceAtLeast(1)
+                    val left = x + (cellW - barTex.width) / 2f
+                    scratchRectF.set(left, jy, left + barTex.width, jy + cellH)
+                    skin?.draw(c, barPath, scratchRectF, Rect(0, 0, barTex.width, cellH))
+                }
             }
         }
         // GOGO is a lane state, not a full-screen flash.
