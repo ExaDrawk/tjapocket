@@ -1,0 +1,140 @@
+//! JNI entry points for the Android shell (NativeBridge.kt). One session at
+//! a time — the slice is single-player. Handles are opaque (always 1); the
+//! Mutex is taken only from Kotlin's audio and render threads.
+
+use std::sync::Mutex;
+
+use jni::objects::{JByteArray, JClass, JIntArray, JShortArray, JString};
+use jni::sys::{jboolean, jdouble, jint, jlong};
+use jni::JNIEnv;
+
+use crate::session::Session;
+
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> R {
+    let mut guard = SESSION.lock().unwrap_or_else(|e| e.into_inner());
+    let session = guard.as_mut().expect("session not created");
+    f(session)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeCreateSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    chart: JString,
+    layout_ini: JString,
+    bgm: JByteArray,
+    don: JByteArray,
+    kat: JByteArray,
+    lead_in_ms: jdouble,
+) -> jlong {
+    let chart: String = match env.get_string(&chart) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let layout: String = match env.get_string(&layout_ini) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let read = |arr: &JByteArray| -> Vec<u8> { env.convert_byte_array(arr).unwrap_or_default() };
+    let bgm_bytes = read(&bgm);
+    let don_bytes = read(&don);
+    let kat_bytes = read(&kat);
+
+    let bgm = if bgm_bytes.is_empty() { None } else { tja_audio::decode_audio(&bgm_bytes).ok() };
+    let se_don = if don_bytes.is_empty() { None } else { tja_audio::decode_audio(&don_bytes).ok() };
+    let se_kat = if kat_bytes.is_empty() { None } else { tja_audio::decode_audio(&kat_bytes).ok() };
+
+    match Session::new(&chart, &layout, bgm, se_don, se_kat, lead_in_ms) {
+        Ok(session) => {
+            *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
+            1
+        }
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeFill(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    out: JShortArray,
+) -> jint {
+    let len = match _env.get_array_length(&out) {
+        Ok(l) => l as usize,
+        Err(_) => return 0,
+    };
+    let mut buf = vec![0i16; len];
+    with_session(|session| session.fill(&mut buf));
+    let written = buf.len() as jint;
+    if _env.set_short_array_region(&out, 0, &buf).is_err() {
+        return 0;
+    }
+    written
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeReportPlayed(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    played_frames: jlong,
+) {
+    with_session(|session| session.report_played(played_frames as u64));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeTap(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    don: jboolean,
+) -> jint {
+    let judge = with_session(|session| session.tap(don != 0));
+    match judge {
+        Some(tja_core::Judge::Perfect) => 2,
+        Some(tja_core::Judge::Good) => 1,
+        Some(tja_core::Judge::Bad) => 0,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeNowMs(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) -> jdouble {
+    with_session(|session| session.now_ms())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeRender(
+    env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    pixels: JIntArray,
+    width: jint,
+    height: jint,
+) {
+    let len = match env.get_array_length(&pixels) {
+        Ok(l) => l as usize,
+        Err(_) => return,
+    };
+    let mut buf = vec![0u32; len];
+    with_session(|session| session.render(&mut buf, width as usize, height as usize));
+    // SAF: u32 and i32 have identical layout; reinterpret for the JNI copy.
+    let as_i32 = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const i32, buf.len()) };
+    let _ = env.set_int_array_region(&pixels, 0, as_i32);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_NativeBridge_nativeDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) {
+    *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}

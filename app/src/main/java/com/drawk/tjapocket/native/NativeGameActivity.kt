@@ -1,0 +1,172 @@
+package com.drawk.tjapocket.native
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Bundle
+import android.view.Choreographer
+import android.view.MotionEvent
+import android.view.SurfaceView
+import android.view.ViewGroup
+import android.view.Window
+import android.view.WindowManager
+import java.io.File
+import kotlin.concurrent.thread
+
+/**
+ * Rust-native gameplay screen (vertical slice). The Kotlin shell only moves
+ * bytes: AudioTrack streams frames the Rust core mixes, a SurfaceView blits
+ * frames the Rust core renders, and touches are forwarded with their
+ * playhead time. All game state lives in the Rust session.
+ */
+class NativeGameActivity : Activity(), Choreographer.FrameCallback {
+    private var handle = 0L
+    private var audioTrack: AudioTrack? = null
+    private var playing = false
+    private var bitmap: Bitmap? = null
+    private var pixels: IntArray? = null
+    private lateinit var surface: SurfaceView
+
+    private val renderWidth = 1280
+    private val renderHeight = 720
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        window.setFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        surface = SurfaceView(this)
+        surface.holder.addCallback(SurfaceCallback())
+        setContentView(
+            surface,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        val chart = intent.getStringExtra(EXTRA_CHART)?.let(::readOrNull).orEmpty()
+        val audio = intent.getStringExtra(EXTRA_AUDIO)?.let(::readOrNull) ?: ByteArray(0)
+        val don = readAssetOrFile(intent.getStringExtra(EXTRA_DON), "se/don.ogg")
+        val kat = readAssetOrFile(intent.getStringExtra(EXTRA_KAT), "se/ka.ogg")
+        val layout = assets.open("layout/gameplay.ini").bufferedReader().use { it.readText() }
+        val leadIn = intent.getDoubleExtra(EXTRA_LEAD_IN, 2000.0)
+
+        handle = NativeBridge.nativeCreateSession(chart, layout, audio, don, kat, leadIn)
+    }
+
+    private fun readOrNull(path: String?): ByteArray? =
+        path?.let { runCatching { File(it).readBytes() }.getOrNull() }
+
+    private fun readAssetOrFile(path: String?, asset: String): ByteArray =
+        path?.let { runCatching { File(it).readBytes() }.getOrNull() }
+            ?: runCatching { assets.open(asset).use { it.readBytes() } }.getOrDefault(ByteArray(0))
+
+    private fun startAudioAndRender() {
+        if (handle == 0L || playing) return
+        playing = true
+
+        val rate = 48000
+        val minBuf = AudioTrack.getMinBufferSize(
+            rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+        val track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(minBuf)
+            .build()
+        audioTrack = track
+        track.play()
+
+        val shortBuf = ShortArray(2048 * 2)
+        var framesWritten = 0L
+        thread(name = "tja-audio") {
+            while (playing) {
+                NativeBridge.nativeFill(handle, shortBuf)
+                var offset = 0
+                while (offset < shortBuf.size && playing) {
+                    offset += track.write(shortBuf, offset, shortBuf.size - offset)
+                }
+                framesWritten += (shortBuf.size / 2).toLong()
+                val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                NativeBridge.nativeReportPlayed(handle, head)
+            }
+        }
+
+        bitmap = Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888)
+        pixels = IntArray(renderWidth * renderHeight)
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        if (!playing) return
+        val bmp = bitmap
+        val px = pixels
+        if (bmp != null && px != null && surface.holder.surface.isValid) {
+            NativeBridge.nativeRender(handle, px, renderWidth, renderHeight)
+            bmp.setPixels(px, 0, renderWidth, 0, 0, renderWidth, renderHeight)
+            val canvas = if (android.os.Build.VERSION.SDK_INT >= 26) surface.holder.lockHardwareCanvas() else surface.holder.lockCanvas()
+            if (canvas != null) {
+                try {
+                    canvas.drawColor(android.graphics.Color.BLACK)
+                    val scale = minOf(canvas.width.toFloat() / renderWidth, canvas.height.toFloat() / renderHeight)
+                    canvas.save()
+                    canvas.scale(scale, scale)
+                    canvas.drawBitmap(bmp, 0f, 0f, null)
+                    canvas.restore()
+                } finally {
+                    try { surface.holder.unlockCanvasAndPost(canvas) } catch (_: Exception) {}
+                }
+            }
+        }
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (handle == 0L) return super.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val x = event.getX(event.actionIndex)
+                // Daijiro 3: split the screen at the drum centre; left = ドン.
+                val don = x < window.decorView.width / 2f
+                NativeBridge.nativeTap(handle, don)
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopEverything()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopEverything()
+        if (handle != 0L) {
+            NativeBridge.nativeDestroy(handle)
+            handle = 0
+        }
+    }
+
+    private fun stopEverything() {
+        playing = false
+        Choreographer.getInstance().removeFrameCallback(this)
+        audioTrack?.let { try { it.stop(); it.release() } catch (_: Exception) {} }
+        audioTrack = null
+    }
+
+    private inner class SurfaceCallback : android.view.SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: android.view.SurfaceHolder) = startAudioAndRender()
+        override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) {}
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {}
+    }
+
+    companion object {
+        const val EXTRA_CHART = "chart"
+        const val EXTRA_AUDIO = "audio"
+        const val EXTRA_DON = "don"
+        const val EXTRA_KAT = "kat"
+        const val EXTRA_LEAD_IN = "leadIn"
+    }
+}

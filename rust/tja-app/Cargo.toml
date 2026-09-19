@@ -4,4 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+crate-type = ["lib", "cdylib"]
+
 [dependencies]
+tja-core = { path = "../tja-core" }
+tja-audio = { path = "../tja-audio" }
+tja-render = { path = "../tja-render" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

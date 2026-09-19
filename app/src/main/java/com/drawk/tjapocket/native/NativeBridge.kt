@@ -1,0 +1,33 @@
+package com.drawk.tjapocket.native
+
+/** JNI surface of the Rust core (rust/tja-app). One gameplay session at a time. */
+object NativeBridge {
+    init {
+        System.loadLibrary("tja_app")
+    }
+
+    external fun nativeCreateSession(
+        chart: String,
+        layoutIni: String,
+        bgm: ByteArray,
+        don: ByteArray,
+        kat: ByteArray,
+        leadInMs: Double
+    ): Long
+
+    /** Mixes the next buffer of stereo i16 frames; returns frames produced. */
+    external fun nativeFill(handle: Long, out: ShortArray): Int
+
+    /** Playback head from the platform audio output, in frames since start. */
+    external fun nativeReportPlayed(handle: Long, playedFrames: Long)
+
+    /** Player hit at the current playhead; returns judge ordinal or -1. */
+    external fun nativeTap(handle: Long, don: Boolean): Int
+
+    external fun nativeNowMs(handle: Long): Double
+
+    /** Renders one ARGB8888 frame into [pixels] (width*height entries). */
+    external fun nativeRender(handle: Long, pixels: IntArray, width: Int, height: Int)
+
+    external fun nativeDestroy(handle: Long)
+}
