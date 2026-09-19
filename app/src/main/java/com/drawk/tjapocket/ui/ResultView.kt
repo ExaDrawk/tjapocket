@@ -861,6 +861,7 @@ private class OpenTaikoResultCanvas(
         small.textSize = textSize
         small.color = Color.WHITE
         small.textAlign = Paint.Align.CENTER
+        small.setShadowLayer(5f, 2f, 2f, Color.BLACK)
         val maxWidth = skin.config.decimal("Result_MusicName_MaxSize", 660f)
         var drawSize = textSize
         while (drawSize > 12f && run {
@@ -874,6 +875,7 @@ private class OpenTaikoResultCanvas(
             skin.config.decimal("Result_MusicName_Y", 45f) + drawSize,
             small
         )
+        small.clearShadowLayer()
     }
 
     private fun isClear(): Boolean = result.cleared

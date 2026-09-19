@@ -1358,17 +1358,13 @@ class GameView(
         pStroke.color = UiTheme.alpha(Color.argb(255, 74, 74, 74), 210)
         c.drawCircle(x, y, r * 0.72f, pStroke)
         pStroke.strokeWidth = r * 0.05f
-        pStroke.color = UiTheme.alpha(Color.WHITE, 170)
+        pStroke.color = if (hitKat) 0xFFFFE0A0.toInt() else UiTheme.alpha(Color.WHITE, 170)
         c.drawCircle(x, y, r * 0.62f, pStroke)
         val faceR = layout.faceR * bounce
         if (layout.faceImage != null && activeSkin != null && activeSkin.bitmap(layout.faceImage) != null) {
             drawFaceImage(c, activeSkin, layout.faceImage, layout)
         } else {
-            p.color = when {
-                hitDon -> 0xFFE63C28.toInt()
-                hitKat -> 0xFF78B4E0.toInt()
-                else -> 0xFFB4B4B4.toInt()
-            }
+            p.color = if (hitDon) 0xFFE63C28.toInt() else 0xFFB4B4B4.toInt()
             c.drawCircle(x, y, faceR, p)
             pStroke.strokeWidth = 5f
             pStroke.color = UiTheme.alpha(Color.WHITE, 200)
