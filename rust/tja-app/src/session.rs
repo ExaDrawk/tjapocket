@@ -2,7 +2,7 @@
 //! together behind a small state machine the platform shell drives.
 
 use tja_audio::{AudioClock, DecodedAudio, Mixer};
-use tja_core::{GameEngine, GameSettings, Judge, NoteState};
+use tja_core::{ChartFingerprint, GameEngine, GameSettings, Judge, NoteState, Replay, ReplayEvent};
 use tja_input::{AudioTimeline, InputEvent, InputKind};
 use tja_render::{draw_gameplay, draw_text, note_x, Frame, GameplayLayout, SceneState};
 
@@ -29,6 +29,9 @@ pub struct Session {
     result_start_frame: Option<u32>,
     /// Set once the chart end check inside update() flips the engine.
     end_seen: bool,
+    chart_fingerprint: ChartFingerprint,
+    replay_recording: Option<Replay>,
+    replay_playback: Option<(Replay, usize)>,
 }
 
 #[derive(Debug)]
@@ -63,6 +66,7 @@ impl Session {
             tja_core::ParseOptions::new("session.tja"),
         )
         .map_err(|e| CreateError(format!("chart: {e}")))?;
+        let chart_fingerprint = ChartFingerprint::from_chart_bytes(chart_text.as_bytes());
         let course = song
             .courses
             .last()
@@ -117,6 +121,9 @@ impl Session {
             gogo_start_ms: None,
             result_start_frame: None,
             end_seen: false,
+            chart_fingerprint,
+            replay_recording: None,
+            replay_playback: None,
         })
     }
 
@@ -158,13 +165,67 @@ impl Session {
         self.engine.result()
     }
 
+    pub fn chart_fingerprint(&self) -> ChartFingerprint {
+        self.chart_fingerprint
+    }
+
+    pub fn start_replay_recording(&mut self) {
+        self.replay_recording = Some(Replay::new(self.chart_fingerprint));
+    }
+
+    pub fn take_replay(&mut self) -> Option<Replay> {
+        self.replay_recording.take()
+    }
+
+    /// Load a replay only when it was recorded against this exact chart text.
+    pub fn load_replay(&mut self, replay: Replay) -> bool {
+        if !replay.matches_chart(self.chart_fingerprint) {
+            return false;
+        }
+        self.replay_playback = Some((replay, 0));
+        true
+    }
+
+    fn audio_frame_for_ms(&self, audio_ms: f64) -> i64 {
+        if !audio_ms.is_finite() {
+            return 0;
+        }
+        let frames = audio_ms / 1000.0 * self.clock.sample_rate() as f64;
+        frames.round().clamp(i64::MIN as f64, i64::MAX as f64) as i64
+    }
+
+    fn record_replay_event(&mut self, event: ReplayEvent) {
+        if let Some(replay) = &mut self.replay_recording {
+            replay.push(event);
+        }
+    }
+
     /// Player hit at the current playhead. Returns the judge for popups.
     pub fn tap(&mut self, don: bool) -> Option<Judge> {
-        self.tap_at_ms(self.now_ms(), don)
+        let audio_ms = self.now_ms();
+        let kind = if don {
+            InputKind::DonLeft
+        } else {
+            InputKind::KaLeft
+        };
+        let event = ReplayEvent::new(self.audio_frame_for_ms(audio_ms), kind);
+        self.tap_at_ms_with_event(audio_ms, don, Some(event))
     }
 
     /// Player hit at an audio-timeline timestamp rather than UI arrival time.
     pub fn tap_at_ms(&mut self, audio_ms: f64, don: bool) -> Option<Judge> {
+        self.tap_at_ms_with_event(audio_ms, don, None)
+    }
+
+    fn tap_at_ms_with_event(
+        &mut self,
+        audio_ms: f64,
+        don: bool,
+        replay_event: Option<ReplayEvent>,
+    ) -> Option<Judge> {
+        if let Some(event) = replay_event {
+            self.record_replay_event(event);
+        }
         let judge = self.engine.tap(audio_ms, don);
         if let Some(j) = judge {
             let row = match j {
@@ -197,9 +258,36 @@ impl Session {
                 return None;
             }
         };
-        let audio_ms = timeline.frame_for(event) as f64 * 1000.0
-            / timeline.sample_rate() as f64;
-        self.tap_at_ms(audio_ms, don)
+        let audio_ms = timeline.frame_for(event) as f64 * 1000.0 / timeline.sample_rate() as f64;
+        self.tap_at_ms_with_event(
+            audio_ms,
+            don,
+            Some(ReplayEvent::new(timeline.frame_for(event), event.kind)),
+        )
+    }
+
+    fn apply_replay_until(&mut self, audio_ms: f64) {
+        let Some((replay, mut next)) = self.replay_playback.take() else {
+            return;
+        };
+        while let Some(event) = replay.events().get(next).copied() {
+            let event_ms = event.audio_frame as f64 * 1000.0 / self.clock.sample_rate() as f64;
+            if event_ms > audio_ms {
+                break;
+            }
+            let don = match event.kind {
+                InputKind::DonLeft | InputKind::DonRight => Some(true),
+                InputKind::KaLeft | InputKind::KaRight => Some(false),
+                InputKind::Decide | InputKind::Back | InputKind::Pause | InputKind::Option => None,
+            };
+            if let Some(don) = don {
+                self.tap_at_ms(event_ms, don);
+            }
+            next += 1;
+        }
+        if next < replay.events().len() {
+            self.replay_playback = Some((replay, next));
+        }
     }
 
     /// Mix the next `out.len()/2` stereo frames (i16). Called from the
@@ -219,6 +307,7 @@ impl Session {
     /// Render one gameplay frame into an ARGB8888 buffer.
     pub fn render(&mut self, pixels: &mut [u32], width: usize, height: usize) {
         let t = self.now_ms();
+        self.apply_replay_until(t);
         self.engine.update(t);
         self.engine.dan_judge_tick();
         if self.engine.finished() {
@@ -534,5 +623,28 @@ mod tests {
         let event = InputEvent::new(InputKind::DonLeft, Timestamp::default());
 
         assert_eq!(session.input_event(event, timeline), Some(Judge::Perfect));
+    }
+
+    #[test]
+    fn replay_records_audio_frames_and_replays_matching_chart() {
+        let mut recorder = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
+        recorder.start_replay_recording();
+        let timeline = AudioTimeline::new(Timestamp::default(), 0, 48_000).unwrap();
+        let event = InputEvent::new(InputKind::DonLeft, Timestamp::default());
+        assert_eq!(recorder.input_event(event, timeline), Some(Judge::Perfect));
+
+        let replay = recorder.take_replay().unwrap();
+        assert_eq!(replay.events(), &[ReplayEvent::new(0, InputKind::DonLeft)]);
+
+        let mut different_chart =
+            Session::new("BPM:120\nCOURSE:Oni\n#START\n2222,\n#END\n", "", Some(bgm()), None, None, 0.0)
+                .unwrap();
+        assert!(!different_chart.load_replay(replay.clone()));
+
+        let mut player = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
+        assert!(player.load_replay(replay));
+        let mut pixels = vec![0u32; 640 * 360];
+        player.render(&mut pixels, 640, 360);
+        assert_eq!(player.result().perfect, 1);
     }
 }
