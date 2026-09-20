@@ -12,7 +12,7 @@ use tja_render::{Frame, Texture};
 
 pub use config::SkinConfig;
 pub use result::ResultSkin;
-pub use select::{SelectSkin, SongBar};
+pub use select::{genre_index, SelectSkin, SongBar};
 pub use texture::{decode_png, from_file, LoadError};
 
 impl GameSkin {
@@ -100,6 +100,12 @@ pub struct GameSkin {
     pub notes_cell_h: u32,
     /// Skin resolution the coordinates refer to (Resolution=1920,1080).
     pub resolution: (f32, f32),
+    /// Combo.png: ten horizontal digit cells for the gameplay combo counter.
+    pub combo: Option<Texture>,
+    pub combo_cell: (u32, u32),
+    pub combo_padding: (f32, f32, f32),
+    /// P1 centre position from Game_Taiko_Combo_X/Y.
+    pub combo_pos: (f32, f32),
 }
 
 impl GameSkin {
@@ -145,6 +151,26 @@ impl GameSkin {
             )
         };
         let judge_pos = (judge_single("Game_Judge_X", 546.0), judge_single("Game_Judge_Y", 228.0));
+        let combo_pos = (
+            judge_single("Game_Taiko_Combo_X", 401.0),
+            judge_single("Game_Taiko_Combo_Y", 401.0),
+        );
+        let combo_padding = {
+            let values: Vec<f32> = config
+                .get("Game_Taiko_Combo_Padding")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                values.first().copied().unwrap_or(60.0),
+                values.get(1).copied().unwrap_or(60.0),
+                values.get(2).copied().unwrap_or(60.0),
+            )
+        };
         Ok(GameSkin {
             notes,
             judge,
@@ -158,7 +184,52 @@ impl GameSkin {
             notes_cell_w: cw,
             notes_cell_h: ch,
             resolution: config.resolution(),
+            combo: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo.png")).ok(),
+            combo_cell: config.size2("Game_Taiko_Combo_Size", (60, 72)),
+            combo_padding,
+            combo_pos,
         })
+    }
+
+    /// Draw skin digits centred on the OpenTaiko combo position. Returns true
+    /// when Combo.png was available; callers can keep a text fallback for
+    /// skins that do not provide the optional asset.
+    pub fn draw_combo(&self, frame: &mut Frame, value: u32, gs: f32) -> bool {
+        let Some(texture) = &self.combo else {
+            return false;
+        };
+        if value == 0 {
+            return true;
+        }
+        let (cell_w, cell_h) = (self.combo_cell.0 as usize, self.combo_cell.1 as usize);
+        if cell_w == 0 || cell_h == 0 || cell_w > texture.width || cell_h > texture.height {
+            return false;
+        }
+        let digits = value.to_string();
+        let spacing = match digits.len() {
+            0 | 1 => cell_w as f32,
+            2 => self.combo_padding.0,
+            3 => self.combo_padding.1,
+            _ => self.combo_padding.2,
+        };
+        let total_width = cell_w as f32 + spacing * (digits.len().saturating_sub(1) as f32);
+        let left = self.combo_pos.0 * gs - total_width * gs / 2.0;
+        let top = self.combo_pos.1 * gs - cell_h as f32 * gs / 2.0;
+        for (index, digit) in digits.bytes().take(10).enumerate() {
+            let digit = (digit.saturating_sub(b'0') as usize).min(9);
+            texture.blit(
+                frame,
+                digit * cell_w,
+                0,
+                cell_w,
+                cell_h,
+                left + index as f32 * spacing * gs,
+                top,
+                cell_w as f32 * gs,
+                cell_h as f32 * gs,
+            );
+        }
+        true
     }
 
     /// Draw the note sprite for `kind` centred at (x, y) scaled so the cell
@@ -222,7 +293,18 @@ mod local_probe {
             return;
         }
         match GameSkin::load(dir) {
-            Ok(s) => println!("skin ok: notes={}x{} cell={}x{} res={:?}", s.notes.width, s.notes.height, s.notes_cell_w, s.notes_cell_h, s.resolution),
+            Ok(s) => {
+                println!(
+                    "skin ok: notes={}x{} cell={}x{} res={:?}",
+                    s.notes.width, s.notes.height, s.notes_cell_w, s.notes_cell_h, s.resolution
+                );
+                assert!(s.combo.is_some(), "bundled skin must include Combo.png");
+                let mut pixels = vec![0u32; 640 * 360];
+                let mut frame = Frame::new(&mut pixels, 640, 360);
+                assert!(s.draw_combo(&mut frame, 173, 1.0 / 3.0));
+                drop(frame);
+                assert!(pixels.iter().any(|pixel| *pixel != 0));
+            }
             Err(e) => panic!("skin load failed: {e}"),
         }
     }

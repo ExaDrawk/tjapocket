@@ -1,7 +1,7 @@
 //! Song select session: the OpenTaiko song-select scene driven by the Rust
 //! skin loader. The shell only forwards navigation input and blits frames.
 
-use tja_skin::{SelectSkin, SongBar};
+use tja_skin::{genre_index, SelectSkin, SongBar};
 
 pub struct SelectSession {
     skin: SelectSkin,
@@ -11,10 +11,10 @@ pub struct SelectSession {
 }
 
 impl SelectSession {
-    /// `entries` are (title, genre index, chart path) triples.
+    /// `entries` are (title, TJA genre, level, course index, course label, chart path).
     pub fn new(
         skin_dir: &std::path::Path,
-        entries: Vec<(String, usize, i32, i32, String, String)>,
+        entries: Vec<(String, String, i32, i32, String, String)>,
     ) -> SelectSession {
         let skin = SelectSkin::load(skin_dir).unwrap_or_else(|e| {
             eprintln!("tja-skin select: {e}");
@@ -24,7 +24,7 @@ impl SelectSession {
             .iter()
             .map(|(title, genre, level, course_index, course, _)| SongBar {
                 title: title.clone(),
-                genre: *genre,
+                genre: genre_index(genre),
                 level: *level,
                 course_index: *course_index,
                 course: course.clone(),
@@ -53,7 +53,7 @@ impl SelectSession {
         self.paths.get(self.cursor).cloned()
     }
 
-    pub fn render(&self, pixels: &mut [u32], width: usize, height: usize, now_ms: f64) {
+    pub fn render(&mut self, pixels: &mut [u32], width: usize, height: usize, now_ms: f64) {
         // Aspect-fit the 1920x1080 skin space into the buffer.
         let gs = (width as f32 / 1920.0).min(height as f32 / 1080.0);
         let mut frame = tja_render::Frame::new(pixels, width, height);

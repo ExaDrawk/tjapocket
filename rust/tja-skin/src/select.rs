@@ -7,6 +7,10 @@ use tja_render::{Frame, Texture};
 use crate::config::SkinConfig;
 use crate::texture;
 
+const GENRE_BACKGROUND_COUNT: usize = 11;
+const GENRE_BACKGROUND_FADE_MS: f64 = 600.0;
+const GENRE_BACKGROUND_SCROLL_PX_PER_SEC: f32 = 60.0;
+
 /// One song row shown in the bar list.
 #[derive(Clone, Debug)]
 pub struct SongBar {
@@ -34,8 +38,47 @@ pub fn course_color(index: i32) -> u32 {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::genre_index;
+
+    #[test]
+    fn maps_tja_genres_to_open_taiko_backgrounds() {
+        assert_eq!(genre_index("Anime"), 1);
+        assert_eq!(genre_index("ゲームバラエティ"), 2);
+        assert_eq!(genre_index("Namco Original"), 3);
+        assert_eq!(genre_index("ボーカロイド"), 7);
+        assert_eq!(genre_index("10"), 10);
+        assert_eq!(genre_index("unknown"), 0);
+    }
+}
+
+/// OpenTaiko's built-in genre-to-texture mapping used by the song-select
+/// backdrop and genre bars. Numeric values are accepted for old callers that
+/// already normalized the TJA metadata.
+pub fn genre_index(genre: &str) -> usize {
+    let value = genre.trim();
+    if let Ok(index) = value.parse::<usize>() {
+        return index.min(GENRE_BACKGROUND_COUNT - 1);
+    }
+    match value.to_ascii_lowercase().as_str() {
+        "anime" | "アニメ" => 1,
+        "game" | "ゲーム" | "ゲームバラエティ" | "game variety" => 2,
+        "namco" | "ナムコオリジナル" | "namco original" => 3,
+        "classic" | "クラシック" => 4,
+        "variety" | "バラエティ" => 5,
+        "kids" | "キッズ" => 6,
+        "vocaloid" | "ボーカロイド" => 7,
+        "recent" | "最近遊んだ曲" => 8,
+        _ => 0,
+    }
+}
+
 pub struct SelectSkin {
     pub background: Texture,
+    /// GenreBackground_0..10 textures. Missing files remain empty so custom
+    /// skins can provide only the categories they support.
+    pub genre_backgrounds: Vec<Option<Texture>>,
     pub bar_select: Option<Texture>,
     /// Bar_Genre_0..N textures (948x138 strips in SimpleStyle).
     pub bar_genres: Vec<Texture>,
@@ -52,6 +95,9 @@ pub struct SelectSkin {
     pub title_offset: (f32, f32),
     /// Difficulty_Star.png (21x21) — one star per level point.
     pub difficulty_star: Option<Texture>,
+    bg_genre_index: Option<usize>,
+    bg_previous_genre_index: Option<usize>,
+    bg_genre_swap_ms: f64,
 }
 
 impl SelectSkin {
@@ -59,6 +105,7 @@ impl SelectSkin {
     pub fn empty() -> SelectSkin {
         SelectSkin {
             background: Texture::solid(4, 4, 0xFF10_10_10),
+            genre_backgrounds: Vec::new(),
             bar_select: None,
             bar_genres: Vec::new(),
             slot_x: Vec::new(),
@@ -68,6 +115,9 @@ impl SelectSkin {
             bar_size: (948.0, 138.0),
             title_offset: (474.0, 93.0),
             difficulty_star: None,
+            bg_genre_index: None,
+            bg_previous_genre_index: None,
+            bg_genre_swap_ms: 0.0,
         }
     }
 
@@ -117,6 +167,15 @@ impl SelectSkin {
             bar_genres.first().map(|t| t.height as f32).unwrap_or(138.0),
         );
 
+        let genre_backgrounds = (0..GENRE_BACKGROUND_COUNT)
+            .map(|index| {
+                texture::from_file(
+                    &base.join(format!("Genre_Background/GenreBackground_{index}.png")),
+                )
+                .ok()
+            })
+            .collect();
+
         let title_offset = config
             .get("SongSelect_Bar_Title_Offset")
             .map(|v| {
@@ -129,6 +188,7 @@ impl SelectSkin {
         Ok(SelectSkin {
             background: texture::from_file(&base.join("Background.png"))
                 .map_err(|e| e.to_string())?,
+            genre_backgrounds,
             bar_select: texture::from_file(&base.join("Bar_Select.png")).ok(),
             bar_genres,
             slot_x,
@@ -141,18 +201,100 @@ impl SelectSkin {
                 &base.join("Difficulty_Select/Difficulty_Star.png"),
             )
             .ok(),
+            bg_genre_index: None,
+            bg_previous_genre_index: None,
+            bg_genre_swap_ms: 0.0,
         })
+    }
+
+    fn draw_genre_backdrop(&mut self, frame: &mut Frame, gs: f32, genre: usize, now_ms: f64) {
+        if self.bg_genre_index != Some(genre) {
+            self.bg_previous_genre_index = self.bg_genre_index;
+            self.bg_genre_index = Some(genre);
+            self.bg_genre_swap_ms = now_ms;
+        }
+
+        if let Some(index) = self.bg_genre_index {
+            Self::draw_tiled_genre_background(
+                &self.genre_backgrounds,
+                frame,
+                gs,
+                index,
+                now_ms,
+                1.0,
+            );
+        }
+
+        let elapsed = (now_ms - self.bg_genre_swap_ms).max(0.0);
+        if elapsed < GENRE_BACKGROUND_FADE_MS {
+            if let Some(index) = self.bg_previous_genre_index {
+                // OpenTaiko draws the new texture first and fades the old
+                // texture over it during ctBackgroundFade.
+                let opacity = ((GENRE_BACKGROUND_FADE_MS - elapsed).min(255.0) / 255.0)
+                    .clamp(0.0, 1.0) as f32;
+                Self::draw_tiled_genre_background(
+                    &self.genre_backgrounds,
+                    frame,
+                    gs,
+                    index,
+                    now_ms,
+                    opacity,
+                );
+            }
+        } else {
+            self.bg_previous_genre_index = None;
+        }
+    }
+
+    fn draw_tiled_genre_background(
+        backgrounds: &[Option<Texture>],
+        frame: &mut Frame,
+        gs: f32,
+        index: usize,
+        now_ms: f64,
+        opacity: f32,
+    ) {
+        let Some(texture) = backgrounds.get(index).and_then(|texture| texture.as_ref()) else {
+            return;
+        };
+        if texture.height == 0 {
+            return;
+        }
+        let logical_height = 1080.0;
+        let logical_width = 1920.0;
+        let tile_width = texture.width as f32 * logical_height / texture.height as f32;
+        if tile_width <= 0.0 {
+            return;
+        }
+        let scroll = ((now_ms.max(0.0) as f32 / 1000.0) * GENRE_BACKGROUND_SCROLL_PX_PER_SEC)
+            % tile_width;
+        let mut x = -scroll;
+        while x < logical_width {
+            texture.blit_with_opacity(
+                frame,
+                0,
+                0,
+                texture.width,
+                texture.height,
+                x * gs,
+                0.0,
+                tile_width * gs,
+                logical_height * gs,
+                opacity,
+            );
+            x += tile_width;
+        }
     }
 
     /// Draw the select screen. `cursor` is the selected song index; the centre
     /// slot (middle of the slot list) holds it, neighbours radiate outward.
     pub fn draw(
-        &self,
+        &mut self,
         frame: &mut Frame,
         gs: f32,
         songs: &[SongBar],
         cursor: usize,
-        _now_ms: f64,
+        now_ms: f64,
     ) {
         self.background.blit(
             frame,
@@ -165,6 +307,10 @@ impl SelectSkin {
             frame.width as f32,
             frame.height as f32,
         );
+
+        if let Some(song) = songs.get(cursor) {
+            self.draw_genre_backdrop(frame, gs, song.genre, now_ms);
+        }
 
         if self.slot_x.is_empty() || self.slot_y.is_empty() {
             return;

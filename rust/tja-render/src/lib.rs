@@ -201,7 +201,31 @@ impl Texture {
         dw: f32,
         dh: f32,
     ) {
+        self.blit_with_opacity(frame, sx, sy, sw, sh, dx, dy, dw, dh, 1.0);
+    }
+
+    /// Nearest-neighbour blit with an additional opacity multiplier.
+    /// Unlike `blit`, this path composites the source alpha so scene
+    /// transitions can fade without replacing the pixels below them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_with_opacity(
+        &self,
+        frame: &mut Frame,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        opacity: f32,
+    ) {
         if dw <= 0.0 || dh <= 0.0 || sw == 0 || sh == 0 {
+            return;
+        }
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity == 0.0 {
             return;
         }
         let x0 = dx.max(0.0);
@@ -225,7 +249,15 @@ impl Texture {
                     xx += 1.0;
                     continue;
                 }
-                frame.set(xx as i32, yy as i32, color);
+                let alpha = (a as f32 / 255.0) * opacity;
+                let blended = blend_colors(
+                    frame.pixels[yy as usize * frame.width + xx as usize],
+                    red(color),
+                    green(color),
+                    blue(color),
+                    alpha,
+                );
+                frame.set(xx as i32, yy as i32, blended);
                 xx += 1.0;
             }
             yy += 1.0;
@@ -387,6 +419,20 @@ mod tests {
         let reds = px.iter().filter(|&&p| p == 0xFFFF0000).count();
         assert!(reds > 1000 && reds < 100 * 100);
         // clipped circle drew nothing off-screen (no panic is the real check)
+    }
+
+    #[test]
+    fn texture_opacity_composites_source_alpha() {
+        let mut px = vec![0xFF00_00FFu32];
+        let texture = Texture::solid(1, 1, 0x80FF_0000);
+        {
+            let mut frame = Frame::new(&mut px, 1, 1);
+            texture.blit_with_opacity(&mut frame, 0, 0, 1, 1, 0.0, 0.0, 1.0, 1.0, 1.0);
+        }
+        let red = (px[0] >> 16) & 0xFF;
+        let blue = px[0] & 0xFF;
+        assert!(red >= 127 && red <= 128);
+        assert!(blue >= 126 && blue <= 128);
     }
 
     #[test]

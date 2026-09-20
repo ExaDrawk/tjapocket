@@ -276,7 +276,7 @@ fn with_select<R>(f: impl FnOnce(&mut SelectSession) -> R) -> R {
     f(session)
 }
 
-/// Entries are "\n"-separated lines of "title<TAB>genre<TAB>path".
+/// Entries are "\n"-separated lines of "title<TAB>genre<TAB>level<TAB>course_index<TAB>course<TAB>path".
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreateSelect(
     mut env: JNIEnv,
@@ -296,7 +296,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
     for line in raw.split('\n').filter(|l| !l.is_empty()) {
         let mut parts = line.split('\t');
         let title = parts.next().unwrap_or("").to_string();
-        let genre: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let genre = parts.next().unwrap_or("").to_string();
         let level: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         let course_index: i32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(-1);
         let course = parts.next().unwrap_or("").to_string();

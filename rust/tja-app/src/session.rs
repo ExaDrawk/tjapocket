@@ -377,15 +377,17 @@ fn draw_skin_gameplay(
         }
     }
 
-    // Combo counter (temporary font drawing until Combo textures land):
-    // dark outline offsets keep it readable over the lane.
     if scene.combo > 0 {
-        let text = scene.combo.to_string();
-        let (cx, cy, cs) = (layout.combo_x, layout.combo_y, 4.0);
-        for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-            draw_text(frame, &text, cx + ox, cy + oy, cs, 0xFF000000);
+        if !skin.draw_combo(frame, scene.combo, scale) {
+            // Optional Combo.png fallback: keep the readable outlined text
+            // used by skins that do not ship gameplay combo digits.
+            let text = scene.combo.to_string();
+            let (cx, cy, cs) = (layout.combo_x, layout.combo_y, 4.0);
+            for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                draw_text(frame, &text, cx + ox, cy + oy, cs, 0xFF000000);
+            }
+            draw_text(frame, &text, cx, cy, cs, 0xFFFFFFFF);
         }
-        draw_text(frame, &text, cx, cy, cs, 0xFFFFFFFF);
     }
 
     // Judge popup (良/可/不可 image) sliding over the lane (CActImplJudgeText).
