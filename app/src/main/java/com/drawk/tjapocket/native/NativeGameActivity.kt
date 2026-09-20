@@ -29,8 +29,18 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var pixels: IntArray? = null
     private lateinit var surface: SurfaceView
 
-    private val renderWidth = 1280
-    private val renderHeight = 720
+    private var renderWidth = 1280
+    private var renderHeight = 720
+
+    private fun applyRenderSize(layoutIni: String) {
+        for (line in layoutIni.lineSequence()) {
+            val t = line.trim()
+            when {
+                t.startsWith("render_width=") -> renderWidth = t.substringAfter('=').trim().toIntOrNull() ?: renderWidth
+                t.startsWith("render_height=") -> renderHeight = t.substringAfter('=').trim().toIntOrNull() ?: renderHeight
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -52,6 +62,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val don = readAssetOrFile(intent.getStringExtra(EXTRA_DON), "se/don.ogg")
         val kat = readAssetOrFile(intent.getStringExtra(EXTRA_KAT), "se/ka.ogg")
         val layout = assets.open("layout/gameplay.ini").bufferedReader().use { it.readText() }
+        applyRenderSize(layout)
         val leadIn = intent.getDoubleExtra(EXTRA_LEAD_IN, 2000.0)
         val skinDir = ensureSkinExtracted()
 
