@@ -22,6 +22,8 @@ pub struct Session {
     last_hit_frame: u32,
     /// Judge popup currently animating (row, start render frame).
     judge_anim: Option<(usize, u32)>,
+    /// Song-clock time at which the current GOGO lane reveal began.
+    gogo_start_ms: Option<f64>,
     /// Frame at which the result screen first rendered (count-up animation).
     result_start_frame: Option<u32>,
     /// Set once the chart end check inside update() flips the engine.
@@ -111,6 +113,7 @@ impl Session {
             frame_counter: 0,
             last_hit_frame: u32::MAX,
             judge_anim: None,
+            gogo_start_ms: None,
             result_start_frame: None,
             end_seen: false,
         })
@@ -254,6 +257,13 @@ impl Session {
         }
         scene.gogo = self.engine.gogo();
         scene.combo = self.engine.combo().max(0) as u32;
+        let gogo_elapsed_ms = if scene.gogo {
+            let start = *self.gogo_start_ms.get_or_insert(t);
+            (t - start).max(0.0)
+        } else {
+            self.gogo_start_ms = None;
+            0.0
+        };
 
         let mut frame = Frame::new(pixels, width, height);
         if self.end_seen {
@@ -277,7 +287,15 @@ impl Session {
                 )
             });
             draw_skin_gameplay(
-                &mut frame, &layout, skin, &scene, &skin_notes, t, scale, judge_anim,
+                &mut frame,
+                &layout,
+                skin,
+                &scene,
+                &skin_notes,
+                t,
+                scale,
+                gogo_elapsed_ms,
+                judge_anim,
             );
             return;
         }
@@ -285,7 +303,7 @@ impl Session {
     }
 }
 
-/// Skin-driven gameplay painter: lane texture, sprite notes, judge frame and
+/// Skin-driven gameplay painter: lane textures, sprite notes, judge popup and
 /// touch drum follow the same draw order as the circle fallback.
 fn draw_skin_gameplay(
     frame: &mut Frame,
@@ -295,35 +313,66 @@ fn draw_skin_gameplay(
     skin_notes: &[(tja_core::NoteType, f32, f32, f32, Option<i32>)],
     now_ms: f64,
     scale: f32,
+    gogo_elapsed_ms: f64,
     judge_anim: Option<(usize, f32)>,
 ) {
     frame.fill(layout.background_color);
 
-    let lane_height = layout.note_radius * 2.0 + 24.0;
-    let lane_texture = if scene.gogo { skin.lane_gogo.as_ref() } else { skin.lane.as_ref() };
-    match lane_texture {
+    let fallback_lane_height = layout.note_radius * 2.0 + 24.0;
+    let lane_x = skin.lane_pos.0 * scale;
+    let lane_top = skin.lane_pos.1 * scale;
+    let lane_texture = skin.lane.as_ref().or(skin.lane_gogo.as_ref());
+    let (lane_left, lane_top, lane_width, lane_height) = match lane_texture {
+        Some(lane) => (
+            lane_x,
+            lane_top,
+            lane.width as f32 * scale,
+            lane.height as f32 * scale,
+        ),
+        None => (
+            0.0,
+            layout.lane_y - fallback_lane_height / 2.0,
+            layout.resolution_x,
+            fallback_lane_height,
+        ),
+    };
+    match skin.lane.as_ref().or(skin.lane_gogo.as_ref()) {
         Some(lane) => lane.blit(
             frame,
             0,
             0,
             lane.width,
             lane.height,
-            0.0,
-            layout.lane_y - lane_height / 2.0,
-            layout.resolution_x,
+            lane_left,
+            lane_top,
+            lane_width,
             lane_height,
         ),
-        None => frame.fill_rect(
-            0.0,
-            layout.lane_y - lane_height / 2.0,
-            layout.resolution_x,
-            lane_height,
-            layout.lane_color,
-        ),
+        None => frame.fill_rect(lane_left, lane_top, lane_width, lane_height, layout.lane_color),
+    }
+
+    // OpenTaiko keeps the main lane visible and reveals the GOGO layer in
+    // 18ms steps instead of swapping the two textures instantly.
+    if scene.gogo && skin.lane.is_some() {
+        if let Some(gogo) = &skin.lane_gogo {
+            let (scale_y, offset_y) = tja_skin::gogo_lane_reveal(gogo_elapsed_ms as f32);
+            let reference_scale = gogo.height as f32 / 195.0;
+            gogo.blit(
+                frame,
+                0,
+                0,
+                gogo.width,
+                gogo.height,
+                lane_x,
+                lane_top + offset_y * reference_scale * scale,
+                gogo.width as f32 * scale,
+                gogo.height as f32 * scale * scale_y,
+            );
+        }
     }
 
     for x in &scene.bars {
-        frame.fill_rect(*x, layout.lane_y - lane_height / 2.0, 3.0, lane_height, layout.bar_color);
+        frame.fill_rect(*x, lane_top, 3.0, lane_height, layout.bar_color);
     }
 
     // The last sprite row is the hit-flash image; animation cycles rows 0..n-1
@@ -343,16 +392,16 @@ fn draw_skin_gameplay(
             *y,
             skin.notes_cell_h as f32 * cell_scale * big_scale / 2.0,
         );
-        // SENote label above the note when the chart pins a row.
-        if let Some(row) = senote.and_then(|r| usize::try_from(r).ok()) {
-            skin.draw_senote(
-                frame,
-                row,
-                x - radius + skin.senote_offset.0 * scale,
-                y - radius + skin.senote_offset.1 * scale,
-                scale,
-            );
-        }
+        // SENote label above the note. The skin resolves the chart override,
+        // default row, and special extension sheet exactly once.
+        skin.draw_senote_for_note(
+            frame,
+            *kind,
+            *senote,
+            x - radius + skin.senote_offset.0 * scale,
+            y - radius + skin.senote_offset.1 * scale,
+            scale,
+        );
     }
 
     // Keep the target marker when a custom skin omits its optional judge-frame

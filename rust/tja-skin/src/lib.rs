@@ -54,16 +54,98 @@ impl GameSkin {
         );
     }
 
-    /// Draw the SENote label for `row` above the note top-left (x, y).
+    /// Draw a normal SENote row above the note top-left (x, y).
     pub fn draw_senote(&self, frame: &mut Frame, row: usize, x: f32, y: f32, gs: f32) {
         let Some(tex) = &self.senotes else { return };
-        let (cw, ch) = (self.senote_cell.0 as usize, self.senote_cell.1 as usize);
-        if row * ch + ch > tex.height {
-            return;
+        draw_senote_texture(frame, tex, row, self.senote_cell, x, y, gs);
+    }
+
+    /// Draw the SENote sheet selected by OpenTaiko's note-type rules.
+    pub fn draw_senote_for_note(
+        &self,
+        frame: &mut Frame,
+        kind: NoteType,
+        fixed_row: Option<i32>,
+        x: f32,
+        y: f32,
+        gs: f32,
+    ) {
+        let Some((sheet, row)) = senote_source(kind, fixed_row) else { return };
+        let texture = match sheet {
+            SenoteSheet::Main => self.senotes.as_ref(),
+            SenoteSheet::Extension => self.senotes_extension.as_ref(),
+        };
+        if let Some(texture) = texture {
+            draw_senote_texture(frame, texture, row, self.senote_cell, x, y, gs);
         }
-        let dw = cw as f32 * gs;
-        let dh = ch as f32 * gs;
-        tex.blit(frame, 0, row * ch, cw, ch, x, y, dw, dh);
+    }
+}
+
+fn draw_senote_texture(
+    frame: &mut Frame,
+    tex: &Texture,
+    row: usize,
+    cell: (u32, u32),
+    x: f32,
+    y: f32,
+    gs: f32,
+) {
+    let (cw, ch) = (cell.0 as usize, cell.1 as usize);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let Some(top) = row.checked_mul(ch) else { return };
+    if top + ch > tex.height || cw > tex.width {
+        return;
+    }
+    let dw = cw as f32 * gs;
+    let dh = ch as f32 * gs;
+    tex.blit(frame, 0, top, cw, ch, x, y, dw, dh);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SenoteSheet {
+    Main,
+    Extension,
+}
+
+/// OpenTaiko's default SENote rows, including the special extension sheet.
+fn senote_source(kind: NoteType, fixed_row: Option<i32>) -> Option<(SenoteSheet, usize)> {
+    let extension_row = match kind {
+        NoteType::Kadon => Some(0),
+        NoteType::Mine => Some(1),
+        NoteType::FuseRoll => Some(2),
+        NoteType::Kusudama => Some(3),
+        _ => None,
+    };
+    if let Some(row) = extension_row {
+        return Some((SenoteSheet::Extension, row));
+    }
+    let default_row = match kind {
+        NoteType::Don => Some(0),
+        NoteType::Kat => Some(3),
+        NoteType::DonBig | NoteType::DonHand => Some(5),
+        NoteType::KatBig | NoteType::KatHand => Some(6),
+        NoteType::Roll | NoteType::RollKat => Some(7),
+        NoteType::RollBig | NoteType::RollClap => Some(10),
+        NoteType::Balloon => Some(11),
+        NoteType::Adlib => None,
+        _ => Some(0),
+    };
+    let row = fixed_row.and_then(|value| usize::try_from(value).ok()).or(default_row)?;
+    Some((SenoteSheet::Main, row))
+}
+
+/// Return the GOGO lane reveal scale and the top offset in the reference
+/// SimpleStyle 195px lane space. CActImplLaneTaiko uses these same 18ms steps.
+pub fn gogo_lane_reveal(elapsed_ms: f32) -> (f32, f32) {
+    let tick = (elapsed_ms.max(0.0) / 18.0).floor() as usize;
+    match tick.min(17) {
+        0..=4 => (0.2, 54.0),
+        5 => (0.4, 40.0),
+        6 => (0.6, 26.0),
+        7..=8 => (0.8, 13.0),
+        _ => (1.0, 0.0),
     }
 }
 
@@ -109,12 +191,16 @@ pub struct GameSkin {
     pub judge: Option<Texture>,
     /// Lane background (Graphics/5_Game/12_Lane/Background_Main.png), optional.
     pub lane: Option<Texture>,
-    /// GOGO lane background swap (12_Lane/Background_GoGo.png), optional.
+    /// GOGO lane background (12_Lane/Background_GoGo.png), optional.
     pub lane_gogo: Option<Texture>,
-    /// SENote labels (Graphics/5_Game/SENotes.png): Game_SENote_Size cells.
+    /// Main SENote labels (Graphics/5_Game/SENotes.png): Game_SENote_Size cells.
     pub senotes: Option<Texture>,
+    /// Special SENote labels (Graphics/5_Game/SENotes_Extension.png).
+    pub senotes_extension: Option<Texture>,
     pub senote_cell: (u32, u32),
     pub senote_offset: (f32, f32),
+    /// OpenTaiko Game_Lane_X/Y top-left position for player 1.
+    pub lane_pos: (f32, f32),
     /// Judge popup slide (Game_Judge_Move) and position (Game_Judge_X/Y).
     pub judge_move: (f32, f32),
     pub judge_pos: (f32, f32),
@@ -145,6 +231,8 @@ impl GameSkin {
         let lane_gogo =
             texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_GoGo.png")).ok();
         let senotes = texture::from_file(&dir.join("Graphics/5_Game/SENotes.png")).ok();
+        let senotes_extension =
+            texture::from_file(&dir.join("Graphics/5_Game/SENotes_Extension.png")).ok();
         let (senote_w, senote_h) = config.size2("Game_SENote_Size", (204, 45));
         let senote_offset = {
             let get = |key: &str| -> f32 {
@@ -156,13 +244,14 @@ impl GameSkin {
             };
             (get("Game_SENotes_Offset_X"), get("Game_SENotes_Offset_Y"))
         };
-        let judge_single = |key: &str, default: f32| -> f32 {
+        let config_single = |key: &str, default: f32| -> f32 {
             config
                 .get(key)
                 .and_then(|v| v.split(',').next())
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(default)
         };
+        let lane_pos = (config_single("Game_Lane_X", 499.0), config_single("Game_Lane_Y", 288.0));
         let judge_move = {
             let raw = config.get("Game_Judge_Move");
             let parts: Vec<f32> = raw
@@ -173,10 +262,10 @@ impl GameSkin {
                 parts.get(1).copied().unwrap_or(30.0),
             )
         };
-        let judge_pos = (judge_single("Game_Judge_X", 546.0), judge_single("Game_Judge_Y", 228.0));
+        let judge_pos = (config_single("Game_Judge_X", 546.0), config_single("Game_Judge_Y", 228.0));
         let combo_pos = (
-            judge_single("Game_Taiko_Combo_X", 401.0),
-            judge_single("Game_Taiko_Combo_Y", 401.0),
+            config_single("Game_Taiko_Combo_X", 401.0),
+            config_single("Game_Taiko_Combo_Y", 401.0),
         );
         let combo_padding = {
             let values: Vec<f32> = config
@@ -200,8 +289,10 @@ impl GameSkin {
             lane,
             lane_gogo,
             senotes,
+            senotes_extension,
             senote_cell: (senote_w, senote_h),
             senote_offset,
+            lane_pos,
             judge_move,
             judge_pos,
             notes_cell_w: cw,
@@ -317,6 +408,27 @@ mod tests {
         assert!(end_move.abs() < f32::EPSILON);
         assert_eq!(end_opacity, 0.0);
     }
+
+    #[test]
+    fn senote_rows_match_open_taiko_defaults() {
+        assert_eq!(senote_source(NoteType::Don, None), Some((SenoteSheet::Main, 0)));
+        assert_eq!(senote_source(NoteType::Kat, None), Some((SenoteSheet::Main, 3)));
+        assert_eq!(senote_source(NoteType::Don, Some(2)), Some((SenoteSheet::Main, 2)));
+        assert_eq!(senote_source(NoteType::Kadon, None), Some((SenoteSheet::Extension, 0)));
+        assert_eq!(senote_source(NoteType::Mine, None), Some((SenoteSheet::Extension, 1)));
+        assert_eq!(senote_source(NoteType::FuseRoll, None), Some((SenoteSheet::Extension, 2)));
+        assert_eq!(senote_source(NoteType::Kusudama, None), Some((SenoteSheet::Extension, 3)));
+        assert_eq!(senote_source(NoteType::Adlib, None), None);
+    }
+
+    #[test]
+    fn gogo_lane_reveal_matches_reference_steps() {
+        assert_eq!(gogo_lane_reveal(0.0), (0.2, 54.0));
+        assert_eq!(gogo_lane_reveal(90.0), (0.4, 40.0));
+        assert_eq!(gogo_lane_reveal(108.0), (0.6, 26.0));
+        assert_eq!(gogo_lane_reveal(126.0), (0.8, 13.0));
+        assert_eq!(gogo_lane_reveal(324.0), (1.0, 0.0));
+    }
 }
 
 #[cfg(test)]
@@ -337,6 +449,8 @@ mod local_probe {
                     s.notes.width, s.notes.height, s.notes_cell_w, s.notes_cell_h, s.resolution
                 );
                 assert!(s.combo.is_some(), "bundled skin must include Combo.png");
+                assert!(s.senotes_extension.is_some(), "bundled skin must include SENotes_Extension.png");
+                assert_eq!(s.lane_pos, (499.0, 288.0));
                 let mut pixels = vec![0u32; 640 * 360];
                 let mut frame = Frame::new(&mut pixels, 640, 360);
                 assert!(s.draw_combo(&mut frame, 173, 1.0 / 3.0));
