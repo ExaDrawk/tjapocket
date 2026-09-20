@@ -501,6 +501,7 @@ name = "tja-core"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "tja-input",
 ]
 
 [[package]]

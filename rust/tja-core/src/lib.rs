@@ -8,6 +8,7 @@ pub mod engine;
 pub mod lyrics;
 pub mod model;
 pub mod parser;
+pub mod replay;
 
 pub use engine::{
     clear_gauge_threshold, hard_gauge_miss_damage, judge_windows, round_gauge_delta,
@@ -21,3 +22,4 @@ pub use model::{
     TjaRange, TjaScrollPoint, TjaSection, TjaSong,
 };
 pub use parser::{decode, lyric_file_references, parse, parse_with, ParseError, ParseOptions};
+pub use replay::{ChartFingerprint, Replay, ReplayError, ReplayEvent};
