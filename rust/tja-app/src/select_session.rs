@@ -14,7 +14,7 @@ impl SelectSession {
     /// `entries` are (title, genre index, chart path) triples.
     pub fn new(
         skin_dir: &std::path::Path,
-        entries: Vec<(String, usize, i32, String, String)>,
+        entries: Vec<(String, usize, i32, i32, String, String)>,
     ) -> SelectSession {
         let skin = SelectSkin::load(skin_dir).unwrap_or_else(|e| {
             eprintln!("tja-skin select: {e}");
@@ -22,14 +22,15 @@ impl SelectSession {
         });
         let songs = entries
             .iter()
-            .map(|(title, genre, level, course, _)| SongBar {
+            .map(|(title, genre, level, course_index, course, _)| SongBar {
                 title: title.clone(),
                 genre: *genre,
                 level: *level,
+                course_index: *course_index,
                 course: course.clone(),
             })
             .collect();
-        let paths = entries.into_iter().map(|(_, _, _, _, path)| path).collect();
+        let paths = entries.into_iter().map(|(_, _, _, _, _, path)| path).collect();
         SelectSession { skin, songs, paths, cursor: 0 }
     }
 

@@ -66,7 +66,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             val title = parsed?.title?.takeIf { it.isNotEmpty() }
                 ?: f.name.removeSuffix(".tja")
             val genre = (title.hashCode().let { if (it < 0) -it else it }) % 10
-            "$title\t$genre\t${best?.level ?: 0}\t$courseAscii\t${f.absolutePath}"
+            val courseIndex = best?.course?.index ?: -1
+            "$title\t$genre\t${best?.level ?: 0}\t$courseIndex\t$courseAscii\t${f.absolutePath}"
         }
         val skinDir = intent.getStringExtra("skinDir") ?: skinDirOrDefault()
         handle = NativeBridge.nativeCreateSelect(skinDir, entries)

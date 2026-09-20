@@ -17,6 +17,21 @@ pub struct SongBar {
     pub level: i32,
     /// ASCII course label of the displayed difficulty (ONI/URA/DAN/...).
     pub course: String,
+    /// Course index (0=EASY..4=URA, 5=DAN, 6=TOWER) driving the label colour.
+    pub course_index: i32,
+}
+
+/// OpenTaiko course label colours (index 0..6).
+pub fn course_color(index: i32) -> u32 {
+    match index {
+        0 => 0xFF66_CC66, // EASY  (green)
+        1 => 0xFFFF_CC44, // NORMAL (gold)
+        2 => 0xFFFF_9944, // HARD  (orange)
+        3 => 0xFFFF_5544, // ONI   (red)
+        4 => 0xFFCC_66FF, // URA   (purple)
+        5 => 0xFF66_66FF, // DAN   (blue)
+        _ => 0xFF66_CCCC, // TOWER (teal)
+    }
 }
 
 pub struct SelectSkin {
@@ -35,6 +50,8 @@ pub struct SelectSkin {
     pub bar_size: (f32, f32),
     /// Song title offset inside the bar (SongSelect_Bar_Title_Offset).
     pub title_offset: (f32, f32),
+    /// Difficulty_Star.png (21x21) — one star per level point.
+    pub difficulty_star: Option<Texture>,
 }
 
 impl SelectSkin {
@@ -50,6 +67,7 @@ impl SelectSkin {
             select_size: None,
             bar_size: (948.0, 138.0),
             title_offset: (474.0, 93.0),
+            difficulty_star: None,
         }
     }
 
@@ -119,6 +137,10 @@ impl SelectSkin {
             select_size: None,
             bar_size,
             title_offset,
+            difficulty_star: texture::from_file(
+                &base.join("Difficulty_Select/Difficulty_Star.png"),
+            )
+            .ok(),
         })
     }
 
@@ -149,6 +171,25 @@ impl SelectSkin {
         }
         let center_slot = self.slot_y.len() / 2;
 
+        // Selection frame under the bar contents. Bar_Select.png stacks two
+        // frames vertically (normal / pressed); draw the top cell only.
+        if let Some(select) = &self.bar_select {
+            let (dw, dh) = self
+                .select_size
+                .unwrap_or((select.width as f32, select.height as f32 / 2.0));
+            select.blit(
+                frame,
+                0,
+                0,
+                select.width,
+                (select.height / 2).max(1),
+                self.select_pos.0 * gs,
+                self.select_pos.1 * gs,
+                dw * gs,
+                dh * gs,
+            );
+        }
+
         for (slot, sx) in self.slot_x.iter().enumerate() {
             let sy = match self.slot_y.get(slot) {
                 Some(y) => y,
@@ -175,41 +216,34 @@ impl SelectSkin {
             let tx = bar_left / gs + self.title_offset.0;
             let ty = bar_top / gs + self.title_offset.1;
             draw_text(frame, &song.title, tx * gs, ty * gs, 3.0 * gs.max(0.5), 0xFFFFFFFF);
-            // Difficulty line under the title.
+            // Difficulty line under the title: course colour + level stars.
             if !song.course.is_empty() {
+                let color = course_color(song.course_index);
                 let diff = if song.level > 0 {
                     format!("{} LV{}", song.course, song.level)
                 } else {
                     song.course.clone()
                 };
-                draw_text(
-                    frame,
-                    &diff,
-                    tx * gs,
-                    (ty + 46.0) * gs,
-                    3.0 * gs.max(0.5),
-                    0xFFFFD24A,
-                );
+                draw_text(frame, &diff, tx * gs, (ty + 46.0) * gs, 3.0 * gs.max(0.5), color);
+                if let Some(star) = &self.difficulty_star {
+                    for i in 0..song.level.clamp(0, 10) {
+                        let sxx = (tx + 160.0 + i as f32 * 26.0) * gs;
+                        let syy = (ty + 42.0) * gs;
+                        star.blit(
+                            frame,
+                            0,
+                            0,
+                            star.width,
+                            star.height,
+                            sxx,
+                            syy,
+                            star.width as f32 * gs,
+                            star.height as f32 * gs,
+                        );
+                    }
+                }
             }
         }
 
-        // Selection frame on top of the centre slot. Bar_Select.png stacks two
-        // frames vertically (normal / pressed); draw the top cell only.
-        if let Some(select) = &self.bar_select {
-            let (dw, dh) = self
-                .select_size
-                .unwrap_or((select.width as f32, select.height as f32 / 2.0));
-            select.blit(
-                frame,
-                0,
-                0,
-                select.width,
-                (select.height / 2).max(1),
-                self.select_pos.0 * gs,
-                self.select_pos.1 * gs,
-                dw * gs,
-                dh * gs,
-            );
-        }
     }
 }
