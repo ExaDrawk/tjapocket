@@ -16,8 +16,9 @@ pub use select::{genre_index, SelectSkin, SongBar};
 pub use texture::{decode_png, from_file, LoadError};
 
 impl GameSkin {
-    /// Draw the judge popup row (0=良, 1=可, 2=不可) with slide + fade.
-    /// Judge.png is 5 rows of judge text images (CActImplJudgeText).
+    /// Draw the judge popup row (0=良, 1=可, 2=不可) with OpenTaiko's
+    /// 410ms slide + fade timing. Judge.png is five rows of judge text
+    /// images (CActImplJudgeText), not a persistent gameplay frame.
     pub fn draw_judge_popup(
         &self,
         frame: &mut Frame,
@@ -25,28 +26,32 @@ impl GameSkin {
         x: f32,
         y: f32,
         gs: f32,
-        progress: f32,
+        elapsed_ms: f32,
     ) {
         let Some(tex) = &self.judge else { return };
         let rows = 5usize;
         let ch = tex.height / rows;
-        // CubicEaseOut(t) - 1 gives the slide-in offset (OpenTaiko moveValue).
-        let t = progress.clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - t).powi(3) - 1.0;
-        let alpha = if progress < 360.0 / 410.0 {
-            255.0
-        } else {
-            (255.0 * (1.0 - (progress - 360.0 / 410.0) / (50.0 / 410.0))).max(0.0)
-        };
-        let dx = x * gs + ease * self.judge_move.0 * gs;
-        let dy = y * gs + ease * self.judge_move.1 * gs;
-        let fade = (alpha / 255.0) as f32;
-        let mut blended = tex.clone();
-        for px in blended.pixels.iter_mut() {
-            let a = (((*px >> 24) & 0xFF) as f32 * fade) as u32;
-            *px = (a << 24) | (*px & 0x00FF_FFFF);
+        if ch == 0 || row >= rows {
+            return;
         }
-        blended.blit(frame, 0, row * ch, tex.width, ch, dx, dy, tex.width as f32 * gs, ch as f32 * gs);
+        let (move_value, opacity) = judge_animation_values(elapsed_ms);
+        if opacity == 0.0 {
+            return;
+        }
+        let dx = (x + move_value * self.judge_move.0) * gs;
+        let dy = (y + move_value * self.judge_move.1) * gs;
+        tex.blit_with_opacity(
+            frame,
+            0,
+            row * ch,
+            tex.width,
+            ch,
+            dx,
+            dy,
+            tex.width as f32 * gs,
+            ch as f32 * gs,
+            opacity,
+        );
     }
 
     /// Draw the SENote label for `row` above the note top-left (x, y).
@@ -60,6 +65,24 @@ impl GameSkin {
         let dh = ch as f32 * gs;
         tex.blit(frame, 0, row * ch, cw, ch, x, y, dw, dh);
     }
+}
+
+const JUDGE_TOTAL_MS: f32 = 410.0;
+const JUDGE_FADE_START_MS: f32 = 360.0;
+const JUDGE_FADE_MS: f32 = JUDGE_TOTAL_MS - JUDGE_FADE_START_MS;
+
+/// Returns the reference judge popup's translation multiplier and opacity.
+/// The translation is -1 at the start and eases to 0 at 410ms.
+fn judge_animation_values(elapsed_ms: f32) -> (f32, f32) {
+    let elapsed_ms = elapsed_ms.max(0.0);
+    let progress = (elapsed_ms / JUDGE_TOTAL_MS).clamp(0.0, 1.0);
+    let move_value = -(1.0 - progress).powi(3);
+    let opacity = if elapsed_ms <= JUDGE_FADE_START_MS {
+        1.0
+    } else {
+        ((JUDGE_TOTAL_MS - elapsed_ms) / JUDGE_FADE_MS).clamp(0.0, 1.0)
+    };
+    (move_value, opacity)
 }
 
 /// OpenTaiko Notes.png column layout (NotesManager.NoteTextureColumn):
@@ -278,6 +301,21 @@ mod tests {
         assert_eq!(note_column(NoteType::KatBig), 4);
         assert_eq!(note_column(NoteType::Roll), 5);
         assert_eq!(note_column(NoteType::Balloon), 11);
+    }
+
+    #[test]
+    fn judge_popup_uses_reference_timing() {
+        let (start_move, start_opacity) = judge_animation_values(0.0);
+        assert!((start_move + 1.0).abs() < f32::EPSILON);
+        assert_eq!(start_opacity, 1.0);
+
+        let (fade_start_move, fade_start_opacity) = judge_animation_values(360.0);
+        assert!(fade_start_move < 0.0);
+        assert_eq!(fade_start_opacity, 1.0);
+
+        let (end_move, end_opacity) = judge_animation_values(410.0);
+        assert!(end_move.abs() < f32::EPSILON);
+        assert_eq!(end_opacity, 0.0);
     }
 }
 

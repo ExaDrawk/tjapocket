@@ -20,7 +20,7 @@ pub struct Session {
     skin_error: Option<String>,
     frame_counter: u32,
     last_hit_frame: u32,
-    /// Judge popup currently animating (row, start frame).
+    /// Judge popup currently animating (row, start render frame).
     judge_anim: Option<(usize, u32)>,
     /// Frame at which the result screen first rendered (count-up animation).
     result_start_frame: Option<u32>,
@@ -246,8 +246,9 @@ impl Session {
         let since_hit = self.frame_counter.wrapping_sub(self.last_hit_frame);
         scene.don_flash = since_hit < layout.drum_flash_frames;
         scene.kat_flash = false;
-        if let Some((row, start)) = self.judge_anim {
-            if self.frame_counter.wrapping_sub(start) > 26 {
+        if let Some((_, start)) = self.judge_anim {
+            let elapsed_ms = self.frame_counter.wrapping_sub(start) as f32 * (1000.0 / 60.0);
+            if elapsed_ms > 410.0 {
                 self.judge_anim = None;
             }
         }
@@ -270,7 +271,10 @@ impl Session {
         }
         if let Some(skin) = &self.skin {
             let judge_anim = self.judge_anim.map(|(row, start)| {
-                (row, ((self.frame_counter.wrapping_sub(start)) as f32 / 26.0).clamp(0.0, 1.0))
+                (
+                    row,
+                    self.frame_counter.wrapping_sub(start) as f32 * (1000.0 / 60.0),
+                )
             });
             draw_skin_gameplay(
                 &mut frame, &layout, skin, &scene, &skin_notes, t, scale, judge_anim,
@@ -351,30 +355,12 @@ fn draw_skin_gameplay(
         }
     }
 
-    match &skin.judge {
-        Some(judge) => {
-            // Judge.png is a horizontal cell sheet; cell 0 is the idle frame.
-            let cw = skin.notes_cell_w as usize;
-            let ch = skin.notes_cell_h as usize;
-            let cols = (judge.width / cw.max(1)).max(1);
-            let sw = judge.width.min(cw * cols).min(cw);
-            let sh = judge.height.min(ch);
-            judge.blit(
-                frame,
-                0,
-                0,
-                sw,
-                sh,
-                layout.judge_x - layout.note_radius,
-                layout.lane_y - layout.note_radius,
-                layout.note_radius * 2.0,
-                layout.note_radius * 2.0,
-            )
-        }
-        None => {
-            frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
-            frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
-        }
+    // Keep the target marker when a custom skin omits its optional judge-frame
+    // asset. Judge.png itself is event-driven and is drawn below only after a
+    // hit, matching CActImplJudgeText.
+    if skin.judge.is_none() {
+        frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius + 10.0, 0xFF30_30_30);
+        frame.fill_circle(layout.judge_x, layout.lane_y, layout.note_radius - 4.0, 0xFF18_18_18);
     }
 
     if scene.combo > 0 {
@@ -391,14 +377,14 @@ fn draw_skin_gameplay(
     }
 
     // Judge popup (良/可/不可 image) sliding over the lane (CActImplJudgeText).
-    if let Some((row, progress)) = judge_anim {
+    if let Some((row, elapsed_ms)) = judge_anim {
         skin.draw_judge_popup(
             frame,
             row,
-            layout.judge_x / scale,
-            layout.lane_y / scale,
+            skin.judge_pos.0,
+            skin.judge_pos.1,
             scale,
-            progress,
+            elapsed_ms,
         );
     }
 
