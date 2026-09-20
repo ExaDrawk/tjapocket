@@ -10,6 +10,7 @@ crate-type = ["lib", "cdylib"]
 [dependencies]
 tja-core = { path = "../tja-core" }
 tja-audio = { path = "../tja-audio" }
+tja-input = { path = "../tja-input" }
 tja-render = { path = "../tja-render" }
 tja-skin = { path = "../tja-skin" }
 

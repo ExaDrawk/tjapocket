@@ -3,6 +3,7 @@
 
 use tja_audio::{AudioClock, DecodedAudio, Mixer};
 use tja_core::{GameEngine, GameSettings, Judge, NoteState};
+use tja_input::{AudioTimeline, InputEvent, InputKind};
 use tja_render::{draw_gameplay, draw_text, note_x, Frame, GameplayLayout, SceneState};
 
 pub struct Session {
@@ -159,7 +160,12 @@ impl Session {
 
     /// Player hit at the current playhead. Returns the judge for popups.
     pub fn tap(&mut self, don: bool) -> Option<Judge> {
-        let judge = self.engine.tap(self.now_ms(), don);
+        self.tap_at_ms(self.now_ms(), don)
+    }
+
+    /// Player hit at an audio-timeline timestamp rather than UI arrival time.
+    pub fn tap_at_ms(&mut self, audio_ms: f64, don: bool) -> Option<Judge> {
+        let judge = self.engine.tap(audio_ms, don);
         if let Some(j) = judge {
             let row = match j {
                 Judge::Perfect => 0,
@@ -168,7 +174,7 @@ impl Session {
             };
             self.judge_anim = Some((row, self.frame_counter));
         }
-        if judge.is_some() || self.engine.active_roll(self.now_ms()).is_some() {
+        if judge.is_some() || self.engine.active_roll(audio_ms).is_some() {
             self.last_hit_frame = self.frame_counter;
         }
         // Hit sound lands exactly at the playhead: offset by what is already
@@ -179,6 +185,21 @@ impl Session {
             self.mixer.play_se(se, 1.0, offset);
         }
         judge
+    }
+
+    /// Convert a timestamped drum event into the deterministic audio time
+    /// used by `GameEngine`. Navigation events are intentionally ignored here.
+    pub fn input_event(&mut self, event: InputEvent, timeline: AudioTimeline) -> Option<Judge> {
+        let don = match event.kind {
+            InputKind::DonLeft | InputKind::DonRight => true,
+            InputKind::KaLeft | InputKind::KaRight => false,
+            InputKind::Decide | InputKind::Back | InputKind::Pause | InputKind::Option => {
+                return None;
+            }
+        };
+        let audio_ms = timeline.frame_for(event) as f64 * 1000.0
+            / timeline.sample_rate() as f64;
+        self.tap_at_ms(audio_ms, don)
     }
 
     /// Mix the next `out.len()/2` stereo frames (i16). Called from the
@@ -461,6 +482,7 @@ fn draw_skin_gameplay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tja_input::Timestamp;
 
     const CHART: &str = "BPM:120\nCOURSE:Oni\n#START\n1111,\n#END\n";
 
@@ -503,5 +525,14 @@ mod tests {
         session.render(&mut px, 640, 360);
         let reds = px.iter().filter(|&&p| p == 0xFFE63C28).count();
         assert!(reds > 50, "fallback don circle should paint pure red pixels");
+    }
+
+    #[test]
+    fn timestamped_input_reaches_the_audio_playhead() {
+        let mut session = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
+        let timeline = AudioTimeline::new(Timestamp::default(), 0, 48_000).unwrap();
+        let event = InputEvent::new(InputKind::DonLeft, Timestamp::default());
+
+        assert_eq!(session.input_event(event, timeline), Some(Judge::Perfect));
     }
 }

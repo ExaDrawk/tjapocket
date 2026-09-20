@@ -485,6 +485,7 @@ dependencies = [
  "jni",
  "tja-audio",
  "tja-core",
+ "tja-input",
  "tja-render",
  "tja-skin",
 ]
