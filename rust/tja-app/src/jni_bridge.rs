@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use jni::objects::{JByteArray, JClass, JIntArray, JLongArray, JShortArray, JString};
 use jni::sys::{jboolean, jdouble, jint, jlong};
 use jni::JNIEnv;
+use tja_input::InputKind;
 
 use crate::session::Session;
 
@@ -115,6 +116,27 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTap(
     don: jboolean,
 ) -> jint {
     let judge = with_session(|session| session.tap(don != 0));
+    match judge {
+        Some(tja_core::Judge::Perfect) => 2,
+        Some(tja_core::Judge::Good) => 1,
+        Some(tja_core::Judge::Bad) => 0,
+        None => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTapAt(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    don: jboolean,
+    event_time_ms: jlong,
+) -> jint {
+    if event_time_ms < 0 {
+        return -1;
+    }
+    let kind = if don != 0 { InputKind::DonLeft } else { InputKind::KaLeft };
+    let judge = with_session(|session| session.input_event_at_millis(kind, event_time_ms as u64));
     match judge {
         Some(tja_core::Judge::Perfect) => 2,
         Some(tja_core::Judge::Good) => 1,

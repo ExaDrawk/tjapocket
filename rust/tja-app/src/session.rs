@@ -3,7 +3,7 @@
 
 use tja_audio::{AudioClock, DecodedAudio, Mixer};
 use tja_core::{ChartFingerprint, GameEngine, GameSettings, Judge, NoteState, Replay, ReplayEvent};
-use tja_input::{AudioTimeline, InputEvent, InputKind};
+use tja_input::{AudioTimeline, InputEvent, InputKind, Timestamp};
 use tja_render::{draw_gameplay, draw_text, note_x, Frame, GameplayLayout, SceneState};
 
 pub struct Session {
@@ -32,6 +32,7 @@ pub struct Session {
     chart_fingerprint: ChartFingerprint,
     replay_recording: Option<Replay>,
     replay_playback: Option<(Replay, usize)>,
+    input_timeline: Option<AudioTimeline>,
 }
 
 #[derive(Debug)]
@@ -124,6 +125,7 @@ impl Session {
             chart_fingerprint,
             replay_recording: None,
             replay_playback: None,
+            input_timeline: None,
         })
     }
 
@@ -258,12 +260,51 @@ impl Session {
                 return None;
             }
         };
-        let audio_ms = timeline.frame_for(event) as f64 * 1000.0 / timeline.sample_rate() as f64;
+        let frame = timeline.frame_for(event);
+        let audio_ms = self.audio_ms_at_frame(frame, timeline.sample_rate());
         self.tap_at_ms_with_event(
             audio_ms,
             don,
-            Some(ReplayEvent::new(timeline.frame_for(event), event.kind)),
+            Some(ReplayEvent::new(frame, event.kind)),
         )
+    }
+
+    /// Anchor OS monotonic input time to the current played audio frame once,
+    /// then reuse that anchor for later events from the same platform clock.
+    pub fn input_event_at(&mut self, event: InputEvent) -> Option<Judge> {
+        if !matches!(
+            event.kind,
+            InputKind::DonLeft
+                | InputKind::DonRight
+                | InputKind::KaLeft
+                | InputKind::KaRight
+        ) {
+            return None;
+        }
+        let timeline = match self.input_timeline {
+            Some(timeline) => timeline,
+            None => {
+                let timeline = AudioTimeline::new(
+                    event.timestamp,
+                    self.clock.played_frames() as i64,
+                    self.clock.sample_rate(),
+                )
+                .expect("AudioClock always has a non-zero sample rate");
+                self.input_timeline = Some(timeline);
+                timeline
+            }
+        };
+        self.input_event(event, timeline)
+    }
+
+    pub fn input_event_at_millis(&mut self, kind: InputKind, timestamp_ms: u64) -> Option<Judge> {
+        self.input_event_at(InputEvent::new(kind, Timestamp::from_millis(timestamp_ms)))
+    }
+
+    fn audio_ms_at_frame(&self, frame: i64, sample_rate: u32) -> f64 {
+        let current_frame = self.clock.played_frames() as i64;
+        let delta_frames = frame.saturating_sub(current_frame);
+        self.now_ms() + delta_frames as f64 * 1000.0 / sample_rate as f64
     }
 
     fn apply_replay_until(&mut self, audio_ms: f64) {
@@ -646,5 +687,19 @@ mod tests {
         let mut pixels = vec![0u32; 640 * 360];
         player.render(&mut pixels, 640, 360);
         assert_eq!(player.result().perfect, 1);
+    }
+
+    #[test]
+    fn os_timestamp_anchor_tracks_later_input_on_audio_time() {
+        let mut session = Session::new(CHART, "", Some(bgm()), None, None, 0.0).unwrap();
+
+        assert_eq!(
+            session.input_event_at_millis(InputKind::DonLeft, 1_000),
+            Some(Judge::Perfect)
+        );
+        assert_eq!(
+            session.input_event_at_millis(InputKind::DonLeft, 1_500),
+            Some(Judge::Perfect)
+        );
     }
 }

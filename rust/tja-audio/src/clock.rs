@@ -59,6 +59,10 @@ impl AudioClock {
         self.origin_song_time + self.frames_played as f64 / self.sample_rate as f64
     }
 
+    pub fn played_frames(&self) -> u64 {
+        self.frames_played
+    }
+
     /// Buffered-but-not-yet-played frames (device latency in frames).
     pub fn buffered_frames(&self) -> u64 {
         self.frames_written.saturating_sub(self.frames_played)

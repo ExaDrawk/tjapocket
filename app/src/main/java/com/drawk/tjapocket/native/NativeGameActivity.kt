@@ -236,7 +236,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 val x = event.getX(event.actionIndex)
                 // Daijiro 3: split the screen at the drum centre; left = ドン.
                 val don = x < window.decorView.width / 2f
-                NativeBridge.nativeTap(handle, don)
+                NativeBridge.nativeTapAt(handle, don, event.eventTime)
                 return true
             }
         }

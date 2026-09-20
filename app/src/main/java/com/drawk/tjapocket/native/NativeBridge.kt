@@ -26,6 +26,9 @@ object NativeBridge {
     /** Player hit at the current playhead; returns judge ordinal or -1. */
     external fun nativeTap(handle: Long, don: Boolean): Int
 
+    /** Player hit with MotionEvent.eventTime on the shared monotonic clock. */
+    external fun nativeTapAt(handle: Long, don: Boolean, eventTimeMs: Long): Int
+
     external fun nativeNowMs(handle: Long): Double
 
     /** Renders one ARGB8888 frame into [pixels] (width*height entries). */
