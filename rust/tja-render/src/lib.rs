@@ -317,9 +317,15 @@ pub fn draw_gameplay(frame: &mut Frame, layout: &GameplayLayout, state: &SceneSt
         frame.fill_circle(note.x, note.y, note.radius, color);
     }
 
-    // Combo counter (temporary font drawing until Combo textures land).
+    // Combo counter (temporary font drawing until Combo textures land):
+    // dark outline offsets keep it readable over the lane.
     if state.combo > 0 {
-        draw_text(frame, &state.combo.to_string(), layout.combo_x, layout.combo_y, 4.0, 0xFFFFFFFF);
+        let text = state.combo.to_string();
+        let (cx, cy, cs) = (layout.combo_x, layout.combo_y, 4.0);
+        for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+            draw_text(frame, &text, cx + ox, cy + oy, cs, 0xFF000000);
+        }
+        draw_text(frame, &text, cx, cy, cs, 0xFFFFFFFF);
     }
 
     // judge frame ring
