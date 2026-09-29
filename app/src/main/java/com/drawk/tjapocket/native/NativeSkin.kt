@@ -5,7 +5,7 @@ import java.io.File
 
 /** Extracts the bundled OpenTaiko skin once for both native scenes. */
 internal object NativeSkin {
-    private const val SKIN_VERSION = "select-1080p-v31-songloading-title-r96"
+    private const val SKIN_VERSION = "select-1080p-v32-title-entry-bar-r97"
     private const val PREVIOUS_TOUCH_DRUM_DEFAULT_RATIO = "0.97235"
     private const val CURRENT_TOUCH_DRUM_DEFAULT_RATIO = "0.95"
 

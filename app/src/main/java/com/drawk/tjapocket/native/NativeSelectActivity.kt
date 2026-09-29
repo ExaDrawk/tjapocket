@@ -144,13 +144,27 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         showTitleOverlay(skinDir)
     }
 
-    /** OpenTaiko title scene (Graphics/1_Title/Background.png); a tap enters song select. */
+    /** OpenTaiko title scene (Background.png + Entry_Bar.png); a tap enters song select. */
     private fun showTitleOverlay(skinDir: String) {
         val background = File(skinDir, "Graphics/1_Title/Background.png")
         if (!background.isFile) return
         thread(name = "tja-title-bitmap") {
             val decoded = runCatching {
-                android.graphics.BitmapFactory.decodeFile(background.absolutePath)
+                val base = android.graphics.BitmapFactory.decodeFile(background.absolutePath)
+                    ?: return@runCatching null
+                // OpenTaiko's CStageTitle draws Entry_Bar over the background
+                // while the entry prompt waits (Welcome band + drum hint).
+                val entryBar =
+                    android.graphics.BitmapFactory.decodeFile(File(skinDir, "Graphics/1_Title/Entry_Bar.png").absolutePath)
+                if (entryBar != null) {
+                    val composite = base.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
+                    android.graphics.Canvas(composite).drawBitmap(entryBar, 0f, 0f, null)
+                    entryBar.recycle()
+                    base.recycle()
+                    composite
+                } else {
+                    base
+                }
             }.getOrNull()
             if (decoded == null || activityDestroyed) {
                 decoded?.recycle()
