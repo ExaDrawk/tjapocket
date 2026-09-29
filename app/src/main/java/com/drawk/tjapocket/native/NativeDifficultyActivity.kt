@@ -286,6 +286,11 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             setClass(this@NativeDifficultyActivity, NativeGameActivity::class.java)
             putExtra(NativeGameActivity.EXTRA_CHART, chart)
             putExtra(NativeGameActivity.EXTRA_COURSE, course)
+            putExtra(
+                NativeGameActivity.EXTRA_COURSE_LEVEL,
+                runCatching { NativeBridge.nativeDifficultyCourseLevel(handle, course) }
+                    .getOrDefault(-1),
+            )
             putExtra(NativeGameActivity.EXTRA_AUTO_PLAY, intent.getBooleanExtra(EXTRA_AUTO_PLAY, false))
             intent.getStringExtra(EXTRA_AUDIO)?.let { putExtra(NativeGameActivity.EXTRA_AUDIO, it) }
         }

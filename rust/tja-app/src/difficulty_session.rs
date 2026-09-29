@@ -112,6 +112,15 @@ impl DifficultySession {
         (&self.title, &self.subtitle)
     }
 
+    /// Star level of `course` in the visible bar list (-1 when absent).
+    pub fn course_level(&self, course: i32) -> i32 {
+        self.bars
+            .iter()
+            .find(|bar| bar.index == course)
+            .map(|bar| bar.level)
+            .unwrap_or(-1)
+    }
+
     pub fn select_course(&mut self, course_index: i32, now_ms: f64) {
         if course_index == 4 && self.has_course(4) {
             self.show_ura = true;

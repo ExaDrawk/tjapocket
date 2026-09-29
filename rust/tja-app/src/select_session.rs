@@ -6,10 +6,15 @@ use std::collections::HashMap;
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tja_library::score_store::{HudCounts, ScoreStore};
 use tja_skin::{
-    genre_index, SelectAnimation, SelectSkin, SongBar, SongBarKind, SongBarOpen, SongScroll,
-    CUSTOM_CHARTS_BACKGROUND_COLOR, CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
+    genre_index, BoxMotion, BoxTransition, SelectAnimation, SelectSkin, SelectionHudStats, SongBar,
+    SongBarKind, SongBarOpen, SongScroll, CUSTOM_CHARTS_BACKGROUND_COLOR,
+    CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
 };
+
+/// Shared save-file store handle (JNI owns the authoritative copy).
+pub type SharedScoreStore = std::sync::Arc<std::sync::Mutex<ScoreStore>>;
 
 #[derive(Clone, Debug)]
 pub struct SelectEntry {
@@ -67,7 +72,24 @@ pub struct SelectSession {
     cursor: usize,
     scroll_animation: Option<ScrollAnimation>,
     center_open_animation: Option<CenterOpenAnimation>,
+    box_animation: Option<BoxAnimation>,
     random_choice: Cell<Option<usize>>,
+    save: Option<SharedScoreStore>,
+    hud_counts: HudCounts,
+}
+
+/// The list swap performed halfway through OpenTaiko's ctBoxOpen flight.
+enum BoxAction {
+    Enter(PathBuf),
+    Exit,
+}
+
+struct BoxAnimation {
+    started_at_ms: Option<f64>,
+    last_frame_ms: f64,
+    value: f64,
+    action: BoxAction,
+    swapped: bool,
 }
 
 struct ScrollAnimation {
@@ -136,14 +158,21 @@ impl SelectSession {
             cursor: 0,
             scroll_animation: None,
             center_open_animation: Some(CenterOpenAnimation::pending()),
+            box_animation: None,
             random_choice: Cell::new(None),
+            save: None,
+            hud_counts: HudCounts::default(),
         };
         session.rebuild_visible_items();
         session
     }
 
     pub fn move_cursor(&mut self, delta: i32) {
-        if self.nodes.is_empty() || self.scroll_animation.is_some() || delta == 0 {
+        if self.nodes.is_empty()
+            || self.scroll_animation.is_some()
+            || self.box_animation.is_some()
+            || delta == 0
+        {
             return;
         }
         let previous = self.cursor;
@@ -168,9 +197,51 @@ impl SelectSession {
         self.cursor
     }
 
+    /// Attach the persistent save file; the HUD immediately reflects it.
+    pub fn attach_save(&mut self, store: SharedScoreStore) {
+        self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
+        self.save = Some(store);
+    }
+
+    /// Debug visibility: cached vs live store HUD state.
+    pub fn hud_debug(&self) -> String {
+        let cached = self.hud_counts.medals;
+        match &self.save {
+            Some(store) => {
+                let store = store.lock().unwrap_or_else(|e| e.into_inner());
+                format!(
+                    "cached={cached} store={} save=1 songs={}",
+                    store.medals,
+                    store.songs.len()
+                )
+            }
+            None => format!("cached={cached} store=-1 save=0 songs=0"),
+        }
+    }
+
+    /// Re-read HUD aggregates after a recorded result.
+    pub fn refresh_hud_counts(&mut self) {
+        if let Some(store) = &self.save {
+            self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
+        }
+    }
+
+    fn selected_high_score(&self) -> Option<(usize, i32)> {
+        let store = self.save.as_ref()?;
+        let index = match self.nodes.get(self.cursor)? {
+            SelectNode::Song(index) => *index,
+            _ => return None,
+        };
+        let path = self.entries.get(index)?.path.clone();
+        let store = store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .high_score(&path)
+            .map(|(course, score)| (course, score.min(i32::MAX as i64) as i32))
+    }
+
     /// Chart path of the selected song.
     pub fn decide(&mut self) -> Option<String> {
-        if self.scroll_animation.is_some() {
+        if self.scroll_animation.is_some() || self.box_animation.is_some() {
             return None;
         }
         match self.nodes.get(self.cursor).cloned()? {
@@ -180,6 +251,31 @@ impl SelectSession {
                 .and_then(|index| self.entries.get(index).map(|entry| entry.path.clone())),
             SelectNode::Box(index) => {
                 let folder = self.folders.get(index)?.path.clone();
+                self.box_animation = Some(BoxAnimation {
+                    started_at_ms: None,
+                    last_frame_ms: f64::NEG_INFINITY,
+                    value: 200.0,
+                    action: BoxAction::Enter(folder),
+                    swapped: false,
+                });
+                None
+            }
+            SelectNode::BackBox => {
+                self.box_animation = Some(BoxAnimation {
+                    started_at_ms: None,
+                    last_frame_ms: f64::NEG_INFINITY,
+                    value: 200.0,
+                    action: BoxAction::Exit,
+                    swapped: false,
+                });
+                None
+            }
+        }
+    }
+
+    fn run_box_action(&mut self, action: BoxAction) {
+        match action {
+            BoxAction::Enter(folder) => {
                 self.folder_stack.push(FolderState {
                     folder: self.current_folder.take(),
                     nodes: mem::take(&mut self.nodes),
@@ -192,9 +288,8 @@ impl SelectSession {
                 self.center_open_animation = Some(CenterOpenAnimation::pending());
                 self.random_choice.set(None);
                 self.rebuild_visible_items();
-                None
             }
-            SelectNode::BackBox => {
+            BoxAction::Exit => {
                 if let Some(previous) = self.folder_stack.pop() {
                     self.current_folder = previous.folder;
                     self.nodes = previous.nodes;
@@ -204,9 +299,45 @@ impl SelectSession {
                     self.center_open_animation = Some(CenterOpenAnimation::pending());
                     self.random_choice.set(None);
                 }
-                None
             }
         }
+    }
+
+    /// Advance OpenTaiko's `ctBoxOpen` (200..2700, 1.3ms per tick with a
+    /// 0.65ms window while the bars hold off-screen). `None` when idle.
+    fn box_animation_progress(&mut self, now_ms: f64) -> Option<BoxTransition> {
+        {
+            let animation = self.box_animation.as_mut()?;
+            let now_ms = if now_ms.is_finite() {
+                now_ms.max(animation.last_frame_ms)
+            } else {
+                animation.started_at_ms.unwrap_or(0.0)
+            };
+            let previous_ms = animation.last_frame_ms;
+            animation.last_frame_ms = now_ms;
+            let started = *animation.started_at_ms.get_or_insert(now_ms);
+            let elapsed_ms = (now_ms - started.max(previous_ms)).max(0.0);
+            let interval = BoxTransition::tick_interval_ms(animation.value);
+            animation.value =
+                (animation.value + elapsed_ms / interval).min(BoxTransition::END_VALUE);
+        }
+        if self.box_animation.as_ref()?.value >= BoxTransition::SWAP_VALUE {
+            let animation = self.box_animation.as_mut().unwrap();
+            if !animation.swapped {
+                animation.swapped = true;
+                let action = mem::replace(&mut animation.action, BoxAction::Exit);
+                self.run_box_action(action);
+            }
+        }
+        let animation = self.box_animation.as_mut()?;
+        if animation.value >= BoxTransition::END_VALUE {
+            self.box_animation = None;
+            return None;
+        }
+        Some(BoxTransition {
+            motion: BoxMotion::Open,
+            value: animation.value,
+        })
     }
 
     pub fn decide_audio(&self) -> Option<String> {
@@ -340,6 +471,14 @@ impl SelectSession {
         frame.fill(0xFF10_1010);
         let scroll = self.scroll_animation_progress(now_ms);
         let center_open = self.center_open_progress(now_ms);
+        let box_transition = self.box_animation_progress(now_ms);
+        self.skin.set_hud_stats(SelectionHudStats {
+            score_rank_counts: self.hud_counts.score_rank_counts,
+            crown_counts: self.hud_counts.crown_counts,
+            medals: self.hud_counts.medals.min(i32::MAX as i64) as i32,
+        });
+        self.skin
+            .set_selected_high_score(self.selected_high_score());
         self.skin.draw_animated(
             &mut frame,
             gs,
@@ -349,6 +488,7 @@ impl SelectSession {
             SelectAnimation {
                 scroll,
                 center_open,
+                box_transition,
             },
         );
     }
@@ -489,7 +629,7 @@ mod tests {
         format_scan_issue_summary, SelectEntry, SelectSession, CUSTOM_CHARTS_BACKGROUND_TYPE,
     };
     use std::path::Path;
-    use tja_skin::SongBarKind;
+    use tja_skin::{BoxTransition, SongBarKind};
 
     fn entry(chart: &str, audio: &str) -> SelectEntry {
         SelectEntry {
@@ -529,6 +669,16 @@ mod tests {
         session.scroll_animation_progress(start_ms + duration_ms);
     }
 
+    /// Decide on a box node and run the ctBoxOpen transition to completion.
+    fn decide_box(session: &mut SelectSession, start_ms: f64) {
+        assert_eq!(session.decide(), None, "box decide starts the flight");
+        let mut now_ms = start_ms;
+        while let Some(transition) = session.box_animation_progress(now_ms) {
+            now_ms += 16.0;
+            let _ = transition;
+        }
+    }
+
     fn scroll_sample(session: &mut SelectSession, now_ms: f64) -> Option<(i32, f32)> {
         session
             .scroll_animation_progress(now_ms)
@@ -539,6 +689,70 @@ mod tests {
         session
             .center_open_progress(now_ms)
             .map(|transition| transition.counter)
+    }
+
+    #[test]
+    fn folder_decide_flies_bars_and_swaps_halfway_through_ctboxopen() {
+        let outer = std::path::PathBuf::from("/songs/box");
+        let folders = vec![tja_library::BoxRecord {
+            path: outer.clone(),
+            title: "Folder".into(),
+            genre: "Anime".into(),
+            background_type: Some(1),
+            background_color: 0xFFFF_FFFF,
+            bar_color: 0xFFFF_FFFF,
+        }];
+        let mut session = SelectSession::new_with_boxes(
+            Path::new("__missing_select_skin__"),
+            vec![
+                entry_at("/songs/root.tja", "Root", "/songs/root.wav"),
+                entry_at("/songs/box/inside.tja", "Inside", "/songs/box/inside.wav"),
+            ],
+            folders,
+        );
+        while session.songs[session.cursor()].kind != SongBarKind::Box {
+            session.move_cursor(1);
+            finish_scroll(&mut session, 0.0);
+        }
+        let root_song_count = session.songs.len();
+        // Decide starts ctBoxOpen at 200 and locks navigation.
+        assert_eq!(session.decide(), None);
+        assert_eq!(session.move_cursor(1), ());
+        assert_eq!(
+            session.box_animation_progress(1_000.0).map(|t| t.value),
+            Some(200.0),
+            "the first frame only starts the counter"
+        );
+        assert_eq!(session.decide(), None, "input locks during the flight");
+        // Before the swap the root list is still visible.
+        let before_swap = session
+            .box_animation_progress(1_000.0 + 1_000.0)
+            .expect("still flying before the swap");
+        assert!(before_swap.value < BoxTransition::SWAP_VALUE);
+        assert_eq!(session.songs.len(), root_song_count);
+        // Past the swap the folder list replaced the root list.
+        session.box_animation_progress(1_000.0 + 2_200.0);
+        assert!(session
+            .songs
+            .iter()
+            .any(|song| song.kind == SongBarKind::BackBox));
+        // The counter ends at 2700 and clears the transition.
+        assert_eq!(session.box_animation_progress(1_000.0 + 4_000.0), None);
+        session.box_animation_progress(1_000.0 + 4_100.0);
+        assert_eq!(
+            session.decide(),
+            None,
+            "back box decide restarts cleanly after the transition"
+        );
+        let mut now_ms = 5_000.0;
+        while session.box_animation_progress(now_ms).is_some() {
+            now_ms += 16.0;
+        }
+        assert_eq!(
+            session.songs.len(),
+            root_song_count,
+            "close restores the root list"
+        );
     }
 
     #[test]
@@ -579,7 +793,7 @@ mod tests {
 
         assert_eq!(session.songs[0].kind, SongBarKind::Box);
         assert_eq!(session.songs[0].background_type, 1);
-        assert_eq!(session.decide(), None);
+        decide_box(&mut session, 1_000.0);
         assert_eq!(session.songs[0].kind, SongBarKind::BackBox);
         assert_eq!(session.songs[1].title, "Direct");
         assert_eq!(session.songs[1].background_type, 1);
@@ -592,11 +806,11 @@ mod tests {
 
         session.move_cursor(1);
         finish_scroll(&mut session, 1_000.0);
-        assert_eq!(session.decide(), None);
+        decide_box(&mut session, 2_000.0);
         assert_eq!(session.songs[0].kind, SongBarKind::BackBox);
         assert_eq!(session.songs[1].title, "Inside");
         assert_eq!(session.songs[1].background_type, 5);
-        session.decide();
+        decide_box(&mut session, 3_000.0);
         assert_eq!(session.songs[2].kind, SongBarKind::Box);
     }
 

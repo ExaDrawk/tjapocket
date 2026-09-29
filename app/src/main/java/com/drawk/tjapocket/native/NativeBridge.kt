@@ -193,6 +193,9 @@ object NativeBridge {
     /** `title\tsubtitle` of the chart loaded into the difficulty session. */
     external fun nativeDifficultySongMeta(handle: Long): String?
 
+    /** Star level of `course` in the difficulty session (-1 when absent). */
+    external fun nativeDifficultyCourseLevel(handle: Long, course: Int): Int
+
     /** Renders one OpenTaiko song-loading transition frame into the bitmap. */
     external fun nativeRenderSongLoadingBitmap(
         skinDir: String,
@@ -202,4 +205,24 @@ object NativeBridge {
         width: Int,
         height: Int,
     ): Boolean
+
+    /** Attaches the persistent save file to the song-select HUD. */
+    external fun nativeSelectAttachSave(savePath: String): Boolean
+
+    /** Debug: cached vs live save-store HUD state of the select session. */
+    external fun nativeSelectHudDebug(): String?
+
+    /** Records a finished play; returns the medals earned. */
+    external fun nativeRecordGameResult(
+        savePath: String,
+        chartPath: String,
+        course: Int,
+        level: Int,
+        score: Long,
+        perfect: Long,
+        good: Long,
+        bad: Long,
+        cleared: Boolean,
+        autoPlay: Boolean,
+    ): Long
 }

@@ -83,10 +83,62 @@ pub struct SongBarOpen {
     pub counter: u16,
 }
 
+/// OpenTaiko's folder transition counter (`ctBoxOpen`, `Start(200, 2700, 1.3)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoxMotion {
+    Open,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoxTransition {
+    pub motion: BoxMotion,
+    /// Raw `ctBoxOpen.CurrentValue` (200..2700, interval schedule 1.3/0.65ms).
+    pub value: f64,
+}
+
+impl BoxTransition {
+    /// Interval OpenTaiko's draw loop applies for the current counter value.
+    pub fn tick_interval_ms(value: f64) -> f64 {
+        if (1300.0..1940.0).contains(&value) {
+            0.65
+        } else {
+            1.3
+        }
+    }
+
+    /// `tOpenBOX`/`tCloseBOX` run once the flying bars cover the swap.
+    pub const SWAP_VALUE: f64 = 1620.0;
+    pub const END_VALUE: f64 = 2700.0;
+
+    /// `DrawBarCenter` openAnime: the centre bar collapses and re-expands.
+    pub fn center_open_anime(value: f64) -> f32 {
+        if (1300.0..=1940.0).contains(&value) {
+            1.0 - (((value - 1300.0) * 0.28125f64).to_radians().sin() as f32)
+        } else {
+            1.0
+        }
+    }
+
+    /// Selected-song title opacity across the folder transition.
+    pub fn center_title_alpha(value: f64) -> f32 {
+        if (1200.0..=1620.0).contains(&value) {
+            ((255.0 - (value - 1200.0) * 2.55) as f32).clamp(0.0, 255.0)
+        } else if value >= 2000.0 {
+            (((value - 2000.0) * 2.55) as f32).clamp(0.0, 255.0)
+        } else if value <= 1200.0 {
+            255.0
+        } else {
+            0.0
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SelectAnimation {
     pub scroll: Option<SongScroll>,
     pub center_open: Option<SongBarOpen>,
+    pub box_transition: Option<BoxTransition>,
 }
 
 fn bar_open_progress(counter: u16) -> f32 {
@@ -138,7 +190,7 @@ pub(crate) fn draw_single_player_coin_slot(frame: &mut Frame, texture: &Texture,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SelectionHudStats {
+pub struct SelectionHudStats {
     pub score_rank_counts: [i32; 7],
     pub crown_counts: [i32; 4],
     pub medals: i32,
@@ -274,6 +326,11 @@ impl SelectionHud {
     #[cfg(test)]
     pub(crate) fn set_coin_slot(&mut self, coin_slot: Option<Texture>) {
         self.coin_slot = coin_slot;
+    }
+
+    /// Live save-file aggregates (rank/crown counts and the medal wallet).
+    pub fn set_stats(&mut self, stats: SelectionHudStats) {
+        self.stats = stats;
     }
 
     pub(crate) fn draw(
@@ -990,6 +1047,11 @@ pub struct SelectSkin {
     /// Bar_Select top-left position + size (SongSelect_Bar_Select + native).
     pub select_pos: (f32, f32),
     pub select_size: Option<(f32, f32)>,
+    /// Box transition flight targets (SongSelect_Bar_Anim_X/Y per slot).
+    pub bar_anim_x: Vec<f32>,
+    pub bar_anim_y: Vec<f32>,
+    /// Save-file high score for the selected chart (set per frame).
+    selected_high_score: Option<(usize, i32)>,
     /// Default bar size when no genre art exists (Bar_Genre native size).
     pub bar_size: (f32, f32),
     /// Song title offset inside the bar (SongSelect_Bar_Title_Offset).
@@ -1051,6 +1113,9 @@ impl SelectSkin {
             slot_y: Vec::new(),
             select_pos: (0.0, 0.0),
             select_size: None,
+            bar_anim_x: Vec::new(),
+            bar_anim_y: Vec::new(),
+            selected_high_score: None,
             bar_size: (948.0, 138.0),
             title_offset: (474.0, 93.0),
             box_title_offset: (474.0, 93.0),
@@ -1110,6 +1175,8 @@ impl SelectSkin {
 
         let slot_x = slot_list("SongSelect_Bar_X");
         let slot_y = slot_list("SongSelect_Bar_Y");
+        let bar_anim_x = slot_list("SongSelect_Bar_Anim_X");
+        let bar_anim_y = slot_list("SongSelect_Bar_Anim_Y");
 
         let select_pos = config
             .get("SongSelect_Bar_Select")
@@ -1227,6 +1294,9 @@ impl SelectSkin {
             slot_y,
             select_pos,
             select_size: None,
+            bar_anim_x,
+            bar_anim_y,
+            selected_high_score: None,
             bar_size,
             title_offset,
             box_title_offset: config_pair("SongSelect_Bar_Box_Offset", title_offset),
@@ -1279,6 +1349,17 @@ impl SelectSkin {
         })
     }
 
+    /// Save-file best score for the selected song, shown on the High_Score
+    /// plate. `(course tier, score)`; `None` leaves the plate hidden.
+    pub fn set_selected_high_score(&mut self, high_score: Option<(usize, i32)>) {
+        self.selected_high_score = high_score;
+    }
+
+    /// Save-file rank/crown counters and medals for the profile panels.
+    pub fn set_hud_stats(&mut self, stats: SelectionHudStats) {
+        self.selection_hud.set_stats(stats);
+    }
+
     /// Draw the select screen. `cursor` is the selected list-entry index; the
     /// centre slot holds it, and neighbouring entries radiate outward.
     pub fn draw(
@@ -1320,6 +1401,7 @@ impl SelectSkin {
             SelectAnimation {
                 scroll,
                 center_open: None,
+                box_transition: None,
             },
         );
     }
@@ -1340,6 +1422,22 @@ impl SelectSkin {
         let center_progress = center_open
             .map(|transition| bar_open_progress(transition.counter))
             .unwrap_or(1.0);
+        let box_transition = animation.box_transition;
+        let box_value = box_transition
+            .map(|transition| transition.value)
+            .unwrap_or(0.0);
+        let box_active = box_transition.is_some();
+        // DrawBarCenter's openAnime collapses the centre bar mid-transition.
+        let center_open_anime = if box_active {
+            BoxTransition::center_open_anime(box_value)
+        } else {
+            1.0
+        };
+        let selected_title_alpha = if box_active {
+            BoxTransition::center_title_alpha(box_value)
+        } else {
+            255.0
+        };
         let center_move = if scrolling.is_some() {
             (0.0, 0.0)
         } else {
@@ -1438,8 +1536,15 @@ impl SelectSkin {
             if center_row {
                 continue;
             }
-            let bar_left = sx * gs;
-            let bar_top = sy * gs;
+            // ctBoxOpen flies the inner slots toward SongSelect_Bar_Anim_X/Y
+            // while the folder list swaps underneath.
+            let (box_dx, box_dy) = if box_active {
+                self.box_slot_offset(slot, box_value)
+            } else {
+                (0.0, 0.0)
+            };
+            let bar_left = (sx - box_dx) * gs;
+            let bar_top = (sy - box_dy) * gs;
             if special_texture.is_some() {
                 tex.blit(frame, 0, 0, tex.width, tex.height, bar_left, bar_top, w, h);
             } else {
@@ -1474,7 +1579,7 @@ impl SelectSkin {
             // OpenTaiko draws side titles in the carousel pass; the settled
             // center title/subtitle are drawn after its difficulty cards.
             if scrolling.is_some() || slot != center_slot {
-                self.draw_bar_title(frame, gs, song, bar_left, bar_top);
+                self.draw_bar_title(frame, gs, song, bar_left, bar_top, 1.0);
             }
         }
 
@@ -1514,7 +1619,16 @@ impl SelectSkin {
                 self.slot_x.get(center_slot),
                 self.slot_y.get(center_slot),
             ) {
-                self.draw_center_bar(frame, gs, song, x, y, center_move.0, center_move.1);
+                self.draw_center_bar(
+                    frame,
+                    gs,
+                    song,
+                    x,
+                    y,
+                    center_move.0,
+                    center_move.1,
+                    center_open_anime,
+                );
             }
         }
 
@@ -1543,7 +1657,12 @@ impl SelectSkin {
                     };
                     let title_x = (x + center_move.0 * ratio) * gs;
                     let title_y = (y - center_move.1 * ratio) * gs;
-                    self.draw_bar_title(frame, gs, song, title_x, title_y);
+                    let title_opacity = if box_active {
+                        selected_title_alpha / 255.0
+                    } else {
+                        1.0
+                    };
+                    self.draw_bar_title(frame, gs, song, title_x, title_y, title_opacity);
                     if song.kind == SongBarKind::Song {
                         let subtitle_opacity = if self.shorten_frame_fade {
                             1.0
@@ -1569,7 +1688,12 @@ impl SelectSkin {
             );
         }
         let selected_score = songs.get(cursor).and_then(|song| {
-            (song.kind == SongBarKind::Song).then(|| (nearest_score_course(song), 0))
+            (song.kind == SongBarKind::Song)
+                .then_some(())
+                .and_then(|_| {
+                    self.selected_high_score
+                        .or_else(|| Some((nearest_score_course(song), 0)))
+                })
         });
         self.selection_hud.draw(frame, gs, 1, selected_score);
         if let Some(nameplate) = self.nameplate_skin.as_mut() {
@@ -1577,13 +1701,24 @@ impl SelectSkin {
         }
     }
 
-    fn draw_bar_title(&mut self, frame: &mut Frame, gs: f32, song: &SongBar, left: f32, top: f32) {
+    fn draw_bar_title(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        song: &SongBar,
+        left: f32,
+        top: f32,
+        opacity: f32,
+    ) {
         let offset = match song.kind {
             SongBarKind::Random => self.random_title_offset,
             SongBarKind::BackBox => self.back_title_offset,
             SongBarKind::Box => self.box_title_offset,
             SongBarKind::Song => self.title_offset,
         };
+        let fade = opacity.clamp(0.0, 1.0);
+        let alpha = ((fade * 255.0).round() as u32) << 24;
+        let (foreground, outline) = song.text_colors;
         self.draw_genre_text(
             frame,
             &song.title,
@@ -1593,7 +1728,10 @@ impl SelectSkin {
             825.0 * gs,
             3.0 * gs,
             2.0 * gs,
-            song.text_colors,
+            (
+                alpha | (foreground & 0xFF_FFFF),
+                alpha | (outline & 0xFF_FFFF),
+            ),
         );
     }
 
@@ -1915,6 +2053,7 @@ impl SelectSkin {
         tint: Option<u32>,
         draw_overlay: bool,
         full_scale_overlay: bool,
+        open_anime: f32,
     ) {
         let tile_w_f = (texture.width / 3).max(1) as f32;
         let tile_h_f = (texture.height / 3).max(1) as f32;
@@ -1922,7 +2061,6 @@ impl SelectSkin {
         let tile_h = (texture.height / 3).max(1);
         // The box-open counter (ctBoxOpen) shrinks the bar during folder
         // transitions; outside that window OpenTaiko uses openAnime = 1.
-        let open_anime = 1.0f32;
         let texture_xoffset = tile_w_f * (1.0 - open_anime);
         let mid_col_scale_x = (1.0 + (move_x / tile_w_f) * 2.0) * open_anime;
         let mid_row_scale_y = 1.0 + (move_y / tile_h_f) * 2.0;
@@ -1953,9 +2091,9 @@ impl SelectSkin {
                 let sw = tile_w.min(texture.width - sx);
                 let sh = tile_h.min(texture.height - sy);
                 match tint {
-                    Some(tint) => texture.blit_tinted(
-                        frame, sx, sy, sw, sh, cx * gs, ry * gs, w, h, tint,
-                    ),
+                    Some(tint) => {
+                        texture.blit_tinted(frame, sx, sy, sw, sh, cx * gs, ry * gs, w, h, tint)
+                    }
                     None => texture.blit(frame, sx, sy, sw, sh, cx * gs, ry * gs, w, h),
                 }
             }
@@ -2014,6 +2152,7 @@ impl SelectSkin {
         y: f32,
         move_x: f32,
         move_y: f32,
+        open_anime: f32,
     ) {
         let genre_index = song.genre % self.bar_genres.len().max(1);
         let (texture, tint, overlay, full_scale): (&Texture, Option<u32>, bool, bool) =
@@ -2036,7 +2175,40 @@ impl SelectSkin {
                 },
             };
         self.draw_bar_center(
-            frame, gs, texture, x, y, move_x, move_y, tint, overlay, full_scale,
+            frame, gs, texture, x, y, move_x, move_y, tint, overlay, full_scale, open_anime,
         );
+    }
+
+    /// `CActSelect曲リスト` ctBoxOpen flight offset for one carousel slot:
+    /// fly-out (1000..1560), hold at the anim target (1300..1940), fly-in
+    /// (1840..2300). Edge slots and the centre never move.
+    fn box_slot_offset(&self, slot: usize, value: f64) -> (f32, f32) {
+        let count = self.slot_x.len();
+        let center = count / 2;
+        if count == 0 || slot == 0 || slot == center || slot + 1 >= count {
+            return (0.0, 0.0);
+        }
+        let aim_x = self.bar_anim_x.get(slot).copied().unwrap_or(0.0);
+        let aim_y = self.bar_anim_y.get(slot).copied().unwrap_or(0.0);
+        if aim_x == 0.0 && aim_y == 0.0 {
+            return (0.0, 0.0);
+        }
+        let value = value as f32;
+        let gap = (count.saturating_sub(3)).max(1) as f32;
+        let maxfs = center.saturating_sub(1) as f32;
+        let movfs = slot.saturating_sub(1) as f32;
+        if (1000.0..=1560.0).contains(&value) {
+            let curve = 1000.0 + (150.0 / gap) * (maxfs - movfs);
+            let rise = (((value - curve) / 4.0 + 90.0).to_radians()).sin();
+            (aim_x - rise * aim_x, aim_y - rise * aim_y)
+        } else if (1300.0..1940.0).contains(&value) {
+            (aim_x, aim_y)
+        } else if (1840.0..=2300.0).contains(&value) {
+            let curve = 1940.0 - (100.0 / gap) * (maxfs - movfs);
+            let fall = (((value - curve) / 4.0).to_radians()).sin();
+            (aim_x - fall * aim_x, aim_y - fall * aim_y)
+        } else {
+            (0.0, 0.0)
+        }
     }
 }

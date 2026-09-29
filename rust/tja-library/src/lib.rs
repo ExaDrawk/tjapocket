@@ -11,6 +11,8 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+pub mod score_store;
+
 const DEFAULT_MAX_CHART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_BOX_DEF_BYTES: u64 = 1024 * 1024;
 

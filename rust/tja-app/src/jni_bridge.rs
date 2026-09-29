@@ -718,6 +718,86 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender
     }
 }
 
+/// Attach the persistent save file to the song-select HUD.
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectAttachSave(
+    mut env: JNIEnv,
+    _class: JClass,
+    save_path: JString,
+) -> jboolean {
+    let path: String = match env.get_string(&save_path) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let store = score_save_for(std::path::Path::new(&path));
+    with_select(|session| session.attach_save(store));
+    1
+}
+
+/// Debug visibility into the select session's save wiring: `medals,has_save,songs`.
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectHudDebug<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    let text = with_select(|session| session.hud_debug()).unwrap_or_else(|| "no-session".into());
+    match env.new_string(text) {
+        Ok(value) => value,
+        Err(_) => JString::from(
+            env.new_object("java/lang/String", "()V", &[])
+                .unwrap_or_else(|_| jni::objects::JObject::null().into()),
+        ),
+    }
+}
+
+/// Record a finished play, persist it, and refresh the select HUD. Returns
+/// the medals earned (0 when the store could not be written).
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRecordGameResult(
+    mut env: JNIEnv,
+    _class: JClass,
+    save_path: JString,
+    chart_path: JString,
+    course: jint,
+    level: jint,
+    score: jlong,
+    perfect: jlong,
+    good: jlong,
+    bad: jlong,
+    cleared: jboolean,
+    auto_play: jboolean,
+) -> jlong {
+    let path: String = match env.get_string(&save_path) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let chart: String = match env.get_string(&chart_path) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let store = score_save_for(std::path::Path::new(&path));
+    let medals = {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let earned = store.record_result(
+            &chart,
+            course.clamp(0, 4) as usize,
+            level,
+            score,
+            perfect,
+            good,
+            bad,
+            cleared != 0,
+            auto_play != 0,
+        );
+        if store.save(std::path::Path::new(&path)).is_err() {
+            return 0;
+        }
+        earned
+    };
+    with_select(|session| session.refresh_hud_counts());
+    medals
+}
+
 /// Render one OpenTaiko song-loading transition frame (CStage曲読み込み)
 /// into a bitmap the shell can hold while the gameplay session prepares.
 #[no_mangle]
@@ -1519,6 +1599,29 @@ static DIFFICULTY: Mutex<Option<DifficultySession>> = Mutex::new(None);
 static SONG_LOADING_SKIN: Mutex<
     Option<(std::path::PathBuf, tja_skin::song_loading::SongLoadingSkin)>,
 > = Mutex::new(None);
+static SCORE_SAVE: Mutex<
+    Option<(
+        std::path::PathBuf,
+        std::sync::Arc<std::sync::Mutex<tja_library::score_store::ScoreStore>>,
+    )>,
+> = Mutex::new(None);
+
+/// Load (or reuse) the persistent score store for `save_path`.
+fn score_save_for(
+    save_path: &std::path::Path,
+) -> std::sync::Arc<std::sync::Mutex<tja_library::score_store::ScoreStore>> {
+    let mut cached = SCORE_SAVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((path, store)) = cached.as_ref() {
+        if path == save_path {
+            return store.clone();
+        }
+    }
+    let store = std::sync::Arc::new(std::sync::Mutex::new(
+        tja_library::score_store::ScoreStore::load(save_path),
+    ));
+    *cached = Some((save_path.to_path_buf(), store.clone()));
+    store
+}
 
 /// Cache keyed by skin directory so repeated decides do not re-decode the
 /// song-loading textures.
@@ -1604,7 +1707,20 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
     1
 }
 
-/// `title	subtitle` of the loaded chart, for the song-loading transition.
+/// Star level of `course` in the loaded difficulty session (-1 when absent).
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyCourseLevel<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    _handle: jlong,
+    course: jint,
+) -> jint {
+    with_difficulty(|session| session.course_level(course)).unwrap_or(-1)
+}
+
+/// `title<TAB>subtitle` of the loaded chart, for the song-loading transition.
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultySongMeta<
     'local,

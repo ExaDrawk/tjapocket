@@ -130,6 +130,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         handle = synchronized(selectSessionLifecycleLock) {
             NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
         }
+        // OpenTaiko's select HUD reads the save file (medals, rank table,
+        // crowns, per-song high scores); the Rust store owns the same data.
+        runCatching {
+            val attached = NativeBridge.nativeSelectAttachSave(
+                java.io.File(filesDir, "save/scores.dat").absolutePath,
+            )
+            if (BuildConfig.DEBUG) {
+                android.util.Log.i("TjaSelect", "attachSave=$attached")
+            }
+        }
         showScanIssues()
         showTitleOverlay(skinDir)
     }
@@ -684,6 +694,9 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onResume() {
+        if (BuildConfig.DEBUG) {
+            android.util.Log.i("TjaSelect", "hudDebug=${runCatching { NativeBridge.nativeSelectHudDebug() }.getOrNull()}")
+        }
         super.onResume()
         requestHighRefresh(surface.holder.surface.takeIf { it.isValid })
         startRender()

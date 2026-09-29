@@ -2516,6 +2516,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             resultShown = true
             audioTrack?.let { runCatching { it.pause(); it.flush() } }
         }
+        recordSaveData()
         abandonAudioFocus()
         dynamicSurfaceView.visibility = android.view.View.GONE
         laneBitmapView.visibility = android.view.View.GONE
@@ -2552,6 +2553,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+    }
+
+    /** Persists the finished play into the select HUD's save file. */
+    private fun recordSaveData() {
+        val chartPath = intent.getStringExtra(EXTRA_CHART) ?: return
+        val course = intent.getIntExtra(EXTRA_COURSE, -1)
+        if (course < 0) return
+        val result = LongArray(20)
+        NativeBridge.nativeResult(handle, result)
+        val cleared = result[9] != 0L
+        runCatching {
+            val medals = NativeBridge.nativeRecordGameResult(
+                java.io.File(filesDir, "save/scores.dat").absolutePath,
+                chartPath,
+                course,
+                intent.getIntExtra(EXTRA_COURSE_LEVEL, -1),
+                result[0],
+                result[1],
+                result[2],
+                result[3],
+                cleared,
+                intent.getBooleanExtra(EXTRA_AUTO_PLAY, false),
+            )
+            if (BuildConfig.DEBUG) {
+                android.util.Log.i("TjaGame", "recorded result medals=$medals")
+            }
+        }
     }
 
     private fun switchToResultRasterResolution() {
@@ -3455,6 +3483,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         const val EXTRA_LEAD_IN = "leadIn"
         const val EXTRA_AUTO_PLAY = "autoPlay"
         const val EXTRA_COURSE = "course"
+        const val EXTRA_COURSE_LEVEL = "courseLevel"
         const val EXTRA_DEBUG_SPRITE_DIAGNOSTICS = "spriteDiagnostics"
     }
 }

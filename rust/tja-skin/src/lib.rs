@@ -28,8 +28,9 @@ pub use difficulty::{DifficultyBar, DifficultySkin};
 pub use fonts::SkinFonts;
 pub use result::ResultSkin;
 pub use select::{
-    genre_index, SelectAnimation, SelectSkin, SongBar, SongBarKind, SongBarOpen, SongScroll,
-    CUSTOM_CHARTS_BACKGROUND_COLOR, CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
+    genre_index, BoxMotion, BoxTransition, SelectAnimation, SelectSkin, SelectionHudStats, SongBar,
+    SongBarKind, SongBarOpen, SongScroll, CUSTOM_CHARTS_BACKGROUND_COLOR,
+    CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
 };
 pub use texture::{decode_png, from_file, LoadError};
 
