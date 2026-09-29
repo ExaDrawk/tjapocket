@@ -5,3 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tja-core = { path = "../tja-core" }
+fontdue = "0.9"
+
+[[bench]]
+name = "raster_primitives"
+harness = false

@@ -12,11 +12,11 @@ pub mod replay;
 
 pub use engine::{
     clear_gauge_threshold, hard_gauge_miss_damage, judge_windows, round_gauge_delta,
-    two_player_partner, ActiveRoll, GameEngine, GameSettings, NoteState,
+    two_player_partner, ActiveRoll, GameEngine, GameSettings, JudgeEvent, NoteState,
 };
 pub use lyrics::parse_lyric_file;
 pub use model::{
-    evaluate_dan_exam, parse_side, BranchPoint, BoomRule, CourseId, DanCounters, DanExam,
+    evaluate_dan_exam, parse_side, BoomRule, BranchPoint, CourseId, DanCounters, DanExam,
     DanExamResult, DanExamStatus, DanExamType, DanSong, GaugeIncreaseMode, GaugeType, JPosScroll,
     Judge, NoteType, PlayResultTja, ScrollMode, Side, TjaBar, TjaCourse, TjaLyric, TjaNote,
     TjaRange, TjaScrollPoint, TjaSection, TjaSong,

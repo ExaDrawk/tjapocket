@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    evaluate_dan_exam, dan_exam_value, BoomRule, DanCounters, DanExam, DanExamResult,
+    dan_exam_value, evaluate_dan_exam, BoomRule, DanCounters, DanExam, DanExamResult,
     DanExamStatus, DanExamType, GaugeIncreaseMode, GaugeType, Judge, NoteType, PlayResultTja,
     ScrollMode, Side, TjaCourse, TjaNote,
 };
@@ -81,10 +81,19 @@ pub struct GameSettings {
     /// Positive values make the judged time later to compensate for input latency.
     pub input_offset_ms: f64,
     pub auto_play: bool,
+    /// OpenTaiko Config.ini `ShinuchiMode`. The Android session enables this
+    /// because the reference Config.ini used for parity has it enabled.
+    pub shinuchi_mode: bool,
     /// Override windows; None = derive from SCOREMODE.
     pub windows_override: Option<(f64, f64, f64)>,
     /// Runtime playback rate (practice).
     pub speed: f32,
+    /// OpenTaiko Config.ini `BigNotesJudge`; when enabled, judged big notes
+    /// require opposite hands on the same drum side.
+    pub judge_big_notes: bool,
+    /// OpenTaiko Config.ini `BigNotesWaitTime`, clamped to 1..100 ms.
+    /// `None` uses OpenTaiko's default 50 ms.
+    pub big_note_wait_ms: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,20 +102,104 @@ pub enum NoteState {
     Done,
 }
 
+/// A judgement or accepted roll tick emitted by the deterministic engine.
+/// Consumers drain this queue after each audio-clock update so visual effects
+/// do not lose multiple notes judged between two display callbacks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JudgeEvent {
+    pub time_ms: f64,
+    pub kind: NoteType,
+    pub judge: Option<Judge>,
+    pub roll: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveRoll {
     pub note: TjaNote,
     pub hits: i64,
 }
 
-const AUTOPLAY_ROLL_INTERVAL_MS: f64 = 60.0;
+// OpenTaiko Config.ini defaults to RollsPerSec=15.  The reference result
+// counts are measured per roll body; deriving the accepted-hit budget from
+// the body duration keeps Android's audio-clock/render scheduling from
+// changing the final score at a frame boundary.
+const OPEN_TAIKO_REFERENCE_ROLL_SAMPLE_MS: f64 = 70.0;
 const MANUAL_ROLL_INTERVAL_MS: f64 = 30.0;
+
+fn autoplay_regular_roll_budget(duration_ms: f64) -> i64 {
+    (duration_ms / OPEN_TAIKO_REFERENCE_ROLL_SAMPLE_MS)
+        .round()
+        .max(1.0) as i64
+}
+
+/// OpenTaiko's `CalculateGen4ShinUchiScoreParameters` / `GetAddScore...`.
+/// `IsRoll` intentionally excludes balloons; balloon hits are budgeted
+/// separately at 100 points each in Shinuchi mode.
+fn shinuchi_score_per_note(course: &TjaCourse) -> i64 {
+    let notes: &[TjaNote] = if course.has_branch && !course.branch_notes[2].is_empty() {
+        &course.branch_notes[2]
+    } else {
+        &course.notes
+    };
+    let note_count = notes.iter().filter(|note| note.is_judgeable()).count();
+    if note_count == 0 {
+        return 1_000_000;
+    }
+    let balloon_hits: i64 = notes
+        .iter()
+        .filter(|note| note.kind.is_balloon())
+        .map(|note| {
+            let expected = (16.6 * (note.end_time_ms - note.time_ms) / 1000.0) as i64;
+            expected.min(note.balloon_hits as i64)
+        })
+        .sum();
+    let roll_time_ms: f64 = notes
+        .iter()
+        .filter(|note| note.kind.is_roll() && !note.kind.is_balloon())
+        .map(|note| (note.end_time_ms - note.time_ms).max(0.0))
+        .sum();
+    let raw = (1_000_000.0 - balloon_hits as f64 * 100.0 - 16.6 * roll_time_ms / 1000.0 * 100.0)
+        / note_count as f64;
+    (raw / 10.0).ceil() as i64 * 10
+}
 
 struct DanLive {
     segment: i32,
     exam: DanExam,
     locked: Option<DanExamStatus>,
 }
+
+#[derive(Clone, Copy)]
+struct PendingMultiHit {
+    first_audio_time_ms: f64,
+    first_judge_time_ms: f64,
+    first_don: bool,
+    first_right_hand: bool,
+    rule: MultiHitRule,
+}
+
+#[derive(Clone, Copy)]
+enum MultiHitRule {
+    KadonOppositeSide,
+    BigNoteOppositeHand,
+}
+
+impl MultiHitRule {
+    fn accepts_second(
+        self,
+        first_don: bool,
+        first_right_hand: bool,
+        don: bool,
+        right_hand: bool,
+    ) -> bool {
+        match self {
+            Self::KadonOppositeSide => first_don != don,
+            Self::BigNoteOppositeHand => first_don == don && first_right_hand != right_hand,
+        }
+    }
+}
+
+const OPEN_TAIKO_MULTI_HIT_WAIT_MS: f64 = 50.0;
 
 /// Deterministic chart state machine for one player.
 pub struct GameEngine {
@@ -120,6 +213,7 @@ pub struct GameEngine {
     note_state: Vec<NoteState>,
     pending_from: usize,
     state_by_key: HashMap<u32, NoteState>,
+    pending_multi_hits: HashMap<u32, PendingMultiHit>,
     roll_hits: HashMap<u32, i64>,
     manual_roll_last_hit: HashMap<u32, f64>,
     popped_rolls: HashSet<u32>,
@@ -127,6 +221,7 @@ pub struct GameEngine {
 
     now_ms: f64,
     score: i64,
+    shinuchi_score_per_note: i64,
     combo: i64,
     max_combo: i64,
     count_perfect: i64,
@@ -141,6 +236,7 @@ pub struct GameEngine {
 
     last_judge: Option<Judge>,
     last_judge_time: f64,
+    judge_events: Vec<JudgeEvent>,
 
     // Metrics used by the next branch condition.
     bm_great: i64,
@@ -175,7 +271,14 @@ pub struct GameEngine {
 
 impl GameEngine {
     pub fn new(course: TjaCourse, settings: GameSettings) -> GameEngine {
-        let windows = settings.windows_override.unwrap_or_else(|| judge_windows(course.score_mode));
+        let windows = settings
+            .windows_override
+            .unwrap_or_else(|| judge_windows(course.score_mode));
+        let shinuchi_score_per_note = if settings.shinuchi_mode {
+            shinuchi_score_per_note(&course)
+        } else {
+            0
+        };
         GameEngine {
             course,
             settings,
@@ -186,12 +289,14 @@ impl GameEngine {
             note_state: Vec::new(),
             pending_from: 0,
             state_by_key: HashMap::new(),
+            pending_multi_hits: HashMap::with_capacity(4),
             roll_hits: HashMap::new(),
             manual_roll_last_hit: HashMap::new(),
             popped_rolls: HashSet::new(),
             active_roll_key: None,
             now_ms: 0.0,
             score: 0,
+            shinuchi_score_per_note,
             combo: 0,
             max_combo: 0,
             count_perfect: 0,
@@ -205,6 +310,7 @@ impl GameEngine {
             current_branch: 0,
             last_judge: None,
             last_judge_time: -1e9,
+            judge_events: Vec::new(),
             bm_great: 0,
             bm_good: 0,
             bm_bad: 0,
@@ -289,6 +395,13 @@ impl GameEngine {
         self.last_judge_time
     }
 
+    /// Move all judgements emitted since the previous drain into a caller
+    /// owned buffer without allocating on the normal frame path.
+    pub fn drain_judge_events(&mut self, out: &mut Vec<JudgeEvent>) {
+        out.clear();
+        out.append(&mut self.judge_events);
+    }
+
     pub fn branch_choices(&self) -> &[i32] {
         &self.branch_choices
     }
@@ -310,7 +423,13 @@ impl GameEngine {
     }
 
     pub fn counters(&self) -> (i64, i64, i64, i64, i64) {
-        (self.count_perfect, self.count_good, self.count_bad, self.count_roll_hits, self.max_combo)
+        (
+            self.count_perfect,
+            self.count_good,
+            self.count_bad,
+            self.count_roll_hits,
+            self.max_combo,
+        )
     }
 
     /// True when a parser event belongs to the currently selected chart path.
@@ -326,6 +445,14 @@ impl GameEngine {
 
     fn key_of(n: &TjaNote) -> u32 {
         n.id
+    }
+
+    fn multi_hit_wait_ms(&self) -> f64 {
+        self.settings
+            .big_note_wait_ms
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(1.0, 100.0))
+            .unwrap_or(OPEN_TAIKO_MULTI_HIT_WAIT_MS)
     }
 
     /// The OpenTaiko roll/balloon HUD currently owning the input window.
@@ -352,13 +479,22 @@ impl GameEngine {
 
         let mut previous: HashMap<u32, NoteState> = HashMap::new();
         for (i, note) in self.active_notes.iter().enumerate() {
-            let state = self.note_state.get(i).copied().unwrap_or(NoteState::Pending);
+            let state = self
+                .note_state
+                .get(i)
+                .copied()
+                .unwrap_or(NoteState::Pending);
             previous.insert(Self::key_of(note), state);
         }
 
         let mut merged: Vec<TjaNote> = Vec::with_capacity(
             self.course.notes.len()
-                + self.course.branch_notes.iter().map(|b| b.len()).sum::<usize>(),
+                + self
+                    .course
+                    .branch_notes
+                    .iter()
+                    .map(|b| b.len())
+                    .sum::<usize>(),
         );
         merged.extend(self.course.notes.iter().cloned());
         for (point_index, point) in self.course.branch_points.iter().enumerate() {
@@ -396,13 +532,20 @@ impl GameEngine {
                     .unwrap_or(NoteState::Pending)
             })
             .collect();
+        let active_notes = &self.active_notes;
+        self.pending_multi_hits
+            .retain(|key, _| active_notes.iter().any(|note| Self::key_of(note) == *key));
         self.pending_from = self
             .note_state
             .iter()
             .position(|s| *s == NoteState::Pending)
             .unwrap_or(self.active_notes.len());
         self.built_for_choices = self.branch_choices.clone();
-        self.judgeable_count = self.active_notes.iter().filter(|n| n.is_judgeable()).count();
+        self.judgeable_count = self
+            .active_notes
+            .iter()
+            .filter(|n| n.is_judgeable())
+            .count();
         self.total_judge_notes = self.judgeable_count;
         self.active_chart_end_ms = self
             .active_notes
@@ -426,6 +569,7 @@ impl GameEngine {
         self.active_notes.clear();
         self.note_state.clear();
         self.state_by_key.clear();
+        self.pending_multi_hits.clear();
         self.roll_hits.clear();
         self.manual_roll_last_hit.clear();
         self.popped_rolls.clear();
@@ -443,7 +587,11 @@ impl GameEngine {
         self.count_adlib = 0;
         self.count_mine = 0;
         self.count_mine_avoid = 0;
-        self.gauge = if self.course.gauge_type == GaugeType::Normal { 0.0 } else { 100.0 };
+        self.gauge = if self.course.gauge_type == GaugeType::Normal {
+            0.0
+        } else {
+            100.0
+        };
         self.current_branch = 0;
         self.finished = false;
         self.gogo = false;
@@ -455,6 +603,7 @@ impl GameEngine {
         self.level_hold = false;
         self.last_judge = None;
         self.last_judge_time = -1e9;
+        self.judge_events.clear();
         self.dan_lives = None;
         self.dan_failure_segment = -1;
         if self.course.course.is_tower() {
@@ -464,7 +613,11 @@ impl GameEngine {
 
     /// One unrounded great increment for the currently selected OpenTaiko branch.
     fn raw_gauge_unit(&self, branch: i32) -> f64 {
-        let effective_branch = if (0..=2).contains(&branch) { branch } else { self.current_branch };
+        let effective_branch = if (0..=2).contains(&branch) {
+            branch
+        } else {
+            self.current_branch
+        };
         let branch_count = usize::try_from(effective_branch)
             .ok()
             .and_then(|b| self.course.branch_notes.get(b))
@@ -536,7 +689,10 @@ impl GameEngine {
             };
             self.branch_choices.push(choice);
             self.current_branch = choice;
-            if self.course.branch_points[i].level_hold_branches.contains(&choice) {
+            if self.course.branch_points[i]
+                .level_hold_branches
+                .contains(&choice)
+            {
                 self.level_hold = true;
             }
             self.rebuild_active();
@@ -614,6 +770,12 @@ impl GameEngine {
     /// Process autoplay, expired notes and roll state without evaluating branches.
     fn process_until(&mut self, t: f64) {
         self.now_ms = t;
+        let judged_time = t + self.settings.input_offset_ms;
+        if judged_time.is_finite() {
+            let wait_ms = self.multi_hit_wait_ms();
+            self.pending_multi_hits
+                .retain(|_, pending| judged_time - pending.first_judge_time_ms < wait_ms);
+        }
         if self.settings.auto_play {
             for i in 0..self.active_notes.len() {
                 if self.note_state[i] != NoteState::Pending {
@@ -641,6 +803,9 @@ impl GameEngine {
                 continue;
             }
             let n = self.active_notes[i].clone();
+            if self.pending_multi_hits.contains_key(&Self::key_of(&n)) {
+                continue;
+            }
             if n.is_judgeable() && t > n.time_ms + bad_window {
                 self.judge_note(i, Judge::Bad, t);
             } else if n.kind == NoteType::Adlib && t > n.time_ms + bad_window {
@@ -660,15 +825,37 @@ impl GameEngine {
             return;
         }
         let key = Self::key_of(&n);
-        let until = t.min(n.time_ms.max(n.end_time_ms));
-        let desired = (((until - n.time_ms).max(0.0) / AUTOPLAY_ROLL_INTERVAL_MS).floor() as i64) + 1;
-        let cap = if n.kind.is_balloon() { (n.balloon_hits as i64).max(1) } else { desired };
-        let target = desired.min(cap);
-        let previous = *self.roll_hits.get(&key).unwrap_or(&0);
-        for hit in previous..target {
-            self.register_roll_hit(idx, n.time_ms + hit as f64 * AUTOPLAY_ROLL_INTERVAL_MS);
+        let previous = self.roll_hits.get(&key).copied().unwrap_or(0);
+        let duration = (n.end_time_ms - n.time_ms).max(1.0);
+        let target = if n.kind.is_balloon() {
+            (n.balloon_hits as i64).max(1)
+        } else {
+            autoplay_regular_roll_budget(duration)
+        };
+        if previous >= target {
+            if n.kind.is_balloon() {
+                self.pop_roll(idx);
+            } else if t >= n.end_time_ms {
+                self.finish_roll(idx);
+            }
+            return;
         }
-        if n.kind.is_balloon() && self.roll_hits.get(&key).copied().unwrap_or(0) >= n.balloon_hits as i64 {
+
+        // Schedule the same number of accepted hits over the roll body even
+        // when the platform calls update() after a long display/audio tick.
+        // The loop is normally one iteration per frame; catch-up only closes
+        // a scheduling gap and cannot exceed OpenTaiko's measured budget.
+        let progress = ((t - n.time_ms) / duration).clamp(0.0, 1.0);
+        let desired = ((progress * target as f64).ceil() as i64).clamp(1, target);
+        let mut hits = previous;
+        while hits < desired {
+            if !self.register_roll_hit(idx, t) {
+                break;
+            }
+            hits += 1;
+        }
+
+        if n.kind.is_balloon() && hits >= target {
             self.pop_roll(idx);
         } else if t >= n.end_time_ms {
             self.finish_roll(idx);
@@ -679,7 +866,6 @@ impl GameEngine {
         if idx >= self.active_notes.len() || self.note_state[idx] != NoteState::Pending {
             return false;
         }
-        let _ = event_time;
         let n = self.active_notes[idx].clone();
         let key = Self::key_of(&n);
         *self.roll_hits.entry(key).or_insert(0) += 1;
@@ -695,9 +881,26 @@ impl GameEngine {
                 self.bm_big_balloon += 1;
             }
         }
-        let points = if n.kind.big() { 360.0 } else { 300.0 };
-        self.add_score(self.apply_gogo(points, n.gogo) as i64);
+        let points = if self.shinuchi_score_per_note > 0 {
+            100
+        } else if n.kind.big() {
+            360
+        } else {
+            300
+        };
+        let points = if self.shinuchi_score_per_note > 0 {
+            points
+        } else {
+            self.apply_gogo(points as f64, n.gogo) as i64
+        };
+        self.add_score(points);
         self.active_roll_key = Some(key);
+        self.judge_events.push(JudgeEvent {
+            time_ms: event_time,
+            kind: n.kind,
+            judge: None,
+            roll: true,
+        });
         true
     }
 
@@ -712,8 +915,14 @@ impl GameEngine {
             if n.kind == NoteType::FuseRoll {
                 self.count_mine_avoid += 1;
             }
-            let bonus = if n.kind == NoteType::Kusudama { 5000.0 } else { 1000.0 };
-            self.add_score(self.apply_gogo(bonus, n.gogo) as i64);
+            if self.shinuchi_score_per_note == 0 {
+                let bonus = if n.kind == NoteType::Kusudama {
+                    5000.0
+                } else {
+                    1000.0
+                };
+                self.add_score(self.apply_gogo(bonus, n.gogo) as i64);
+            }
         }
         self.mark_done(idx);
         if self.active_roll_key == Some(key) {
@@ -764,8 +973,11 @@ impl GameEngine {
         if idx >= self.note_state.len() || self.note_state[idx] != NoteState::Pending {
             return;
         }
+        self.pending_multi_hits
+            .remove(&Self::key_of(&self.active_notes[idx]));
         self.note_state[idx] = NoteState::Done;
-        self.state_by_key.insert(Self::key_of(&self.active_notes[idx]), NoteState::Done);
+        self.state_by_key
+            .insert(Self::key_of(&self.active_notes[idx]), NoteState::Done);
     }
 
     fn advance_pending(&mut self) {
@@ -818,6 +1030,12 @@ impl GameEngine {
         }
         self.last_judge = Some(judge);
         self.last_judge_time = event_time;
+        self.judge_events.push(JudgeEvent {
+            time_ms: event_time,
+            kind: n.kind,
+            judge: Some(judge),
+            roll: false,
+        });
         self.mark_done(idx);
     }
 
@@ -861,8 +1079,10 @@ impl GameEngine {
                     Judge::Perfect => {
                         self.change_gauge(round_gauge_delta(unit, self.course.gauge_increase_mode))
                     }
-                    Judge::Good => self
-                        .change_gauge(round_gauge_delta(0.5 * unit, self.course.gauge_increase_mode)),
+                    Judge::Good => self.change_gauge(round_gauge_delta(
+                        0.5 * unit,
+                        self.course.gauge_increase_mode,
+                    )),
                     Judge::Bad => self.change_gauge(-hard_gauge_miss_damage(
                         self.course.course.index,
                         self.course.level,
@@ -874,6 +1094,14 @@ impl GameEngine {
 
     /// OpenTaiko-style score ladders for the three TJA score modes.
     fn judge_score(&self, judge: Judge, n: &TjaNote, combo: i64) -> i64 {
+        if self.shinuchi_score_per_note > 0 {
+            return if judge == Judge::Perfect {
+                self.shinuchi_score_per_note
+            } else {
+                // OpenTaiko: `(nAddScore / 20) * 10` for 可 in Shinuchi.
+                (self.shinuchi_score_per_note / 20) * 10
+            };
+        }
         let base = match self.course.score_mode {
             0 => {
                 if combo < 200 {
@@ -892,7 +1120,10 @@ impl GameEngine {
                 };
                 self.course.score_init as f64 + self.course.score_diff as f64 * multiplier
             }
-            _ => (self.course.score_init as i64 + self.course.score_diff as i64 * (combo / 10).min(10)) as f64,
+            _ => {
+                (self.course.score_init as i64
+                    + self.course.score_diff as i64 * (combo / 10).min(10)) as f64
+            }
         };
         let quality = if judge == Judge::Good { 0.5 } else { 1.0 };
         let multiplier = quality * if n.kind.big() { 2.0 } else { 1.0 };
@@ -919,6 +1150,11 @@ impl GameEngine {
 
     /// Player hit. Returns a judgement for ordinary notes; roll ticks return None.
     pub fn tap(&mut self, t: f64, don: bool) -> Option<Judge> {
+        self.tap_with_hand(t, don, false)
+    }
+
+    /// Timestamped input with the physical hand retained for optional big-note judging.
+    pub fn tap_with_hand(&mut self, t: f64, don: bool, right_hand: bool) -> Option<Judge> {
         if self.settings.auto_play {
             return None;
         }
@@ -929,16 +1165,60 @@ impl GameEngine {
         let judge_time = t + self.settings.input_offset_ms;
         let bad_window = self.windows.2;
 
+        // OpenTaiko treats G/Kadon as a red+blue two-hit swap even when
+        // BigNotesJudge is disabled. With that option enabled, big notes pair
+        // opposite hands on one side. The first hit's timestamp sets judgement.
+        let multi_hit_wait_ms = self.multi_hit_wait_ms();
+        let pending_pair = self
+            .pending_multi_hits
+            .iter()
+            .filter(|(_, pending)| {
+                pending.rule.accepts_second(
+                    pending.first_don,
+                    pending.first_right_hand,
+                    don,
+                    right_hand,
+                ) && judge_time - pending.first_judge_time_ms < multi_hit_wait_ms
+            })
+            .map(|(&note_id, &pending)| (note_id, pending))
+            .min_by_key(|(note_id, _)| *note_id);
+        if let Some((note_id, pending)) = pending_pair {
+            let matching_index = self.active_notes.iter().position(|note| {
+                Self::key_of(note) == note_id
+                    && match pending.rule {
+                        MultiHitRule::KadonOppositeSide => note.kind == NoteType::Kadon,
+                        MultiHitRule::BigNoteOppositeHand => {
+                            note.kind.big() && !note.kind.is_roll()
+                        }
+                    }
+            });
+            self.pending_multi_hits.remove(&note_id);
+            if let Some(idx) =
+                matching_index.filter(|&idx| self.note_state[idx] == NoteState::Pending)
+            {
+                let note_time = self.active_notes[idx].time_ms;
+                let judge = self.judge_from_dt((note_time - pending.first_judge_time_ms).abs());
+                self.judge_note(idx, judge, pending.first_audio_time_ms);
+                self.advance_pending();
+                return Some(judge);
+            }
+        }
+
         // Continue the roll already under the player's stick before looking for a chip.
-        let active_idx = self
-            .active_roll_key
-            .and_then(|key| self.active_notes.iter().position(|n| Self::key_of(n) == key));
+        let active_idx = self.active_roll_key.and_then(|key| {
+            self.active_notes
+                .iter()
+                .position(|n| Self::key_of(n) == key)
+        });
         if let Some(idx) = active_idx {
             if self.note_state[idx] == NoteState::Pending {
                 let n = self.active_notes[idx].clone();
                 if judge_time >= n.time_ms && judge_time <= n.end_time_ms {
                     let key = Self::key_of(&n);
-                    let last = *self.manual_roll_last_hit.get(&key).unwrap_or(&f64::NEG_INFINITY);
+                    let last = *self
+                        .manual_roll_last_hit
+                        .get(&key)
+                        .unwrap_or(&f64::NEG_INFINITY);
                     if judge_time - last >= MANUAL_ROLL_INTERVAL_MS {
                         self.manual_roll_last_hit.insert(key, judge_time);
                         self.register_roll_hit(idx, judge_time);
@@ -960,7 +1240,10 @@ impl GameEngine {
             if n.time_ms > judge_time {
                 break;
             }
-            if self.note_state[i] == NoteState::Pending && n.kind.is_roll() && judge_time <= n.end_time_ms {
+            if self.note_state[i] == NoteState::Pending
+                && n.kind.is_roll()
+                && judge_time <= n.end_time_ms
+            {
                 let key = Self::key_of(&n);
                 self.active_roll_key = Some(key);
                 self.manual_roll_last_hit.insert(key, judge_time);
@@ -984,6 +1267,9 @@ impl GameEngine {
             if self.note_state[i] != NoteState::Pending || !n.is_judgeable() {
                 continue;
             }
+            if self.pending_multi_hits.contains_key(&Self::key_of(n)) {
+                continue;
+            }
             if !Self::matches_side(n, don) {
                 continue;
             }
@@ -996,6 +1282,28 @@ impl GameEngine {
         if best_idx >= 0 {
             let idx = best_idx as usize;
             let judge = self.judge_from_dt(best_dt);
+            let note = &self.active_notes[idx];
+            let multi_hit_rule = if note.kind == NoteType::Kadon {
+                Some(MultiHitRule::KadonOppositeSide)
+            } else if self.settings.judge_big_notes && note.kind.big() && !note.kind.is_roll() {
+                Some(MultiHitRule::BigNoteOppositeHand)
+            } else {
+                None
+            };
+            if let Some(rule) = multi_hit_rule.filter(|_| judge != Judge::Bad) {
+                let key = Self::key_of(note);
+                self.pending_multi_hits.insert(
+                    key,
+                    PendingMultiHit {
+                        first_audio_time_ms: t,
+                        first_judge_time_ms: judge_time,
+                        first_don: don,
+                        first_right_hand: right_hand,
+                        rule,
+                    },
+                );
+                return None;
+            }
             self.judge_note(idx, judge, t);
             return Some(judge);
         }
@@ -1077,8 +1385,16 @@ impl GameEngine {
         let good = selected(self.bm_good, self.bm_big_good);
         let bad = selected(self.bm_bad, self.bm_big_bad);
         let judged = great + good + bad;
-        let accuracy = if judged == 0 { 0.0 } else { (great as f64 + good as f64 * 0.5) / judged as f64 * 100.0 };
-        let perfect_percent = if judged == 0 { 0.0 } else { great as f64 / judged as f64 * 100.0 };
+        let accuracy = if judged == 0 {
+            0.0
+        } else {
+            (great as f64 + good as f64 * 0.5) / judged as f64 * 100.0
+        };
+        let perfect_percent = if judged == 0 {
+            0.0
+        } else {
+            great as f64 / judged as f64 * 100.0
+        };
         let value = match point.cond_type.to_ascii_lowercase().as_str() {
             "p" => accuracy,
             "pp" => perfect_percent,
@@ -1132,6 +1448,10 @@ impl GameEngine {
         self.note_state.get(idx).copied().unwrap_or(NoteState::Done)
     }
 
+    pub fn is_waiting_for_multi_hit(&self, note_id: u32) -> bool {
+        self.pending_multi_hits.contains_key(&note_id)
+    }
+
     pub fn note_at(&self, idx: usize) -> &TjaNote {
         &self.active_notes[idx]
     }
@@ -1143,17 +1463,29 @@ impl GameEngine {
     /// Indices of visible notes in [from, to] (renderer helper).
     pub fn visible_note_indices(&self, from_ms: f64, to_ms: f64) -> Vec<usize> {
         let mut out = Vec::new();
+        for i in self.visible_note_range(from_ms, to_ms) {
+            out.push(i);
+        }
+        out
+    }
+
+    /// Allocation-free renderer view of the same interval as
+    /// `visible_note_indices`. The active note list is sorted, so the upper
+    /// bound can be found with one forward scan while the caller iterates the
+    /// returned range.
+    pub fn visible_note_range(&self, from_ms: f64, to_ms: f64) -> std::ops::Range<usize> {
         let start = self.pending_from.saturating_sub(8);
+        let mut end = start;
         for i in start..self.active_notes.len() {
             let n = &self.active_notes[i];
             if n.time_ms > to_ms && n.end_time_ms > to_ms {
                 break;
             }
             if n.end_time_ms >= from_ms && n.time_ms <= to_ms {
-                out.push(i);
+                end = i + 1;
             }
         }
-        out
+        start..end
     }
 
     pub fn roll_hits_of(&self, idx: usize) -> i64 {
@@ -1208,10 +1540,22 @@ impl GameEngine {
             } else {
                 None
             },
-            dan_overall_status: Self::dan_overall_status(self.course.course.is_dan(), self.dan_failure_segment, &exam_results),
+            dan_overall_status: Self::dan_overall_status(
+                self.course.course.is_dan(),
+                self.dan_failure_segment,
+                &exam_results,
+            ),
             tower_failed: self.tower_failed,
-            tower_lives_remaining: if self.course.course.is_tower() { self.tower_lives } else { -1 },
-            tower_lives_max: if self.course.course.is_tower() { self.tower_lives_max } else { -1 },
+            tower_lives_remaining: if self.course.course.is_tower() {
+                self.tower_lives
+            } else {
+                -1
+            },
+            tower_lives_max: if self.course.course.is_tower() {
+                self.tower_lives_max
+            } else {
+                -1
+            },
         }
     }
 
@@ -1294,7 +1638,11 @@ impl GameEngine {
         let mut lives = Vec::new();
         for (index, song) in self.course.dan_songs.iter().enumerate() {
             for exam in &song.exams {
-                lives.push(DanLive { segment: index as i32, exam: exam.clone(), locked: None });
+                lives.push(DanLive {
+                    segment: index as i32,
+                    exam: exam.clone(),
+                    locked: None,
+                });
             }
         }
         self.dan_lives = Some(lives);
@@ -1313,10 +1661,13 @@ impl GameEngine {
         match kind {
             DanExamType::Accuracy => {
                 let total = counters.total_notes.max(1) as f64;
-                ((counters.perfect + remaining) as f64 * 100.0 + counters.good as f64 * 50.0) / total
+                ((counters.perfect + remaining) as f64 * 100.0 + counters.good as f64 * 50.0)
+                    / total
             }
             DanExamType::Combo => (counters.combo + remaining) as f64,
-            DanExamType::Hit => (counters.perfect + counters.good + counters.roll_hits + remaining) as f64,
+            DanExamType::Hit => {
+                (counters.perfect + counters.good + counters.roll_hits + remaining) as f64
+            }
             DanExamType::JudgePerfect => (counters.perfect + remaining) as f64,
             DanExamType::JudgeGood => (counters.good + remaining) as f64,
             DanExamType::JudgeBad | DanExamType::JudgeMine | DanExamType::JudgeAlib => {
@@ -1346,12 +1697,11 @@ impl GameEngine {
         let mut out = Vec::new();
         for (segment_index, song) in self.course.dan_songs.iter().enumerate() {
             for exam in &song.exams {
-                let live = self
-                    .dan_lives
-                    .as_ref()
-                    .and_then(|lives| {
-                        lives.iter().find(|l| l.segment == segment_index as i32 && &l.exam == exam)
-                    });
+                let live = self.dan_lives.as_ref().and_then(|lives| {
+                    lives
+                        .iter()
+                        .find(|l| l.segment == segment_index as i32 && &l.exam == exam)
+                });
                 let status = live
                     .and_then(|l| l.locked)
                     .unwrap_or_else(|| evaluate_dan_exam(exam, &counters));
@@ -1377,7 +1727,10 @@ impl GameEngine {
         }
         Some(if dan_failure_segment >= 0 {
             DanExamStatus::Failure
-        } else if rows.iter().all(|r| r.status == DanExamStatus::BetterSuccess) {
+        } else if rows
+            .iter()
+            .all(|r| r.status == DanExamStatus::BetterSuccess)
+        {
             DanExamStatus::BetterSuccess
         } else if rows.iter().all(|r| r.status != DanExamStatus::Failure) {
             DanExamStatus::Success
@@ -1451,7 +1804,10 @@ mod tests {
     #[test]
     fn taps_score_and_combo_like_the_oracle() {
         // One note every 2000ms; tap each exactly on time.
-        let mut engine = engine_for("BPM:120\nCOURSE:Oni\n#START\n1111,\n#END\n", GameSettings::default());
+        let mut engine = engine_for(
+            "BPM:120\nCOURSE:Oni\n#START\n1111,\n#END\n",
+            GameSettings::default(),
+        );
         for k in 0..4 {
             let t = k as f64 * 500.0;
             let judge = engine.tap(t, true);
@@ -1465,8 +1821,68 @@ mod tests {
     }
 
     #[test]
+    fn kadon_pair_uses_opposite_sides_and_first_hit_timing() {
+        let mut engine = engine_for(
+            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
+            GameSettings::default(),
+        );
+        let note_id = engine.active_notes()[0].id;
+
+        assert_eq!(engine.tap(30.0, true), None);
+        assert!(engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.result().perfect, 0);
+        assert_eq!(engine.tap(79.0, false), Some(Judge::Good));
+        assert!(!engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.result().good, 1);
+        let mut events = Vec::new();
+        engine.drain_judge_events(&mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, NoteType::Kadon);
+        assert_eq!(events[0].time_ms, 30.0);
+    }
+
+    #[test]
+    fn kadon_same_side_hit_does_not_complete_and_wait_timeout_allows_miss() {
+        let mut engine = engine_for(
+            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
+            GameSettings::default(),
+        );
+        let note_id = engine.active_notes()[0].id;
+        assert_eq!(engine.tap(0.0, true), None);
+        assert_eq!(engine.tap(20.0, true), None);
+        assert!(engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.result().perfect, 0);
+
+        engine.update(50.0);
+        assert!(!engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.state_of(0), NoteState::Pending);
+        engine.update(109.0);
+        assert_eq!(engine.result().bad, 1);
+    }
+
+    #[test]
+    fn kadon_pair_timeout_boundary_is_exclusive() {
+        let mut engine = engine_for(
+            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
+            GameSettings::default(),
+        );
+        let note_id = engine.active_notes()[0].id;
+        assert_eq!(engine.tap(0.0, true), None);
+        // Exactly 50ms times out the first press; this input starts a new wait.
+        assert_eq!(engine.tap(50.0, false), None);
+        assert!(engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.result().good, 0);
+        assert_eq!(engine.tap(99.0, true), Some(Judge::Good));
+        assert!(!engine.is_waiting_for_multi_hit(note_id));
+        assert_eq!(engine.result().good, 1);
+    }
+
+    #[test]
     fn wrong_side_is_a_miss_and_breaks_combo() {
-        let mut engine = engine_for("BPM:120\nCOURSE:Oni\n#START\n22,\n#END\n", GameSettings::default());
+        let mut engine = engine_for(
+            "BPM:120\nCOURSE:Oni\n#START\n22,\n#END\n",
+            GameSettings::default(),
+        );
         assert_eq!(engine.tap(0.0, true), None); // kat note, don hit → no chip match
         let judge = engine.tap(2000.0 + 900.0, true); // past bad window → auto miss first
         assert_eq!(judge, None);
@@ -1493,14 +1909,25 @@ mod tests {
     fn autoplay_judges_everything_perfect_and_rolls() {
         let mut engine = engine_for(
             "BPM:120\nCOURSE:Oni\nBALLOON:2\n#START\n1157,\n#END\n",
-            GameSettings { auto_play: true, ..Default::default() },
+            GameSettings {
+                auto_play: true,
+                ..Default::default()
+            },
         );
-        engine.update(10000.0);
-        engine.update(12000.0);
+        for t in (0..=2_500).step_by(16) {
+            engine.update(t as f64);
+        }
         let result = engine.result();
         assert_eq!(result.bad, 0);
         assert!(result.roll_hits > 0);
         assert_eq!(result.max_combo, 2);
+    }
+
+    #[test]
+    fn autoplay_regular_roll_budget_matches_reference_frame_cadence() {
+        assert_eq!(autoplay_regular_roll_budget(1_108.491), 16);
+        assert_eq!(autoplay_regular_roll_budget(825.472), 12);
+        assert_eq!(autoplay_regular_roll_budget(259.434), 4);
     }
 
     #[test]
@@ -1517,4 +1944,3 @@ mod tests {
         assert_eq!(engine.current_branch(), 2);
     }
 }
-

@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-symphonia = { version = "0.5.4", features = ["ogg", "vorbis", "mp3", "flac"] }
+symphonia = { version = "0.5.4", features = ["ogg", "vorbis", "mp3", "flac", "aac", "isomp4"] }
+
+[dev-dependencies]
+tja-core = { path = "../tja-core" }

@@ -1,6 +1,12 @@
 //! Texture decoding (PNG → RGBA8 in a u32 ARGB buffer) for skin sprites.
 
-use tja_render::Texture;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use tja_render::{Texture, TextureStorage};
+
+static FILE_TEXTURES: OnceLock<Mutex<HashMap<PathBuf, Weak<TextureStorage>>>> = OnceLock::new();
 
 #[derive(Debug)]
 pub struct LoadError(pub String);
@@ -13,62 +19,85 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-pub fn from_file(path: &std::path::Path) -> Result<Texture, LoadError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| LoadError(format!("{}: {e}", path.display())))?;
-    decode_png(&bytes)
+pub fn from_file(path: &Path) -> Result<Texture, LoadError> {
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cache = FILE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(storage) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .and_then(Weak::upgrade)
+    {
+        return Ok(Texture::from_shared_storage(storage));
+    }
+
+    let bytes = std::fs::read(path).map_err(|e| LoadError(format!("{}: {e}", path.display())))?;
+    let texture = decode_png(&bytes)?;
+    let storage = texture.shared_storage();
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = cache.get(&key).and_then(Weak::upgrade) {
+        return Ok(Texture::from_shared_storage(existing));
+    }
+    cache.insert(key, Arc::downgrade(&storage));
+    if cache.len() > 512 {
+        cache.retain(|_, texture| texture.strong_count() > 0);
+    }
+    Ok(texture)
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<Texture, LoadError> {
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-        // Expand palettes/tRNS and strip 16-bit so the row format is one of a
-        // small set we convert below.
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder
-            .read_info()
-            .map_err(|e| LoadError(format!("png info: {e}")))?;
-        let (color, depth) = reader.output_color_type();
-        if depth != png::BitDepth::Eight {
-            return Err(LoadError("unsupported bit depth".into()));
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Expand palettes/tRNS and strip 16-bit so the row format is one of a
+    // small set we convert below.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| LoadError(format!("png info: {e}")))?;
+    let (color, depth) = reader.output_color_type();
+    if depth != png::BitDepth::Eight {
+        return Err(LoadError("unsupported bit depth".into()));
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| LoadError(format!("png frame: {e}")))?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut pixels = Vec::with_capacity(w * h);
+    let pack = |a: u8, r: u8, g: u8, b: u8| -> u32 {
+        ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    };
+    match color {
+        png::ColorType::Rgba => {
+            for c in buf.chunks_exact(4) {
+                pixels.push(pack(c[3], c[0], c[1], c[2]));
+            }
         }
-        let mut buf = vec![0u8; reader.output_buffer_size()];
-        let info = reader
-            .next_frame(&mut buf)
-            .map_err(|e| LoadError(format!("png frame: {e}")))?;
-        let (w, h) = (info.width as usize, info.height as usize);
-        let mut pixels = Vec::with_capacity(w * h);
-        let pack = |a: u8, r: u8, g: u8, b: u8| -> u32 {
-            ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-        };
-        match color {
-            png::ColorType::Rgba => {
-                for c in buf.chunks_exact(4) {
-                    pixels.push(pack(c[3], c[0], c[1], c[2]));
-                }
+        png::ColorType::Rgb => {
+            for c in buf.chunks_exact(3) {
+                pixels.push(pack(255, c[0], c[1], c[2]));
             }
-            png::ColorType::Rgb => {
-                for c in buf.chunks_exact(3) {
-                    pixels.push(pack(255, c[0], c[1], c[2]));
-                }
-            }
-            png::ColorType::Grayscale => {
-                for g in &buf {
-                    pixels.push(pack(255, *g, *g, *g));
-                }
-            }
-            png::ColorType::GrayscaleAlpha => {
-                for c in buf.chunks_exact(2) {
-                    pixels.push(pack(c[1], c[0], c[0], c[0]));
-                }
-            }
-            _ => return Err(LoadError("unsupported color type after expand".into())),
         }
-        Ok(Texture { width: w, height: h, pixels })
+        png::ColorType::Grayscale => {
+            for g in &buf {
+                pixels.push(pack(255, *g, *g, *g));
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for c in buf.chunks_exact(2) {
+                pixels.push(pack(c[1], c[0], c[0], c[0]));
+            }
+        }
+        _ => return Err(LoadError("unsupported color type after expand".into())),
+    }
+    Ok(Texture::from_argb(w, h, pixels))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// Minimal 2x2 RGBA PNG (zlib-stored) built by hand is complex; the PNG
     /// roundtrip is exercised via real skin assets on device. Here we only
@@ -77,5 +106,40 @@ mod tests {
     fn garbage_reports_error() {
         assert!(decode_png(b"notapng").is_err());
         assert!(decode_png(&[]).is_err());
+    }
+
+    #[test]
+    fn repeated_file_loads_share_immutable_texture_storage() {
+        let path = std::env::temp_dir().join(format!(
+            "tjapocket-texture-cache-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut encoded = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut encoded, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&[255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 128])
+                .unwrap();
+        }
+        std::fs::write(&path, encoded).unwrap();
+
+        let first = from_file(&path).unwrap();
+        let second = from_file(&path).unwrap();
+        assert!(Arc::ptr_eq(
+            &first.shared_storage(),
+            &second.shared_storage()
+        ));
+        assert_eq!(first.pixels, second.pixels);
+
+        drop((first, second));
+        std::fs::remove_file(path).unwrap();
     }
 }

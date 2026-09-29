@@ -49,7 +49,10 @@ pub struct Replay {
 
 impl Replay {
     pub fn new(fingerprint: ChartFingerprint) -> Self {
-        Self { fingerprint, events: Vec::new() }
+        Self {
+            fingerprint,
+            events: Vec::new(),
+        }
     }
 
     pub const fn fingerprint(&self) -> ChartFingerprint {
@@ -92,25 +95,38 @@ impl Replay {
             return Err(ReplayError::UnsupportedVersion(bytes[4]));
         }
         let fingerprint = ChartFingerprint(u64::from_le_bytes(
-            bytes[5..13].try_into().map_err(|_| ReplayError::InvalidLength)?,
+            bytes[5..13]
+                .try_into()
+                .map_err(|_| ReplayError::InvalidLength)?,
         ));
         let count = u32::from_le_bytes(
-            bytes[13..17].try_into().map_err(|_| ReplayError::InvalidLength)?,
+            bytes[13..17]
+                .try_into()
+                .map_err(|_| ReplayError::InvalidLength)?,
         ) as usize;
-        let payload_len = count.checked_mul(EVENT_BYTES).ok_or(ReplayError::TooManyEvents)?;
-        let expected_len = 17usize.checked_add(payload_len).ok_or(ReplayError::TooManyEvents)?;
+        let payload_len = count
+            .checked_mul(EVENT_BYTES)
+            .ok_or(ReplayError::TooManyEvents)?;
+        let expected_len = 17usize
+            .checked_add(payload_len)
+            .ok_or(ReplayError::TooManyEvents)?;
         if bytes.len() != expected_len {
             return Err(ReplayError::InvalidLength);
         }
         let mut events = Vec::with_capacity(count);
         for chunk in bytes[17..].chunks_exact(EVENT_BYTES) {
             let audio_frame = i64::from_le_bytes(
-                chunk[..8].try_into().map_err(|_| ReplayError::InvalidLength)?,
+                chunk[..8]
+                    .try_into()
+                    .map_err(|_| ReplayError::InvalidLength)?,
             );
             let kind = input_kind_from_code(chunk[8]).ok_or(ReplayError::UnknownInput(chunk[8]))?;
             events.push(ReplayEvent { audio_frame, kind });
         }
-        Ok(Self { fingerprint, events })
+        Ok(Self {
+            fingerprint,
+            events,
+        })
     }
 }
 

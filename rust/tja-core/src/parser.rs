@@ -5,7 +5,9 @@
 //!  - measure divided evenly over its note characters; embedded mid-measure commands
 //!    rebase the clock (BPM/SCROLL take effect from that fraction)
 //!  - branch segments: three parallel clocks (#N/#E/#M or old round-robin), resynced at #BRANCHEND
-//!  - unknown commands / malformed values are tolerated (never crash a whole song)
+//!  - unknown extension commands follow OpenTaiko's ignore behavior; known
+//!    OpenTaiko effects without a Rust runtime path are retained as warnings
+//!    instead of being silently claimed as compatible.
 //!
 //! The Kotlin oracle mutates a shared RawNote object that lives in both the
 //! segment list and the open-roll map. Rust cannot share mutable ownership the
@@ -75,7 +77,8 @@ pub fn lyric_file_references(text: &str) -> Vec<String> {
         }
     }
     out.dedup_by(|a, b| {
-        a.replace('\\', "/").to_ascii_lowercase() == b.replace('\\', "/").to_ascii_lowercase()
+        a.replace('\\', "/")
+            .eq_ignore_ascii_case(&b.replace('\\', "/"))
     });
     out
 }
@@ -142,7 +145,11 @@ fn number_token_at(chars: &[char], i: usize) -> Option<usize> {
                 j += 1;
             }
         }
-    } else if j < chars.len() && chars[j] == '.' && j + 1 < chars.len() && chars[j + 1].is_ascii_digit() {
+    } else if j < chars.len()
+        && chars[j] == '.'
+        && j + 1 < chars.len()
+        && chars[j + 1].is_ascii_digit()
+    {
         j += 1;
         while j < chars.len() && chars[j].is_ascii_digit() {
             j += 1;
@@ -243,9 +250,9 @@ fn complex_number(value: &str) -> (f64, f64) {
     let mut real = 0.0;
     let mut imaginary = 0.0;
     let count = parts.len().min(2);
-    for i in 0..count {
+    for (i, part_text) in parts.iter().take(count).enumerate() {
         let target = if imaginary_first { 1 - i } else { i };
-        let mut part = parts[i].replace(' ', "");
+        let mut part = part_text.replace(' ', "");
         if target == 1 && part.to_ascii_lowercase().ends_with('i') {
             part.pop();
             if part.is_empty() || part == "+" || part == "-" {
@@ -270,13 +277,8 @@ fn looks_like_measure(line: &str) -> bool {
     if t.is_empty() || t.contains(':') {
         return false;
     }
-    t.chars().all(|c| {
-        c.is_whitespace()
-            || matches!(
-                c.to_ascii_uppercase(),
-                '0'..='9' | 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'I' | 'J' | 'K' | 'W' | '#' | ','
-            )
-    })
+    t.chars()
+        .all(|c| c.is_whitespace() || c.is_ascii_alphanumeric() || matches!(c, '#' | ','))
 }
 
 fn note_type_for(ch: char) -> Option<NoteType> {
@@ -293,7 +295,7 @@ fn note_type_for(ch: char) -> Option<NoteType> {
         'B' => NoteType::KatHand,
         'C' => NoteType::Mine,
         'D' => NoteType::FuseRoll,
-        'F' | 'K' | 'W' => NoteType::Adlib,
+        'F' => NoteType::Adlib,
         'G' => NoteType::Kadon,
         'H' => NoteType::RollClap,
         'I' => NoteType::RollKat,
@@ -391,6 +393,7 @@ struct RawNote {
     fixed_senote: Option<i32>,
     partner_note: bool,
     scroll_direction: i32,
+    roll_end: Option<TjaRollEnd>,
     id: u32,
 }
 
@@ -417,6 +420,7 @@ impl RawNote {
             fixed_senote: None,
             partner_note: false,
             scroll_direction: 0,
+            roll_end: None,
             id: 0,
         }
     }
@@ -471,9 +475,85 @@ type Scope = (i32, i32);
 /// Timing commands that, when found between comma-less measure fragments,
 /// are treated as embedded mid-measure commands.
 const TIMING_COMMANDS: &[&str] = &[
-    "DIRECTION", "SUDDEN", "JPOSSCROLL", "NMSCROLL", "BMSCROLL", "HBSCROLL", "NORM", "LEVELHOLD",
-    "GOGOSTART", "GOGOEND", "SCROLL", "DELAY", "BPMCHANGE", "MEASURE", "BARLINE",
-    "BARLINEON", "BARLINEOFF", "SECTION", "SENOTECHANGE", "PARTNERNOTE", "LYRIC",
+    "DIRECTION",
+    "SUDDEN",
+    "JPOSSCROLL",
+    "NMSCROLL",
+    "BMSCROLL",
+    "HBSCROLL",
+    "NORM",
+    "LEVELHOLD",
+    "GOGOSTART",
+    "GOGOEND",
+    "SCROLL",
+    "DELAY",
+    "BPMCHANGE",
+    "MEASURE",
+    "BARLINE",
+    "BARLINEON",
+    "BARLINEOFF",
+    "SECTION",
+    "SENOTECHANGE",
+    "PARTNERNOTE",
+    "LYRIC",
+];
+
+const UNSUPPORTED_OPENTAIKO_COMMANDS: &[&str] = &[
+    "BGAON",
+    "BGAOFF",
+    "CAMVMOVESTART",
+    "CAMVMOVEEND",
+    "CAMHMOVESTART",
+    "CAMHMOVEEND",
+    "CAMZOOMSTART",
+    "CAMZOOMEND",
+    "CAMROTATIONSTART",
+    "CAMROTATIONEND",
+    "CAMVSCALESTART",
+    "CAMVSCALEEND",
+    "CAMHSCALESTART",
+    "CAMHSCALEEND",
+    "BORDERCOLOR",
+    "CAMHOFFSET",
+    "CAMVOFFSET",
+    "CAMZOOM",
+    "CAMROTATION",
+    "CAMHSCALE",
+    "CAMVSCALE",
+    "CAMRESET",
+    "ENABLEDORON",
+    "DISABLEDORON",
+    "ADDOBJECT",
+    "REMOVEOBJECT",
+    "OBJVMOVESTART",
+    "OBJVMOVEEND",
+    "OBJHMOVESTART",
+    "OBJHMOVEEND",
+    "OBJVSCALESTART",
+    "OBJVSCALEEND",
+    "OBJHSCALESTART",
+    "OBJHSCALEEND",
+    "OBJROTATIONSTART",
+    "OBJROTATIONEND",
+    "OBJOPACITYSTART",
+    "OBJOPACITYEND",
+    "OBJCOLOR",
+    "OBJY",
+    "OBJX",
+    "OBJVSCALE",
+    "OBJHSCALE",
+    "OBJROTATION",
+    "OBJOPACITY",
+    "CHANGETEXTURE",
+    "RESETTEXTURE",
+    "SETCONFIG",
+    "OBJANIMSTART",
+    "OBJANIMSTARTLOOP",
+    "OBJANIMEND",
+    "OBJFRAME",
+    "GAMETYPE",
+    "SPLITLANE",
+    "MERGELANE",
 ];
 
 pub struct ParseOptions<'a> {
@@ -499,6 +579,7 @@ struct Parser {
     // file-level headers
     title: String,
     subtitle: String,
+    maker: String,
     bpm: f64,
     wave: Option<String>,
     localized_titles: Vec<(String, String)>,
@@ -573,6 +654,7 @@ struct Parser {
     hb_mode: bool,
     fixed_senote: Option<i32>,
     partner_note: bool,
+    unsupported_commands: Vec<UnsupportedTjaCommand>,
     lyrics: Vec<TjaLyric>,
     /// Registry of open rolls per emit clock (the registry copy carries
     /// timing metadata; the emitted note is patched through its `id`).
@@ -591,6 +673,7 @@ impl Parser {
             use_external_lyrics,
             title: String::new(),
             subtitle: String::new(),
+            maker: String::new(),
             bpm,
             wave: None,
             localized_titles: Vec::new(),
@@ -629,7 +712,11 @@ impl Parser {
             dan_active: None,
             courses: Vec::new(),
             in_course: false,
-            clocks: [Clock::new(bpm, 1.0), Clock::new(bpm, 1.0), Clock::new(bpm, 1.0)],
+            clocks: [
+                Clock::new(bpm, 1.0),
+                Clock::new(bpm, 1.0),
+                Clock::new(bpm, 1.0),
+            ],
             common: Seg::default(),
             branch_segs: Vec::new(),
             branch_points: Vec::new(),
@@ -661,6 +748,7 @@ impl Parser {
             hb_mode: false,
             fixed_senote: None,
             partner_note: false,
+            unsupported_commands: Vec::new(),
             lyrics: Vec::new(),
             open_rolls: [None, None, None],
             measure_idx: 0,
@@ -727,10 +815,11 @@ impl Parser {
 
     /// Patch an emitted note's end time through its unique id (the Rust
     /// replacement for the Kotlin oracle's shared RawNote mutation).
-    fn patch_note_end(&mut self, id: u32, end: f64) {
+    fn patch_note_end(&mut self, id: u32, end: f64, roll_end: TjaRollEnd) {
         for n in self.common.notes.iter_mut() {
             if n.id == id {
                 n.end_time_ms = end;
+                n.roll_end = Some(roll_end);
                 return;
             }
         }
@@ -739,6 +828,7 @@ impl Parser {
                 for n in seg.notes.iter_mut() {
                     if n.id == id {
                         n.end_time_ms = end;
+                        n.roll_end = Some(roll_end);
                         return;
                     }
                 }
@@ -749,14 +839,33 @@ impl Parser {
     /// Close the open roll on `clock` at `end` (only if still unclosed).
     /// `remove` mirrors Kotlin's `openRolls.remove(key)` for the '8' terminator.
     fn close_roll(&mut self, clock: usize, end: f64, remove: bool) {
-        let cur = self.open_rolls[clock].as_ref().map(|rn| (rn.id, rn.end_time_ms));
+        let cur = self.open_rolls[clock]
+            .as_ref()
+            .map(|rn| (rn.id, rn.end_time_ms));
         let Some((id, cur_end)) = cur else {
             return;
         };
         if cur_end < 0.0 {
-            self.patch_note_end(id, end);
+            let (sudden, sudden_move_ms) = self.open_rolls[clock]
+                .as_ref()
+                .map(|rn| (rn.sudden, rn.sudden_move_ms))
+                .unwrap_or((false, f64::INFINITY));
+            let clock_state = &self.clocks[clock];
+            let roll_end = TjaRollEnd {
+                time_ms: end,
+                bpm: clock_state.bpm,
+                scroll: clock_state.scroll,
+                scroll_y: clock_state.scroll_y,
+                scroll_mode: clock_state.scroll_mode,
+                scroll_position: clock_state.scroll_position(),
+                sudden,
+                sudden_move_ms,
+                scroll_direction: clock_state.scroll_direction,
+            };
+            self.patch_note_end(id, end, roll_end);
             if let Some(rn) = self.open_rolls[clock].as_mut() {
                 rn.end_time_ms = end;
+                rn.roll_end = Some(roll_end);
             }
         }
         if remove {
@@ -972,7 +1081,13 @@ impl Parser {
             .map(|s| s.eq_ignore_ascii_case("l"))
             .unwrap_or(false);
         let idx = self.dan_current();
-        self.dan_songs[idx].exams.push(DanExam { slot, kind, red_value: red, gold_value: gold, less });
+        self.dan_songs[idx].exams.push(DanExam {
+            slot,
+            kind,
+            red_value: red,
+            gold_value: gold,
+            less,
+        });
     }
 
     fn apply_command(&mut self, cmd: &str, arg: &str, _mid_measure: bool) {
@@ -1035,7 +1150,12 @@ impl Parser {
                 let scope = self.event_scope();
                 let start = self.cur_time();
                 self.gogo_open_by_scope.insert(scope, self.gogo.len());
-                self.gogo.push(Rng { start, end: -1.0, branch: self.event_branch(), segment_index: self.event_segment() });
+                self.gogo.push(Rng {
+                    start,
+                    end: -1.0,
+                    branch: self.event_branch(),
+                    segment_index: self.event_segment(),
+                });
             }
             "GOGOEND" => {
                 for &i in &idxs[..count] {
@@ -1059,6 +1179,7 @@ impl Parser {
                     time_ms: c.note_time(),
                     visible: true,
                     branch: self.event_branch(),
+                    segment_index: self.event_segment(),
                     scroll_position: c.scroll_position(),
                     scroll_mode: c.scroll_mode,
                     scroll: c.scroll,
@@ -1082,8 +1203,16 @@ impl Parser {
                     let show_ms = values[0] * 1000.0;
                     let move_ms = values[1] * 1000.0;
                     // CTja treats sub-millisecond/zero offsets as disabled.
-                    let show = if show_ms.is_finite() && show_ms.abs() >= 1.0 { show_ms } else { f64::INFINITY };
-                    let move_val = if move_ms.is_finite() && move_ms.abs() >= 1.0 { move_ms.trunc() } else { f64::INFINITY };
+                    let show = if show_ms.is_finite() && show_ms.abs() >= 1.0 {
+                        show_ms
+                    } else {
+                        f64::INFINITY
+                    };
+                    let move_val = if move_ms.is_finite() && move_ms.abs() >= 1.0 {
+                        move_ms.trunc()
+                    } else {
+                        f64::INFINITY
+                    };
                     for &i in &idxs[..count] {
                         self.clocks[i].sudden_show_ms = show;
                         self.clocks[i].sudden_move_ms = move_val;
@@ -1097,7 +1226,12 @@ impl Parser {
                     }
                     if show.is_finite() || move_val.is_finite() {
                         self.sudden_open_by_scope.insert(scope, self.sudden.len());
-                        self.sudden.push(Rng { start: t, end: -1.0, branch: self.event_branch(), segment_index: self.event_segment() });
+                        self.sudden.push(Rng {
+                            start: t,
+                            end: -1.0,
+                            branch: self.event_branch(),
+                            segment_index: self.event_segment(),
+                        });
                     }
                 }
             }
@@ -1181,7 +1315,12 @@ impl Parser {
                 if !self.hb_open_by_scope.contains_key(&scope) {
                     let start = self.cur_time();
                     self.hb_open_by_scope.insert(scope, self.hb.len());
-                    self.hb.push(Rng { start, end: -1.0, branch: self.event_branch(), segment_index: self.event_segment() });
+                    self.hb.push(Rng {
+                        start,
+                        end: -1.0,
+                        branch: self.event_branch(),
+                        segment_index: self.event_segment(),
+                    });
                 }
             }
             "NORM" => {
@@ -1273,9 +1412,18 @@ impl Parser {
                         next.subtitle = parts.get(1).cloned().unwrap_or_default();
                         next.genre = parts.get(2).cloned().unwrap_or_default();
                         next.file_name = parts.get(3).cloned().unwrap_or_default();
-                        next.score_init = parts.get(4).and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
-                        next.score_diff = parts.get(5).and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
-                        next.level = parts.get(6).and_then(|s| s.parse::<i32>().ok()).unwrap_or(10);
+                        next.score_init = parts
+                            .get(4)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(-1);
+                        next.score_diff = parts
+                            .get(5)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(-1);
+                        next.level = parts
+                            .get(6)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(10);
                         next.start_time_ms = self.cur_time();
                         self.dan_songs.push(next);
                         self.dan_active = Some(self.dan_songs.len() - 1);
@@ -1323,13 +1471,18 @@ impl Parser {
 
         // content is emitted ONCE (common seg or the targeted branch seg);
         // all common clocks advance in sync so branch clocks stay aligned
-        let emit_clock = if self.branch_target < 0 { 0 } else { self.branch_target as usize };
+        let emit_clock = if self.branch_target < 0 {
+            0
+        } else {
+            self.branch_target as usize
+        };
         {
             let c = self.clocks[emit_clock].clone();
             let bar = TjaBar {
                 time_ms: c.measure_start_ms + c.delay_ms,
                 visible: c.bar_visible,
                 branch: self.branch_target,
+                segment_index: self.event_segment(),
                 scroll_position: c.scroll_position(),
                 scroll_mode: c.scroll_mode,
                 scroll: c.scroll,
@@ -1339,7 +1492,7 @@ impl Parser {
         }
 
         let mut emb_idx = 0usize;
-        for idx in 0..char_count {
+        for (idx, ch) in chars_vec.iter().take(char_count).enumerate() {
             // run embedded commands up to and including this cursor position
             loop {
                 if emb_idx >= embedded.len() || (embedded[emb_idx].0 as i32) > idx as i32 {
@@ -1360,7 +1513,7 @@ impl Parser {
                     self.apply_command(&cm, &ar, mid);
                 }
             }
-            let ch = chars_vec[idx];
+            let ch = *ch;
             let c = self.clocks[emit_clock].clone();
             self.scroll_points.push(TjaScrollPoint {
                 time_ms: c.note_time(),
@@ -1371,45 +1524,73 @@ impl Parser {
             if ch == '8' {
                 self.close_roll(emit_clock, c.note_time(), true);
             } else if let Some(kind) = note_type_for(ch) {
-                // TaikoJiro/OpenTaiko compatibility: any non-roll chip
-                // implicitly terminates an unended roll at this cursor.
-                if !kind.is_roll() {
-                    self.close_roll(emit_clock, c.note_time(), false);
+                let repeated_roll_head = kind.is_roll()
+                    && self.open_rolls[emit_clock]
+                        .as_ref()
+                        .is_some_and(|open| open.end_time_ms < 0.0);
+                if !repeated_roll_head {
+                    // TaikoJiro/OpenTaiko compatibility: any non-roll chip
+                    // implicitly terminates an unended roll at this cursor.
+                    if !kind.is_roll() {
+                        self.close_roll(emit_clock, c.note_time(), false);
+                    }
+                    let mut rn =
+                        RawNote::new(kind, c.note_time(), self.branch_target, self.measure_idx);
+                    rn.scroll = c.scroll;
+                    rn.scroll_y = c.scroll_y;
+                    rn.scroll_mode = c.scroll_mode;
+                    rn.scroll_position = c.scroll_position();
+                    rn.bpm = c.bpm;
+                    rn.sudden = c.sudden_show_ms.is_finite()
+                        || c.sudden_move_ms.is_finite()
+                        || Self::in_ranges(
+                            &self.sudden,
+                            rn.time_ms,
+                            self.branch_target,
+                            self.branch_segs.len().wrapping_sub(1) as i32,
+                        );
+                    rn.jp = self.jp_open_by_scope.contains_key(&self.event_scope())
+                        || Self::in_ranges(
+                            &self.jp,
+                            rn.time_ms,
+                            self.branch_target,
+                            self.branch_segs.len().wrapping_sub(1) as i32,
+                        );
+                    rn.hb = c.scroll_mode == ScrollMode::Hb
+                        || Self::in_ranges(
+                            &self.hb,
+                            rn.time_ms,
+                            self.branch_target,
+                            self.branch_segs.len().wrapping_sub(1) as i32,
+                        );
+                    rn.sudden_show_ms = c.sudden_show_ms;
+                    rn.sudden_move_ms = c.sudden_move_ms;
+                    rn.gogo = c.gogo;
+                    rn.fixed_senote = self.fixed_senote;
+                    rn.partner_note =
+                        self.partner_note || kind == NoteType::DonHand || kind == NoteType::KatHand;
+                    rn.scroll_direction = c.scroll_direction;
+                    rn.id = self.next_note_id;
+                    self.next_note_id += 1;
+                    if kind.is_balloon() {
+                        self.close_roll(emit_clock, c.note_time(), false);
+                        let list: Vec<i32> = self.balloon_list_for(self.branch_target).to_vec();
+                        let bi_idx = (self.branch_target + 1) as usize;
+                        let bi =
+                            (self.balloon_idx[bi_idx] as usize).min(list.len().saturating_sub(1));
+                        rn.balloon_hits = if list.is_empty() { 5 } else { list[bi] };
+                        self.balloon_idx[bi_idx] += 1;
+                        self.open_rolls[emit_clock] = Some(rn.clone());
+                    } else if kind.is_roll() {
+                        self.close_roll(emit_clock, c.note_time(), false);
+                        self.open_rolls[emit_clock] = Some(rn.clone());
+                    }
+                    self.seg_for(emit_clock).notes.push(rn);
                 }
-                let mut rn = RawNote::new(kind, c.note_time(), self.branch_target, self.measure_idx);
-                rn.scroll = c.scroll;
-                rn.scroll_y = c.scroll_y;
-                rn.scroll_mode = c.scroll_mode;
-                rn.scroll_position = c.scroll_position();
-                rn.bpm = c.bpm;
-                rn.sudden = c.sudden_show_ms.is_finite()
-                    || c.sudden_move_ms.is_finite()
-                    || Self::in_ranges(&self.sudden, rn.time_ms, self.branch_target, self.branch_segs.len().wrapping_sub(1) as i32);
-                rn.jp = self.jp_open_by_scope.contains_key(&self.event_scope())
-                    || Self::in_ranges(&self.jp, rn.time_ms, self.branch_target, self.branch_segs.len().wrapping_sub(1) as i32);
-                rn.hb = c.scroll_mode == ScrollMode::Hb
-                    || Self::in_ranges(&self.hb, rn.time_ms, self.branch_target, self.branch_segs.len().wrapping_sub(1) as i32);
-                rn.sudden_show_ms = c.sudden_show_ms;
-                rn.sudden_move_ms = c.sudden_move_ms;
-                rn.gogo = c.gogo;
-                rn.fixed_senote = self.fixed_senote;
-                rn.partner_note = self.partner_note || kind == NoteType::DonHand || kind == NoteType::KatHand;
-                rn.scroll_direction = c.scroll_direction;
-                rn.id = self.next_note_id;
-                self.next_note_id += 1;
-                if kind.is_balloon() {
-                    self.close_roll(emit_clock, c.note_time(), false);
-                    let list: Vec<i32> = self.balloon_list_for(self.branch_target).to_vec();
-                    let bi_idx = (self.branch_target + 1) as usize;
-                    let bi = (self.balloon_idx[bi_idx] as usize).min(list.len().saturating_sub(1));
-                    rn.balloon_hits = if list.is_empty() { 5 } else { list[bi] };
-                    self.balloon_idx[bi_idx] += 1;
-                    self.open_rolls[emit_clock] = Some(rn.clone());
-                } else if kind.is_roll() {
-                    self.close_roll(emit_clock, c.note_time(), false);
-                    self.open_rolls[emit_clock] = Some(rn.clone());
-                }
-                self.seg_for(emit_clock).notes.push(rn);
+            } else if ch != '0' {
+                // OpenTaiko keeps unknown symbols as timed blanks, but still
+                // closes an active roll at that subdivision.
+                self.close_roll(emit_clock, c.note_time(), false);
             }
             // OpenTaiko's SENote/partner commands are one-shot note-symbol commands.
             self.fixed_senote = None;
@@ -1418,15 +1599,16 @@ impl Parser {
             // timing and measure ratio active after this character.
             for &ci in &clock_idx_arr[..clock_count] {
                 let advance = &mut self.clocks[ci];
-                advance.measure_elapsed_ms +=
-                    15000.0 / advance.bpm * (advance.num as f64 / advance.den as f64) * (16.0 / advance.char_count as f64);
+                advance.measure_elapsed_ms += 15000.0 / advance.bpm
+                    * (advance.num as f64 / advance.den as f64)
+                    * (16.0 / advance.char_count as f64);
                 advance.measure_elapsed_scroll +=
                     (advance.num as f64 / advance.den as f64) * (16.0 / advance.char_count as f64);
                 advance.char_idx += 1;
             }
         }
         // embedded commands at position len-1 or later-but-≤len-1 that have not run
-        while emb_idx < embedded.len() && (embedded[emb_idx].0 as i32) <= char_count as i32 - 1 {
+        while emb_idx < embedded.len() && (embedded[emb_idx].0 as i32) < char_count as i32 {
             let (pos, cm, ar) = embedded[emb_idx].clone();
             emb_idx += 1;
             if cm.eq_ignore_ascii_case("SECTION") {
@@ -1510,7 +1692,8 @@ impl Parser {
                 if self.note_buffer.is_empty() {
                     self.apply_command(&cmd, &arg, false);
                 } else {
-                    self.pending_embedded.push((self.note_buffer.chars().count(), cmd, arg));
+                    self.pending_embedded
+                        .push((self.note_buffer.chars().count(), cmd, arg));
                 }
                 i = j;
             } else {
@@ -1552,20 +1735,33 @@ impl Parser {
             .next()
             .unwrap_or("")
             .to_string();
-        let regular_only_token = normalized.contains('-')
-            && normalized
-                .splitn(2, '-')
-                .nth(1)
-                .map(|s| s.eq_ignore_ascii_case(&condition_token))
-                .unwrap_or(false);
-        let parsed_normal = parts.get(1).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-        let parsed_expert = parts.get(2).and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite());
-        let valid_condition = matches!(condition_token.as_str(), "p" | "pp" | "jb" | "r" | "rb" | "s" | "d" | "jp" | "jg")
-            && parsed_normal.is_some()
+        let regular_only_token = normalized
+            .split_once('-')
+            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(&condition_token));
+        let parsed_normal = parts
+            .get(1)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let parsed_expert = parts
+            .get(2)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        let valid_condition = matches!(
+            condition_token.as_str(),
+            "p" | "pp" | "jb" | "r" | "rb" | "s" | "d" | "jp" | "jg"
+        ) && parsed_normal.is_some()
             && parsed_expert.is_some();
-        self.cond_type = if valid_condition { condition_token.clone() } else { String::new() };
+        self.cond_type = if valid_condition {
+            condition_token.clone()
+        } else {
+            String::new()
+        };
         self.cond_less = valid_condition
-            && (less_prefix || parts.get(3).map(|s| s.eq_ignore_ascii_case("l")).unwrap_or(false));
+            && (less_prefix
+                || parts
+                    .get(3)
+                    .map(|s| s.eq_ignore_ascii_case("l"))
+                    .unwrap_or(false));
         self.cond_n = parsed_normal.unwrap_or(0.0);
         self.cond_e = parsed_expert.unwrap_or(0.0);
         self.cond_regular_only = valid_condition && regular_only_token;
@@ -1573,7 +1769,11 @@ impl Parser {
             && condition_token != "s"
             && !self.cond_regular_only
             && (condition_token == "d"
-                || raw_token.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false));
+                || raw_token
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_uppercase())
+                    .unwrap_or(false));
         self.in_branch_block = true;
         self.round_robin = 0;
         self.branch_style = 0;
@@ -1638,17 +1838,32 @@ impl Parser {
         }
         let t = self.cur_time();
         // close any rolls still open at the course end
-        let mut closures: Vec<(u32, f64)> = Vec::new();
+        let mut closures: Vec<(u32, f64, TjaRollEnd)> = Vec::new();
         for (clock_index, roll) in self.open_rolls.iter().enumerate() {
             if let Some(rn) = roll {
                 if rn.end_time_ms < 0.0 {
                     let end = rn.time_ms.max(self.clocks[clock_index].note_time());
-                    closures.push((rn.id, end));
+                    let clock = &self.clocks[clock_index];
+                    closures.push((
+                        rn.id,
+                        end,
+                        TjaRollEnd {
+                            time_ms: end,
+                            bpm: clock.bpm,
+                            scroll: clock.scroll,
+                            scroll_y: clock.scroll_y,
+                            scroll_mode: clock.scroll_mode,
+                            scroll_position: clock.scroll_position(),
+                            sudden: rn.sudden,
+                            sudden_move_ms: rn.sudden_move_ms,
+                            scroll_direction: clock.scroll_direction,
+                        },
+                    ));
                 }
             }
         }
-        for (id, end) in closures {
-            self.patch_note_end(id, end);
+        for (id, end, roll_end) in closures {
+            self.patch_note_end(id, end, roll_end);
         }
         let close_ranges = |ranges: &mut Vec<Rng>, open: &HashMap<Scope, usize>, t: f64| {
             for idx in open.values() {
@@ -1672,7 +1887,11 @@ impl Parser {
             notes.iter().map(|rn| convert_note(rn, shift)).collect()
         };
         let mut common_notes = convert_all(&self.common.notes);
-        common_notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+        common_notes.sort_by(|a, b| {
+            a.time_ms
+                .partial_cmp(&b.time_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let branch_segments: Vec<[Vec<TjaNote>; 3]> = self
             .branch_segs
             .iter()
@@ -1683,7 +1902,11 @@ impl Parser {
                         Some(seg) => seg.notes.clone(),
                         None => Vec::new(),
                     };
-                    notes.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+                    notes.sort_by(|a, b| {
+                        a.time_ms
+                            .partial_cmp(&b.time_ms)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
                     out[b] = notes.iter().map(|rn| convert_note(rn, shift)).collect();
                 }
                 out
@@ -1706,7 +1929,11 @@ impl Parser {
                 bars_out.extend(seg.bars.iter().cloned());
             }
         }
-        bars_out.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+        bars_out.sort_by(|a, b| {
+            a.time_ms
+                .partial_cmp(&b.time_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let bars_shifted: Vec<TjaBar> = bars_out
             .into_iter()
             .map(|mut b| {
@@ -1728,7 +1955,11 @@ impl Parser {
             self.dan_songs
                 .iter()
                 .map(|b| DanSong {
-                    title: if b.title.is_empty() { self.title.clone() } else { b.title.clone() },
+                    title: if b.title.is_empty() {
+                        self.title.clone()
+                    } else {
+                        b.title.clone()
+                    },
                     subtitle: b.subtitle.clone(),
                     genre: b.genre.clone(),
                     file_name: b.file_name.clone(),
@@ -1779,13 +2010,21 @@ impl Parser {
         for l in lyrics_out.iter_mut() {
             l.time_ms += shift;
         }
-        lyrics_out.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+        lyrics_out.sort_by(|a, b| {
+            a.time_ms
+                .partial_cmp(&b.time_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let mut section_events: Vec<TjaSection> = self.section_events.clone();
         for s in section_events.iter_mut() {
             s.time_ms += shift;
         }
-        section_events.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+        section_events.sort_by(|a, b| {
+            a.time_ms
+                .partial_cmp(&b.time_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         let mut jpos = self.jpos_scrolls.clone();
         for j in jpos.iter_mut() {
@@ -1804,9 +2043,21 @@ impl Parser {
             branch_notes,
             bars: bars_shifted,
             branch_points: points,
-            score_init: if self.score_init >= 0 { self.score_init } else { 300 },
-            score_diff: if self.score_diff >= 0 { self.score_diff } else { 120 },
-            score_mode: if self.score_mode >= 0 { self.score_mode } else { 1 },
+            score_init: if self.score_init >= 0 {
+                self.score_init
+            } else {
+                300
+            },
+            score_diff: if self.score_diff >= 0 {
+                self.score_diff
+            } else {
+                120
+            },
+            score_mode: if self.score_mode >= 0 {
+                self.score_mode
+            } else {
+                1
+            },
             has_branch,
             segment_end_times: self.seg_end_times.iter().map(|t| t + shift).collect(),
             gogo_ranges: range_out(&self.gogo),
@@ -1825,8 +2076,16 @@ impl Parser {
             chart_end_time_ms: t + shift,
             gauge_increase_mode: self.gauge_increase_mode,
             dan_songs: dan_songs_out,
-            tower_lives: if self.course.is_tower() { self.tower_lives } else { None },
-            tower_type: if self.course.is_tower() { self.tower_type.clone() } else { None },
+            tower_lives: if self.course.is_tower() {
+                self.tower_lives
+            } else {
+                None
+            },
+            tower_type: if self.course.is_tower() {
+                self.tower_type.clone()
+            } else {
+                None
+            },
             side: self.side,
             ..Default::default()
         };
@@ -1841,7 +2100,11 @@ fn convert_note(rn: &RawNote, shift: f64) -> TjaNote {
         time_ms: rn.time_ms + shift,
         kind: rn.kind,
         balloon_hits: rn.balloon_hits,
-        end_time_ms: (if rn.end_time_ms < 0.0 { rn.time_ms } else { rn.end_time_ms }) + shift,
+        end_time_ms: (if rn.end_time_ms < 0.0 {
+            rn.time_ms
+        } else {
+            rn.end_time_ms
+        }) + shift,
         measure_index: rn.measure,
         branch: rn.branch,
         scroll: rn.scroll,
@@ -1858,6 +2121,10 @@ fn convert_note(rn: &RawNote, shift: f64) -> TjaNote {
         fixed_senote: rn.fixed_senote,
         partner_note: rn.partner_note,
         scroll_direction: rn.scroll_direction,
+        roll_end: rn.roll_end.map(|mut state| {
+            state.time_ms += shift;
+            state
+        }),
         id: rn.id,
     }
 }
@@ -1916,13 +2183,19 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
     // external lyrics: resolve references and parse the matched documents
     let mut external_lyrics: Vec<TjaLyric> = Vec::new();
     for reference in lyric_file_references(stripped) {
-        let normalized = reference.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+        let normalized = reference
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
         let reference_basename = normalized.rsplit('/').next().unwrap_or("").to_string();
         let matched = opts
             .external_lyric_texts
             .iter()
             .find(|(name, _)| {
-                let name_norm = name.replace('\\', "/").trim_start_matches('/').to_ascii_lowercase();
+                let name_norm = name
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase();
                 name_norm == normalized
                     || name_norm.rsplit('/').next().unwrap_or("") == reference_basename
             })
@@ -1933,13 +2206,16 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
             }
         }
     }
-    external_lyrics.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+    external_lyrics.sort_by(|a, b| {
+        a.time_ms
+            .partial_cmp(&b.time_ms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let use_external_lyrics = !external_lyrics.is_empty();
 
     let mut p = Parser::new(120.0, use_external_lyrics);
 
     for (line_no, raw_line) in lines.iter().enumerate() {
-        let _ = line_no;
         let line = normalize_whitespace(split_before(raw_line, "//"));
         if line.is_empty() {
             continue;
@@ -2086,8 +2362,13 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                 other => {
                     if TIMING_COMMANDS.contains(&other) && p.in_course {
                         p.apply_command(other, &arg, false);
+                    } else if UNSUPPORTED_OPENTAIKO_COMMANDS.contains(&other) {
+                        p.unsupported_commands.push(UnsupportedTjaCommand {
+                            command: format!("#{other}"),
+                            line_no: line_no + 1,
+                        });
                     }
-                    // unknown commands are ignored on purpose
+                    // OpenTaiko also ignores commands outside its known command set.
                 }
             }
             continue;
@@ -2118,6 +2399,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                     }
                     p.subtitle = stripped_value.to_string();
                 }
+                "MAKER" => p.maker = value,
                 "BPM" => p.bpm = first_number(&value).unwrap_or(120.0),
                 "WAVE" => {
                     if p.wave.is_none() {
@@ -2138,7 +2420,10 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                     }
                 }
                 "HEADSCROLL" => {
-                    if let Some(v) = first_number(&value).map(|v| v as f32).filter(|v| v.is_finite()) {
+                    if let Some(v) = first_number(&value)
+                        .map(|v| v as f32)
+                        .filter(|v| v.is_finite())
+                    {
                         p.head_scroll = v;
                         if p.in_course {
                             for clock in p.clocks.iter_mut() {
@@ -2196,10 +2481,11 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                     }
                 }
                 other => {
-                    if other == "EXAM" || other.starts_with("EXAM") {
-                        if p.in_course && p.course.is_dan() {
-                            p.dan_exam_line(other, &value);
-                        }
+                    if (other == "EXAM" || other.starts_with("EXAM"))
+                        && p.in_course
+                        && p.course.is_dan()
+                    {
+                        p.dan_exam_line(other, &value);
                     }
                 }
             }
@@ -2240,7 +2526,10 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
     p.finish_course(&external_lyrics);
 
     if p.courses.is_empty() {
-        return Err(ParseError { message: "no playable course found".to_string(), line_no: 0 });
+        return Err(ParseError {
+            message: "no playable course found".to_string(),
+            line_no: 0,
+        });
     }
 
     let localized = |list: &[(String, String)]| -> Option<String> {
@@ -2250,7 +2539,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
     };
     let file_name = opts
         .source_path
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(opts.source_path);
     let title = localized(&p.localized_titles).unwrap_or_else(|| {
@@ -2265,6 +2554,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
     Ok(TjaSong {
         title,
         subtitle,
+        maker: p.maker,
         bpm: p.bpm,
         wave: p.wave,
         offset_ms: p.offset_ms,
@@ -2277,6 +2567,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
         head_scroll: p.head_scroll,
         localized_titles: p.localized_titles,
         localized_subtitles: p.localized_subtitles,
+        unsupported_commands: p.unsupported_commands,
     })
 }
 
@@ -2313,7 +2604,11 @@ mod tests {
             "TITLE:Offset\nBPM:120\nWAVE:\nOFFSET:-2\nCOURSE:Oni\nLEVEL:3\n#START\n,\n0202,\n#END\n",
         );
         let course = song.courses.first().unwrap();
-        let first = course.notes.iter().min_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap()).unwrap();
+        let first = course
+            .notes
+            .iter()
+            .min_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap())
+            .unwrap();
         assert_eq!(first.time_ms, 4500.0);
     }
 
@@ -2327,7 +2622,9 @@ mod tests {
 
     #[test]
     fn gogo_and_barline_ranges() {
-        let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n#GOGOSTART\n11,#GOGOEND\n#BARLINEOFF\n22,\n#END\n");
+        let song = parse_min(
+            "BPM:120\nCOURSE:Oni\n#START\n#GOGOSTART\n11,#GOGOEND\n#BARLINEOFF\n22,\n#END\n",
+        );
         let course = song.courses.first().unwrap();
         assert_eq!(course.gogo_ranges.len(), 1);
         assert!(course.notes.iter().filter(|n| n.gogo).count() >= 2);
@@ -2356,15 +2653,23 @@ mod tests {
         // only the N clock. BRANCHEND arrives while #E is targeted, so the
         // clocks resync to E's cursor (Kotlin `if (branchTarget in 0..2)
         // branchTarget else maxByOrNull`), ignoring the delayed N clock.
-        let common_note = course.notes.iter().min_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap()).unwrap();
-        assert!((common_note.time_ms - 2000.0).abs() < 1e-6, "common note at {}", common_note.time_ms);
+        let common_note = course
+            .notes
+            .iter()
+            .min_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap())
+            .unwrap();
+        assert!(
+            (common_note.time_ms - 2000.0).abs() < 1e-6,
+            "common note at {}",
+            common_note.time_ms
+        );
         assert_eq!(course.segment_end_times.len(), 1);
         assert!((course.segment_end_times[0] - 2000.0).abs() < 1e-6);
     }
 
     #[test]
     fn balloon_counts_from_common_list() {
-        let song = parse_min("BPM:120\nCOURSE:Oni\nBALLOON:6,7\n#START\n7777,\n#END\n");
+        let song = parse_min("BPM:120\nCOURSE:Oni\nBALLOON:6,7\n#START\n7,8,7,8,7,8,7,8,\n#END\n");
         let course = song.courses.first().unwrap();
         let balloons: Vec<i32> = course
             .notes
@@ -2372,8 +2677,84 @@ mod tests {
             .filter(|n| n.kind.is_balloon())
             .map(|n| n.balloon_hits)
             .collect();
-        // Kotlin clamps the balloon index at the last list entry.
+        // OpenTaiko requires one explicit end chip before the next balloon;
+        // it clamps the balloon index at the last list entry.
         assert_eq!(balloons, vec![6, 7, 7, 7]);
+    }
+
+    #[test]
+    fn special_open_taiko_note_symbols_remain_distinct_for_rendering() {
+        let song = parse_min("BPM:120\nCOURSE:Oni\nBALLOON:3\n#START\nC,\nF,\nG,\n9,\n#END\n");
+        assert_eq!(
+            song.courses[0]
+                .notes
+                .iter()
+                .map(|note| note.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                NoteType::Mine,
+                NoteType::Adlib,
+                NoteType::Kadon,
+                NoteType::Kusudama,
+            ]
+        );
+    }
+
+    #[test]
+    fn note_symbol_map_matches_pinned_open_taiko() {
+        let known = [
+            ('1', NoteType::Don),
+            ('2', NoteType::Kat),
+            ('3', NoteType::DonBig),
+            ('4', NoteType::KatBig),
+            ('5', NoteType::Roll),
+            ('6', NoteType::RollBig),
+            ('7', NoteType::Balloon),
+            ('9', NoteType::Kusudama),
+            ('A', NoteType::DonHand),
+            ('B', NoteType::KatHand),
+            ('C', NoteType::Mine),
+            ('D', NoteType::FuseRoll),
+            ('F', NoteType::Adlib),
+            ('G', NoteType::Kadon),
+            ('H', NoteType::RollClap),
+            ('I', NoteType::RollKat),
+        ];
+        for (symbol, kind) in known {
+            assert_eq!(note_type_for(symbol), Some(kind), "symbol {symbol}");
+        }
+        for symbol in [
+            '0', '8', 'E', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W',
+            'X', 'Y', 'Z',
+        ] {
+            assert_eq!(note_type_for(symbol), None, "symbol {symbol}");
+        }
+    }
+
+    #[test]
+    fn unknown_opentaiko_symbols_are_timed_blanks_and_terminate_rolls() {
+        // Against the pinned OpenTaiko NotesManager map, only F is ADLIB;
+        // K/W/L are unknown symbols but still consume subdivisions and close a roll.
+        let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n5,\nLKW\n1,\n#END\n");
+        let notes = &song.courses[0].notes;
+        assert_eq!(
+            notes.iter().map(|note| note.kind).collect::<Vec<_>>(),
+            vec![NoteType::Roll, NoteType::Don]
+        );
+        assert!((notes[0].end_time_ms - 2_000.0).abs() < 1e-6);
+        assert!((notes[1].time_ms - 3_500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_zero_symbol_does_not_terminate_a_roll() {
+        let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n50,\n1,\n#END\n");
+        let notes = &song.courses[0].notes;
+        assert_eq!(
+            notes.iter().map(|note| note.kind).collect::<Vec<_>>(),
+            vec![NoteType::Roll, NoteType::Don]
+        );
+        assert!((notes[0].end_time_ms - 2_000.0).abs() < 1e-6);
+        assert_eq!(notes[1].time_ms, notes[0].end_time_ms);
     }
 
     #[test]
@@ -2386,22 +2767,61 @@ mod tests {
 
     #[test]
     fn roll_ends_at_terminator_and_next_note() {
-        // "555811": 6 chars × 333.33ms. Each '5' closes the previous roll at
-        // its own cursor (Kotlin implicit close); '8' closes the last one.
+        // "555811": repeated roll heads remain blank until the explicit 8.
         let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n555811,\n#END\n");
         let course = song.courses.first().unwrap();
-        let rolls: Vec<(f64, f64)> = course
+        let rolls: Vec<&TjaNote> = course
             .notes
             .iter()
             .filter(|n| n.kind == NoteType::Roll)
-            .map(|n| (n.time_ms, n.end_time_ms))
             .collect();
-        assert_eq!(rolls.len(), 3);
+        assert_eq!(rolls.len(), 1);
         let step = 2000.0 / 6.0;
-        for (i, &(t, e)) in rolls.iter().enumerate() {
-            assert!((t - step * i as f64).abs() < 1e-6, "roll {} start {}", i, t);
-            assert!((e - step * (i + 1) as f64).abs() < 1e-6, "roll {} end {}", i, e);
-        }
+        assert_eq!(rolls[0].time_ms, 0.0);
+        assert!((rolls[0].end_time_ms - step * 3.0).abs() < 1e-6);
+        let end = rolls[0].roll_end.expect("closed roll keeps end state");
+        assert_eq!(end.time_ms, rolls[0].end_time_ms);
+        assert_eq!(end.bpm, 120.0);
+        assert_eq!(end.scroll, 1.0);
+        assert_eq!(
+            course
+                .notes
+                .iter()
+                .filter(|note| note.kind == NoteType::Don)
+                .map(|note| note.time_ms)
+                .collect::<Vec<_>>(),
+            vec![step * 4.0, step * 5.0]
+        );
+    }
+
+    #[test]
+    fn roll_end_keeps_scroll_state_at_terminator() {
+        let song =
+            parse_min("BPM:120\nCOURSE:Oni\n#START\n5,\n#BPMCHANGE 240\n#SCROLL 2\n8,\n#END\n");
+        let roll = song.courses[0]
+            .notes
+            .iter()
+            .find(|note| note.kind == NoteType::Roll)
+            .unwrap();
+        let end = roll.roll_end.unwrap();
+        assert_eq!(end.time_ms, roll.end_time_ms);
+        assert_eq!(end.bpm, 240.0);
+        assert_eq!(end.scroll, 2.0);
+    }
+
+    #[test]
+    fn roll_end_inherits_head_sudden_offset() {
+        let song =
+            parse_min("BPM:120\nCOURSE:Oni\n#START\n#SUDDEN 1,0.2\n5,\n#SUDDEN 0,0\n8,\n#END\n");
+        let roll = song.courses[0]
+            .notes
+            .iter()
+            .find(|note| note.kind == NoteType::Roll)
+            .unwrap();
+        let end = roll.roll_end.unwrap();
+        assert_eq!(roll.sudden_move_ms, 200.0);
+        assert_eq!(end.sudden, roll.sudden);
+        assert_eq!(end.sudden_move_ms, roll.sudden_move_ms);
     }
 
     #[test]
@@ -2423,10 +2843,35 @@ mod tests {
 
     #[test]
     fn unknown_command_ignored_and_empty_course_fails() {
-        let err = parse_with("BPM:120\nCOURSE:Oni\n#UNKNOWNCMD 1\n", ParseOptions::new("x.tja"));
+        let err = parse_with(
+            "BPM:120\nCOURSE:Oni\n#UNKNOWNCMD 1\n",
+            ParseOptions::new("x.tja"),
+        );
         assert!(err.is_err());
         let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n#WHAT\n11,\n#END\n");
         assert_eq!(song.courses.len(), 1);
+        assert!(song.unsupported_commands.is_empty());
+    }
+
+    #[test]
+    fn recognized_but_unimplemented_opentaiko_effects_are_reported_with_line_numbers() {
+        let song = parse_min(
+            "BPM:120\nCOURSE:Oni\n#START\n#BGAON 0\n#CAMVMOVESTART 1,2,100\n1111,\n#END\n",
+        );
+        assert_eq!(song.courses[0].notes.len(), 4);
+        assert_eq!(
+            song.unsupported_commands,
+            vec![
+                crate::model::UnsupportedTjaCommand {
+                    command: "#BGAON".into(),
+                    line_no: 4,
+                },
+                crate::model::UnsupportedTjaCommand {
+                    command: "#CAMVMOVESTART".into(),
+                    line_no: 5,
+                },
+            ]
+        );
     }
 
     #[test]

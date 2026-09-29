@@ -28,7 +28,14 @@ pub struct SpscRing {
 // See the safety contract above: cursor monotonicity + disjoint ranges.
 unsafe impl Sync for SpscRing {}
 
-fn copy_ring(dst: &mut [f32], dst_frame: usize, src: &[f32], src_frame: usize, count: usize, channels: usize) {
+fn copy_ring(
+    dst: &mut [f32],
+    dst_frame: usize,
+    src: &[f32],
+    src_frame: usize,
+    count: usize,
+    channels: usize,
+) {
     if count == 0 {
         return;
     }

@@ -1,0 +1,10 @@
+TITLE:OpenTaiko Special Note Sprites
+BPM:120
+COURSE:Oni
+LEVEL:5
+BALLOON:3
+#START
+1234,
+#SCROLL 0.5
+GCF9,
+#END

@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 tja-core = { path = "../tja-core" }
+tja-library = { path = "../tja-library" }

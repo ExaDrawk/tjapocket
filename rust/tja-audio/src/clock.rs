@@ -63,6 +63,10 @@ impl AudioClock {
         self.frames_played
     }
 
+    pub fn written_frames(&self) -> u64 {
+        self.frames_written
+    }
+
     /// Buffered-but-not-yet-played frames (device latency in frames).
     pub fn buffered_frames(&self) -> u64 {
         self.frames_written.saturating_sub(self.frames_played)
@@ -78,6 +82,6 @@ mod tests {
         let mut clock = AudioClock::new(44100);
         clock.note_played(1000);
         clock.note_played(500); // stale callback must not rewind the head
-        assert!((clock.played_time() - 1000.0 as f64 / 44100.0).abs() < 1e-9);
+        assert!((clock.played_time() - 1000.0_f64 / 44100.0).abs() < 1e-9);
     }
 }

@@ -43,15 +43,24 @@ mod tests {
 
     #[test]
     fn mixer_places_se_at_request_offset() {
-        let bgm = DecodedAudio { samples: vec![0.0; 4800], channels: 2, sample_rate: 48000 };
-        let se = DecodedAudio { samples: vec![0.5, -0.5, 0.5, -0.5], channels: 2, sample_rate: 48000 };
+        let bgm = DecodedAudio {
+            samples: vec![0.0; 4800],
+            channels: 2,
+            sample_rate: 48000,
+        };
+        let se = DecodedAudio {
+            samples: vec![0.5, -0.5, 0.5, -0.5],
+            channels: 2,
+            sample_rate: 48000,
+        };
         let mut mixer = Mixer::new(bgm, 0.8);
-        mixer.play_se(se, 1.0, 240); // 240 frames = 2.5ms
+        mixer.play_se(se.into(), 1.0, 240); // 240 frames = 2.5ms
         let mut out = vec![0.0f32; 960]; // 480 stereo frames
         mixer.fill(&mut out);
         // SE starts exactly at frame 240 (sample 480): everything before stays BGM-only.
         assert_eq!(out[478], 0.0);
         assert!((out[480] - 0.5 * 1.0 * 0.5).abs() < 1e-6);
         assert!((out[483] - (-0.5) * 1.0 * 0.5).abs() < 1e-6);
+        assert_eq!(mixer.se_mixed_frames(), 2);
     }
 }

@@ -24,8 +24,7 @@ impl SkinConfig {
             return Err("SkinConfig #include depth exceeded".into());
         }
         let path = dir.join(name);
-        let bytes = std::fs::read(&path)
-            .map_err(|e| format!("skin {}: {e}", path.display()))?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("skin {}: {e}", path.display()))?;
         // Skin INIs are frequently Shift_JIS (Japanese comments/labels).
         let text = tja_core::decode(&bytes);
         for raw in text.lines() {
@@ -67,8 +66,14 @@ impl SkinConfig {
         match self.get(key) {
             Some(v) => {
                 let parts: Vec<&str> = v.split(',').collect();
-                let a = parts.first().and_then(|s| s.trim().parse().ok()).unwrap_or(default.0);
-                let b = parts.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(a);
+                let a = parts
+                    .first()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(default.0);
+                let b = parts
+                    .get(1)
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(a);
                 (a, b)
             }
             None => default,
@@ -103,8 +108,14 @@ impl SkinConfig {
         match self.get("Resolution") {
             Some(v) => {
                 let parts: Vec<&str> = v.split(',').collect();
-                let w = parts.first().and_then(|s| s.trim().parse().ok()).unwrap_or(1920.0);
-                let h = parts.get(1).and_then(|s| s.trim().parse().ok()).unwrap_or(1080.0);
+                let w = parts
+                    .first()
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(1920.0);
+                let h = parts
+                    .get(1)
+                    .and_then(|s| s.trim().parse().ok())
+                    .unwrap_or(1080.0);
                 (w, h)
             }
             None => (1920.0, 1080.0),
@@ -120,8 +131,16 @@ mod tests {
     fn parses_includes_comments_and_lists() {
         let dir = std::env::temp_dir().join(format!("tjaskin_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("SkinConfig.ini"), "; comment\nName=Test\nResolution=1920,1080\n#include Game.ini\n").unwrap();
-        std::fs::write(dir.join("Game.ini"), "Game_Notes_Size=195,195\nGame_Notes_Interval=960\n").unwrap();
+        std::fs::write(
+            dir.join("SkinConfig.ini"),
+            "; comment\nName=Test\nResolution=1920,1080\n#include Game.ini\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Game.ini"),
+            "Game_Notes_Size=195,195\nGame_Notes_Interval=960\n",
+        )
+        .unwrap();
 
         let config = SkinConfig::load(&dir).unwrap();
         assert_eq!(config.get("Name"), Some("Test"));

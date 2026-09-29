@@ -1,5 +1,5 @@
-//! Unified audio decoder entry: WAV (own decoder) + OGG/Vorbis, MP3 and FLAC
-//! via symphonia. Everything converts to interleaved f32 at the source rate —
+//! Unified audio decoder entry: WAV (own decoder) + OGG/Vorbis, MP3, FLAC and
+//! AAC/M4A via symphonia. Everything converts to interleaved f32 at the source rate —
 //! resampling is a later, measured addition (TJA audio is typically 44.1/48k,
 //! matching device output).
 
@@ -20,7 +20,10 @@ fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
-    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), MediaSourceStreamOptions::default());
+    let mss = MediaSourceStream::new(
+        Box::new(std::io::Cursor::new(bytes.to_vec())),
+        MediaSourceStreamOptions::default(),
+    );
     let hint = Hint::new();
     let probed = symphonia::default::get_probe().format(
         &hint,
@@ -85,7 +88,11 @@ fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
     if channels == 0 {
         channels = 2;
     }
-    Ok(DecodedAudio { samples, channels, sample_rate })
+    Ok(DecodedAudio {
+        samples,
+        channels,
+        sample_rate,
+    })
 }
 
 #[cfg(test)]
@@ -122,5 +129,34 @@ mod local_probe {
         let audio = decode_audio(&bytes).expect("real ogg decodes");
         assert!([32000, 44100, 48000].contains(&audio.sample_rate));
         assert!(audio.duration_secs() > 0.05);
+    }
+
+    fn decode_env_asset(name: &str) {
+        let Ok(path) = std::env::var(name) else {
+            println!("skip: {name} is not set");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap_or_else(|error| {
+            panic!("{name} {}: {error}", std::path::Path::new(&path).display())
+        });
+        let audio = decode_audio(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(audio.channels >= 1 && audio.channels <= 8);
+        assert!(audio.sample_rate >= 8_000 && audio.sample_rate <= 192_000);
+        assert!(audio.duration_secs() > 0.05);
+    }
+
+    #[test]
+    fn decodes_real_mp3_when_requested() {
+        decode_env_asset("TJA_AUDIO_PROBE_MP3");
+    }
+
+    #[test]
+    fn decodes_real_m4a_when_requested() {
+        decode_env_asset("TJA_AUDIO_PROBE_M4A");
+    }
+
+    #[test]
+    fn decodes_real_flac_when_requested() {
+        decode_env_asset("TJA_AUDIO_PROBE_FLAC");
     }
 }

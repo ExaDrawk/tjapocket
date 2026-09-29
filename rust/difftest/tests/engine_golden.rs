@@ -2,6 +2,8 @@
 //! shared input script over each engine fixture and compares against the
 //! Kotlin oracle goldens (`EngineDiffGoldenTest.kt`).
 
+#![allow(clippy::useless_vec)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +40,12 @@ fn rust_engine_matches_kotlin_goldens() {
     let root = repo_root();
     let engine_dir = root.join("rust/difftest/fixtures/engine");
     let goldens_dir = root.join("rust/difftest/goldens-engine");
-    let update = std::env::var("GOLDEN_UPDATE").ok().as_deref() == Some("1");
+    let opentaiko_goldens_dir = root.join("rust/difftest/goldens-opentaiko-engine");
+    // Source-audited overrides are kept separate from the historical Kotlin
+    // oracle so an intentional OpenTaiko correction never rewrites evidence.
+    let source_override = std::env::var("OPENTAIKO_ENGINE_GOLDEN_UPDATE").ok();
+    let update_kotlin_golden = std::env::var("GOLDEN_UPDATE").ok().as_deref() == Some("1");
+    let update = update_kotlin_golden || source_override.is_some();
 
     let inputs: Vec<(f64, bool)> = fs::read_to_string(engine_dir.join("inputs.txt"))
         .expect("inputs.txt")
@@ -61,9 +68,21 @@ fn rust_engine_matches_kotlin_goldens() {
         })
         .collect();
     chart_names.sort();
+    if let Some(target) = source_override.as_deref() {
+        assert!(
+            chart_names.iter().any(|name| name == target),
+            "unknown OpenTaiko engine fixture override: {target}"
+        );
+    }
 
     let mut compared = 0usize;
     for name in &chart_names {
+        if source_override
+            .as_deref()
+            .is_some_and(|target| target != name)
+        {
+            continue;
+        }
         let bytes = fs::read(engine_dir.join(name)).unwrap();
         let text = decode(&bytes);
         let song = parse_with(&text, tja_core::ParseOptions::new(name)).expect("fixture parses");
@@ -141,16 +160,34 @@ fn rust_engine_matches_kotlin_goldens() {
             );
         }
 
-        let golden = goldens_dir.join(format!("{name}.golden"));
-        if update {
-            fs::write(&golden, out.join("\n") + "\n").unwrap();
+        let source_golden = opentaiko_goldens_dir.join(format!("{name}.golden"));
+        if source_override.as_deref() == Some(name) {
+            fs::create_dir_all(&opentaiko_goldens_dir).unwrap();
+            fs::write(&source_golden, out.join("\n") + "\n").unwrap();
+            continue;
+        }
+        let golden = if source_golden.exists() {
+            source_golden
+        } else {
+            goldens_dir.join(format!("{name}.golden"))
+        };
+        if update_kotlin_golden {
+            fs::write(
+                goldens_dir.join(format!("{name}.golden")),
+                out.join("\n") + "\n",
+            )
+            .unwrap();
             continue;
         }
         let expected = fs::read_to_string(&golden)
             .unwrap_or_else(|_| panic!("missing engine golden for {name}"));
         let expected: Vec<&str> = expected.lines().filter(|l| !l.is_empty()).collect();
         if expected.len() != out.len() {
-            panic!("{name}: line count {} != golden {}", out.len(), expected.len());
+            panic!(
+                "{name}: line count {} != golden {}",
+                out.len(),
+                expected.len()
+            );
         }
         for (i, (got, want)) in out.iter().zip(&expected).enumerate() {
             assert_eq!(got, want, "{name} line {}", i + 1);

@@ -1,7 +1,9 @@
-//! Differential golden comparison against the Kotlin oracle
-//! (`ParserDiffGoldenTest.kt`). The Kotlin side owns the goldens: run it with
-//! `-Dgolden.update=true` to regenerate, then `cargo test -p difftest` to
-//! verify the Rust parser agrees line for line.
+//! Parser comparison against retained Kotlin goldens and source-verified
+//! OpenTaiko overrides. Set `GOLDEN_UPDATE=1` to regenerate; optionally set
+//! `GOLDEN_UPDATE_ONLY=<fixture>` and `GOLDEN_UPDATE_SOURCE=opentaiko` to
+//! update one OpenTaiko override without rewriting the Kotlin audit goldens.
+
+#![allow(clippy::useless_vec)]
 
 use std::collections::HashMap;
 use std::fs;
@@ -42,7 +44,9 @@ fn bool(value: bool) -> &'static str {
 }
 
 fn opt_i(value: Option<i32>) -> String {
-    value.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string())
+    value
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn opt_f(value: Option<f64>) -> String {
@@ -157,7 +161,9 @@ fn note_line(ci: usize, branch: i32, n: &tja_core::TjaNote, out: &mut Vec<String
         num(n.sudden_show_ms),
         num(n.sudden_move_ms),
         bool(n.gogo).to_string(),
-        n.fixed_senote.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string()),
+        n.fixed_senote
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "-".to_string()),
         bool(n.partner_note).to_string(),
         n.scroll_direction.to_string(),
         n.id.to_string(),
@@ -388,18 +394,25 @@ fn dump(text_content: &str, source_path: &str, external: &HashMap<String, String
 }
 
 #[test]
-fn rust_parser_matches_kotlin_goldens() {
+fn rust_parser_matches_audited_reference_goldens() {
     let root = repo_root();
     let fixtures_dir = root.join("rust/difftest/fixtures");
     let goldens_dir = root.join("rust/difftest/goldens");
+    let opentaiko_goldens_dir = root.join("rust/difftest/goldens-opentaiko");
     let update = std::env::var("GOLDEN_UPDATE").ok().as_deref() == Some("1");
+    let update_only = std::env::var("GOLDEN_UPDATE_ONLY").ok();
+    let update_opentaiko =
+        std::env::var("GOLDEN_UPDATE_SOURCE").ok().as_deref() == Some("opentaiko");
 
     let mut fixture_names: Vec<String> = fs::read_dir(&fixtures_dir)
         .expect("fixtures dir")
         .filter_map(|e| {
             let p = e.unwrap().path();
             if p.is_file() {
-                Some(p.file_name().unwrap().to_string_lossy().into_owned())
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                // This fixture is a short visual/result-screen probe, not a
+                // Kotlin-oracle chart fixture.
+                (name != "visual_clear.tja").then_some(name)
             } else {
                 None
             }
@@ -432,20 +445,43 @@ fn rust_parser_matches_kotlin_goldens() {
         let bytes = fs::read(fixtures_dir.join(name)).unwrap();
         let text = decode(&bytes);
         let lines = dump(&text, name, &external);
-        let golden = goldens_dir.join(format!("{name}.golden"));
-        if update {
+        let legacy_golden = goldens_dir.join(format!("{name}.golden"));
+        let opentaiko_golden = opentaiko_goldens_dir.join(format!("{name}.golden"));
+        if update
+            && update_only
+                .as_deref()
+                .is_none_or(|only| only == name.as_str())
+        {
+            let golden = if update_opentaiko {
+                fs::create_dir_all(&opentaiko_goldens_dir).unwrap();
+                opentaiko_golden.clone()
+            } else {
+                legacy_golden.clone()
+            };
             fs::write(&golden, lines.join("\n") + "\n").unwrap();
             continue;
         }
-        let expected = fs::read_to_string(&golden)
-            .unwrap_or_else(|_| panic!("missing golden for {name}; regenerate via gradle -Dgolden.update=true"));
+        // A checked-in OpenTaiko result overrides a known behavior where the
+        // historical Kotlin oracle differs from the pinned source.
+        let golden = if opentaiko_golden.is_file() {
+            opentaiko_golden
+        } else {
+            legacy_golden
+        };
+        let expected = fs::read_to_string(&golden).unwrap_or_else(|_| {
+            panic!("missing golden for {name}; regenerate via gradle -Dgolden.update=true")
+        });
         let expected: Vec<&str> = expected.lines().filter(|l| !l.is_empty()).collect();
         if lines.len() != expected.len() {
             // line-count mismatch: dump both sides to stderr before failing
             eprintln!("--- rust {} lines ---", lines.len());
-            for l in &lines { eprintln!("{l}"); }
+            for l in &lines {
+                eprintln!("{l}");
+            }
             eprintln!("--- golden {} lines ---", expected.len());
-            for l in &expected { eprintln!("{l}"); }
+            for l in &expected {
+                eprintln!("{l}");
+            }
             panic!("{name}: line count mismatch");
         }
         for (i, (got, want)) in lines.iter().zip(&expected).enumerate() {

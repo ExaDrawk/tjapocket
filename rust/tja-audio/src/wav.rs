@@ -13,6 +13,46 @@ pub struct DecodedAudio {
 }
 
 impl DecodedAudio {
+    /// Convert a decoded source to the output clock's sample rate before it
+    /// enters the realtime mixer.  TJA files commonly pair 44.1 kHz music
+    /// with 48 kHz hit sounds; treating those samples as if they had the
+    /// output rate changes both pitch and SE duration.
+    pub fn resampled_to(self, target_rate: u32) -> DecodedAudio {
+        if target_rate == 0 || self.sample_rate == 0 || target_rate == self.sample_rate {
+            return self;
+        }
+        let channels = self.channels.max(1) as usize;
+        let source_frames = self.samples.len() / channels;
+        if source_frames == 0 {
+            return DecodedAudio {
+                sample_rate: target_rate,
+                ..self
+            };
+        }
+        let target_frames =
+            ((source_frames as u64 * target_rate as u64) / self.sample_rate as u64).max(1) as usize;
+        let mut samples = vec![0.0f32; target_frames.saturating_mul(channels)];
+        let ratio = self.sample_rate as f64 / target_rate as f64;
+        for frame in 0..target_frames {
+            let source = (frame as f64 * ratio).min((source_frames - 1) as f64);
+            let left = source.floor() as usize;
+            let right = (left + 1).min(source_frames - 1);
+            let weight = (source - left as f64) as f32;
+            for channel in 0..channels {
+                let a = self.samples[left * channels + channel];
+                let b = self.samples[right * channels + channel];
+                samples[frame * channels + channel] = a + (b - a) * weight;
+            }
+        }
+        DecodedAudio {
+            samples,
+            channels: self.channels,
+            sample_rate: target_rate,
+        }
+    }
+}
+
+impl DecodedAudio {
     pub fn duration_secs(&self) -> f64 {
         if self.sample_rate == 0 || self.channels == 0 {
             0.0
@@ -80,7 +120,9 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
         pos = body_start + size + (size & 1); // chunks are word-aligned
     }
 
-    let Some(data) = data else { return err("no data chunk") };
+    let Some(data) = data else {
+        return err("no data chunk");
+    };
     if channels == 0 || sample_rate == 0 {
         return err("missing fmt chunk");
     }
@@ -96,7 +138,11 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
             .collect(),
         other => return Err(WavError(format!("unsupported format tag {other}"))),
     };
-    Ok(DecodedAudio { samples, channels, sample_rate })
+    Ok(DecodedAudio {
+        samples,
+        channels,
+        sample_rate,
+    })
 }
 
 #[cfg(test)]
@@ -115,8 +161,8 @@ mod tests {
         b.extend_from_slice(&fmt.to_le_bytes());
         b.extend_from_slice(&channels.to_le_bytes());
         b.extend_from_slice(&rate.to_le_bytes());
-        b.extend_from_slice(&((rate * channels as u32 * bits as u32 / 8) as u32).to_le_bytes());
-        b.extend_from_slice(&((channels * bits / 8) as u16).to_le_bytes());
+        b.extend_from_slice(&(rate * channels as u32 * bits as u32 / 8).to_le_bytes());
+        b.extend_from_slice(&(channels * bits / 8).to_le_bytes());
         b.extend_from_slice(&bits.to_le_bytes());
         b.extend_from_slice(b"data");
         b.extend_from_slice(&(data_size as u32).to_le_bytes());
@@ -181,7 +227,7 @@ pub(crate) mod tests_support {
         b.extend_from_slice(&1u16.to_le_bytes());
         b.extend_from_slice(&2u16.to_le_bytes());
         b.extend_from_slice(&44100u32.to_le_bytes());
-        b.extend_from_slice(&((44100u32 * 2 * 2)).to_le_bytes());
+        b.extend_from_slice(&(44100u32 * 2 * 2).to_le_bytes());
         b.extend_from_slice(&4u16.to_le_bytes());
         b.extend_from_slice(&16u16.to_le_bytes());
         b.extend_from_slice(b"data");

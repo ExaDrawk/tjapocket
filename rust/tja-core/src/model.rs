@@ -13,7 +13,7 @@ pub enum NoteType {
     /// A/B in OpenTaiko: partner big notes. Single-player treats them as big notes.
     DonHand,
     KatHand,
-    /// G in OpenTaiko: a normal-sized note accepted by either drum side.
+    /// G in OpenTaiko: a normal-sized swap note, completed by opposite Don/Ka sides within the default 50 ms wait.
     Kadon,
     Roll,
     RollBig,
@@ -56,7 +56,10 @@ impl NoteType {
     }
 
     pub fn is_balloon(self) -> bool {
-        matches!(self, NoteType::Balloon | NoteType::Kusudama | NoteType::FuseRoll)
+        matches!(
+            self,
+            NoteType::Balloon | NoteType::Kusudama | NoteType::FuseRoll
+        )
     }
 }
 
@@ -164,11 +167,20 @@ impl CourseId {
         let v = raw.trim();
         if let Ok(idx) = v.parse::<i32>() {
             return if idx <= 4 {
-                CourseId { index: idx, label: String::new() }
+                CourseId {
+                    index: idx,
+                    label: String::new(),
+                }
             } else if idx == 5 {
-                CourseId { index: 5, label: "Dan".to_string() }
+                CourseId {
+                    index: 5,
+                    label: "Dan".to_string(),
+                }
             } else {
-                CourseId { index: 6, label: "Tower".to_string() }
+                CourseId {
+                    index: 6,
+                    label: "Tower".to_string(),
+                }
             };
         }
         let i = match v.to_ascii_lowercase().as_str() {
@@ -182,16 +194,28 @@ impl CourseId {
             _ => 3,
         };
         match i {
-            5 => CourseId { index: 5, label: "Dan".to_string() },
-            6 => CourseId { index: 6, label: "Tower".to_string() },
-            _ => CourseId { index: i, label: String::new() },
+            5 => CourseId {
+                index: 5,
+                label: "Dan".to_string(),
+            },
+            6 => CourseId {
+                index: 6,
+                label: "Tower".to_string(),
+            },
+            _ => CourseId {
+                index: i,
+                label: String::new(),
+            },
         }
     }
 }
 
 impl Default for CourseId {
     fn default() -> Self {
-        CourseId { index: 3, label: String::new() }
+        CourseId {
+            index: 3,
+            label: String::new(),
+        }
     }
 }
 
@@ -386,6 +410,8 @@ pub struct TjaNote {
     pub partner_note: bool,
     /// OpenTaiko #DIRECTION value (0..7); 0 keeps the normal leftward lane.
     pub scroll_direction: i32,
+    /// Scroll state at the roll-end chip for rendering the body/tail.
+    pub roll_end: Option<TjaRollEnd>,
     /// Stable identity; unlike (time,type), it remains unique for repeated notes.
     pub id: u32,
 }
@@ -413,6 +439,7 @@ impl TjaNote {
             fixed_senote: None,
             partner_note: false,
             scroll_direction: 0,
+            roll_end: None,
             id: 0,
         }
     }
@@ -426,11 +453,27 @@ impl TjaNote {
     }
 }
 
+/// End-chip scroll state retained for OpenTaiko's continuous roll body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TjaRollEnd {
+    pub time_ms: f64,
+    pub bpm: f64,
+    pub scroll: f32,
+    pub scroll_y: f32,
+    pub scroll_mode: ScrollMode,
+    pub scroll_position: f64,
+    pub sudden: bool,
+    pub sudden_move_ms: f64,
+    pub scroll_direction: i32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TjaBar {
     pub time_ms: f64,
     pub visible: bool,
     pub branch: i32,
+    /// Branch section owning this measure, or -1 for common-path bars.
+    pub segment_index: i32,
     pub scroll_position: f64,
     pub scroll_mode: ScrollMode,
     pub scroll: f32,
@@ -443,6 +486,7 @@ impl TjaBar {
             time_ms,
             visible,
             branch: -1,
+            segment_index: -1,
             scroll_position: 0.0,
             scroll_mode: ScrollMode::Normal,
             scroll: 1.0,
@@ -589,13 +633,20 @@ impl TjaCourse {
                     .copied()
                     .filter(|p| p.branch < 0 || p.branch == branch as i32),
             );
-            out.sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+            out.sort_by(|a, b| {
+                a.time_ms
+                    .partial_cmp(&b.time_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
         }
         self.common_scroll_points.clear();
         self.common_scroll_points
             .extend(self.scroll_points.iter().copied().filter(|p| p.branch < 0));
-        self.common_scroll_points
-            .sort_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap_or(std::cmp::Ordering::Equal));
+        self.common_scroll_points.sort_by(|a, b| {
+            a.time_ms
+                .partial_cmp(&b.time_ms)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
     }
 
     pub fn total_notes(&self) -> usize {
@@ -632,29 +683,26 @@ impl TjaCourse {
             return time_ms * self.bpm / 15000.0;
         }
 
-        let mut low = 0usize;
-        let mut high = points.len().wrapping_sub(1);
-        while low <= high {
-            let middle = (low + high) >> 1;
-            if points[middle].time_ms <= time_ms {
-                low = middle + 1;
-            } else {
-                high = middle.wrapping_sub(1);
-            }
-        }
-        if high == usize::MAX {
+        // `partition_point` returns the first sample after the requested
+        // time without the unsigned-underflow trap of a hand-rolled binary
+        // search when the playhead is still in lead-in (time < first sample).
+        let after_index = points.partition_point(|point| point.time_ms <= time_ms);
+        if after_index == 0 {
             let first = &points[0];
             return first.scroll_position + (time_ms - first.time_ms) * first.bpm / 15000.0;
         }
-        let before = &points[high];
-        let after = match points.get(high + 1) {
+        let before = &points[after_index - 1];
+        let after = match points.get(after_index) {
             Some(a) => a,
-            None => return before.scroll_position + (time_ms - before.time_ms) * before.bpm / 15000.0,
+            None => {
+                return before.scroll_position + (time_ms - before.time_ms) * before.bpm / 15000.0
+            }
         };
         if after.time_ms <= before.time_ms {
             return after.scroll_position;
         }
-        let fraction = ((time_ms - before.time_ms) / (after.time_ms - before.time_ms)).clamp(0.0, 1.0);
+        let fraction =
+            ((time_ms - before.time_ms) / (after.time_ms - before.time_ms)).clamp(0.0, 1.0);
         before.scroll_position + (after.scroll_position - before.scroll_position) * fraction
     }
 }
@@ -664,6 +712,7 @@ impl TjaCourse {
 pub struct TjaSong {
     pub title: String,
     pub subtitle: String,
+    pub maker: String,
     pub bpm: f64,
     pub wave: Option<String>,
     pub offset_ms: f64,
@@ -681,6 +730,14 @@ pub struct TjaSong {
     pub localized_titles: Vec<(String, String)>,
     /// Localized SUBTITLE headers preserved for the active locale.
     pub localized_subtitles: Vec<(String, String)>,
+    /// OpenTaiko-recognized chart commands whose effects are not implemented.
+    pub unsupported_commands: Vec<UnsupportedTjaCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedTjaCommand {
+    pub command: String,
+    pub line_no: usize,
 }
 
 impl TjaSong {
@@ -688,6 +745,7 @@ impl TjaSong {
         TjaSong {
             title: String::new(),
             subtitle: String::new(),
+            maker: String::new(),
             bpm: 120.0,
             wave: None,
             offset_ms: 0.0,
@@ -700,6 +758,7 @@ impl TjaSong {
             head_scroll: 1.0,
             localized_titles: Vec::new(),
             localized_subtitles: Vec::new(),
+            unsupported_commands: Vec::new(),
         }
     }
 }
@@ -739,13 +798,49 @@ mod tests {
 
     #[test]
     fn course_id_parse_matches_kotlin_oracle() {
-        assert_eq!(CourseId::parse("3"), CourseId { index: 3, label: String::new() });
-        assert_eq!(CourseId::parse("5"), CourseId { index: 5, label: "Dan".into() });
-        assert_eq!(CourseId::parse("99"), CourseId { index: 6, label: "Tower".into() });
-        assert_eq!(CourseId::parse("Oni"), CourseId { index: 3, label: String::new() });
-        assert_eq!(CourseId::parse("Edit"), CourseId { index: 4, label: String::new() });
+        assert_eq!(
+            CourseId::parse("3"),
+            CourseId {
+                index: 3,
+                label: String::new()
+            }
+        );
+        assert_eq!(
+            CourseId::parse("5"),
+            CourseId {
+                index: 5,
+                label: "Dan".into()
+            }
+        );
+        assert_eq!(
+            CourseId::parse("99"),
+            CourseId {
+                index: 6,
+                label: "Tower".into()
+            }
+        );
+        assert_eq!(
+            CourseId::parse("Oni"),
+            CourseId {
+                index: 3,
+                label: String::new()
+            }
+        );
+        assert_eq!(
+            CourseId::parse("Edit"),
+            CourseId {
+                index: 4,
+                label: String::new()
+            }
+        );
         // Unknown strings fall through to Oni like the Kotlin oracle.
-        assert_eq!(CourseId::parse("whatever"), CourseId { index: 3, label: String::new() });
+        assert_eq!(
+            CourseId::parse("whatever"),
+            CourseId {
+                index: 3,
+                label: String::new()
+            }
+        );
         assert!(CourseId::parse("5").is_dan());
         assert!(CourseId::parse("Tower").is_tower());
     }
@@ -776,15 +871,27 @@ mod tests {
 
     #[test]
     fn musical_position_falls_back_to_bpm_interpolation() {
-        let mut course = TjaCourse::default();
-        course.bpm = 120.0;
+        let mut course = TjaCourse {
+            bpm: 120.0,
+            ..TjaCourse::default()
+        };
         course.init_derived();
         // Empty clock: time * bpm / 15000 like the Kotlin oracle.
         assert_eq!(course.musical_position_at(15000.0, 0), 120.0);
 
         course.scroll_points = vec![
-            TjaScrollPoint { time_ms: 0.0, scroll_position: 0.0, bpm: 120.0, branch: -1 },
-            TjaScrollPoint { time_ms: 1000.0, scroll_position: 8.0, bpm: 120.0, branch: -1 },
+            TjaScrollPoint {
+                time_ms: 0.0,
+                scroll_position: 0.0,
+                bpm: 120.0,
+                branch: -1,
+            },
+            TjaScrollPoint {
+                time_ms: 1000.0,
+                scroll_position: 8.0,
+                bpm: 120.0,
+                branch: -1,
+            },
         ];
         course.init_derived();
         assert_eq!(course.musical_position_at(500.0, 0), 4.0);

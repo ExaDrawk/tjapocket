@@ -2,10 +2,11 @@
 //! decode/mix thread; the realtime callback only drains the ring.
 
 use crate::wav::DecodedAudio;
+use std::sync::Arc;
 
 /// One shots-style sound effect scheduled relative to the BGM playhead.
 pub struct SeVoice {
-    audio: DecodedAudio,
+    audio: Arc<DecodedAudio>,
     /// Volume multiplier (SEVOL × per-sound gain).
     gain: f32,
     /// First frame of playback, in BGM frames from the current fill position.
@@ -17,12 +18,21 @@ pub struct Mixer {
     bgm_gain: f32,
     bgm_frame: u64,
     voices: Vec<SeVoice>,
+    se_mixed_frames: u64,
 }
 
 impl Mixer {
     /// `bgm_gain` already folds SONGVOL × the user's music volume (0..=1).
     pub fn new(bgm: DecodedAudio, bgm_gain: f32) -> Mixer {
-        Mixer { bgm, bgm_gain, bgm_frame: 0, voices: Vec::new() }
+        Mixer {
+            bgm,
+            bgm_gain,
+            bgm_frame: 0,
+            // Keep hit scheduling allocation-free through the bounded voice
+            // budget, including dense drum rolls.
+            voices: Vec::with_capacity(32),
+            se_mixed_frames: 0,
+        }
     }
 
     pub fn bgm_frame(&self) -> u64 {
@@ -37,6 +47,12 @@ impl Mixer {
         }
     }
 
+    /// Number of stereo frames contributed by one-shot voices. This is a
+    /// low-cost diagnostic counter used to prove device-side PCM mixing.
+    pub fn se_mixed_frames(&self) -> u64 {
+        self.se_mixed_frames
+    }
+
     pub fn seek_frame(&mut self, frame: u64) {
         self.bgm_frame = frame;
         self.voices.clear();
@@ -44,8 +60,12 @@ impl Mixer {
 
     /// Schedule a hit sound. `offset_frames` counts from the NEXT fill call's
     /// first frame, so a callback hit sound never waits a whole buffer.
-    pub fn play_se(&mut self, audio: DecodedAudio, gain: f32, offset_frames: u64) {
-        self.voices.push(SeVoice { audio, gain, start_frame: self.bgm_frame + offset_frames });
+    pub fn play_se(&mut self, audio: Arc<DecodedAudio>, gain: f32, offset_frames: u64) {
+        self.voices.push(SeVoice {
+            audio,
+            gain,
+            start_frame: self.bgm_frame + offset_frames,
+        });
         // keep the voice budget bounded; oldest one-shots drop first
         if self.voices.len() > 32 {
             self.voices.remove(0);
@@ -79,14 +99,14 @@ impl Mixer {
         }
 
         // SE voices.
-        let mut done = Vec::new();
-        for (vi, voice) in self.voices.iter_mut().enumerate() {
+        for voice in &mut self.voices {
             let total_frames = voice.audio.samples.len() / voice.audio.channels.max(1) as usize;
             let begin = voice.start_frame.saturating_sub(fill_start) as usize;
             if begin >= frame_count {
                 continue;
             }
             let count = (frame_count - begin).min(total_frames);
+            self.se_mixed_frames = self.se_mixed_frames.saturating_add(count as u64);
             let src_ch = voice.audio.channels.max(1) as usize;
             for f in 0..count {
                 let base = f * src_ch;
@@ -98,13 +118,13 @@ impl Mixer {
                 out[(begin + f) * 2] += sl * voice.gain * 0.5;
                 out[(begin + f) * 2 + 1] += sr * voice.gain * 0.5;
             }
-            if begin + count >= total_frames {
-                done.push(vi);
-            }
         }
-        for vi in done.into_iter().rev() {
-            self.voices.remove(vi);
-        }
+        // Retain in place: this does not allocate on the mixer hot path.
+        let next_frame = self.bgm_frame;
+        self.voices.retain(|voice| {
+            let total_frames = voice.audio.samples.len() / voice.audio.channels.max(1) as usize;
+            voice.start_frame.saturating_add(total_frames as u64) > next_frame
+        });
         bgm_frames
     }
 }
@@ -116,7 +136,11 @@ mod tests {
 
     #[test]
     fn bgm_advances_and_ends() {
-        let bgm = DecodedAudio { samples: vec![0.25; 1000], channels: 2, sample_rate: 48000 };
+        let bgm = DecodedAudio {
+            samples: vec![0.25; 1000],
+            channels: 2,
+            sample_rate: 48000,
+        };
         let mut mixer = Mixer::new(bgm, 1.0);
         let mut out = vec![0.0f32; 800];
         assert_eq!(mixer.fill(&mut out), 400);
@@ -129,13 +153,32 @@ mod tests {
 
     #[test]
     fn seek_drops_pending_voices() {
-        let bgm = DecodedAudio { samples: vec![0.0; 1000], channels: 1, sample_rate: 48000 };
-        let se = DecodedAudio { samples: vec![1.0; 100], channels: 1, sample_rate: 48000 };
+        let bgm = DecodedAudio {
+            samples: vec![0.0; 1000],
+            channels: 1,
+            sample_rate: 48000,
+        };
+        let se = DecodedAudio {
+            samples: vec![1.0; 100],
+            channels: 1,
+            sample_rate: 48000,
+        };
         let mut mixer = Mixer::new(bgm, 1.0);
-        mixer.play_se(se, 1.0, 0);
+        mixer.play_se(Arc::new(se), 1.0, 0);
         mixer.seek_frame(10);
         let mut out = vec![0.0f32; 4];
         mixer.fill(&mut out);
         assert_eq!(mixer.bgm_frame(), 12);
+    }
+
+    #[test]
+    fn hit_voice_budget_is_reserved_before_playback() {
+        let bgm = DecodedAudio {
+            samples: vec![0.0; 1000],
+            channels: 1,
+            sample_rate: 48000,
+        };
+        let mixer = Mixer::new(bgm, 1.0);
+        assert_eq!(mixer.voices.capacity(), 32);
     }
 }

@@ -192,7 +192,11 @@ fn parse_vtt(text: &str) -> Vec<TjaLyric> {
             if e >= s {
                 let value = clean_text(body.join(" ").trim());
                 if !value.is_empty() {
-                    cues.push(VttCue { start_ms: s, end_ms: e, text: value });
+                    cues.push(VttCue {
+                        start_ms: s,
+                        end_ms: e,
+                        text: value,
+                    });
                 }
             }
         }
@@ -308,7 +312,8 @@ mod tests {
 
     #[test]
     fn lrc_timestamps_and_cleanup() {
-        let events = parse_lyric_file("song.lrc", "[00:01.5]<i>A &amp; B</i>\n[01:00]second").unwrap();
+        let events =
+            parse_lyric_file("song.lrc", "[00:01.5]<i>A &amp; B</i>\n[01:00]second").unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].time_ms, 1500.0);
         assert_eq!(events[0].text, "A & B");

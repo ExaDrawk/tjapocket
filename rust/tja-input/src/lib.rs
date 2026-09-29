@@ -1,4 +1,3 @@
-// placeholder: implementation lands with its phase in docs/PLAN.md
 //! Platform-neutral, timestamped input events.
 //!
 //! Android/iOS shells translate their native event timestamps into
@@ -86,7 +85,11 @@ impl AudioTimeline {
         if sample_rate == 0 {
             return Err(TimelineError::InvalidSampleRate);
         }
-        Ok(Self { input_anchor, audio_anchor_frame, sample_rate })
+        Ok(Self {
+            input_anchor,
+            audio_anchor_frame,
+            sample_rate,
+        })
     }
 
     pub const fn sample_rate(self) -> u32 {
@@ -159,10 +162,13 @@ mod tests {
     fn audio_timeline_maps_input_time_to_nearest_frame() {
         let timeline = AudioTimeline::new(Timestamp::from_millis(1_000), 48_000, 48_000).unwrap();
         assert_eq!(timeline.frame_at(Timestamp::from_millis(1_010)), 48_480);
-        assert_eq!(timeline.frame_for(InputEvent::new(
-            InputKind::KaLeft,
-            Timestamp::from_millis(990),
-        )), 47_520);
+        assert_eq!(
+            timeline.frame_for(InputEvent::new(
+                InputKind::KaLeft,
+                Timestamp::from_millis(990),
+            )),
+            47_520
+        );
     }
 
     #[test]
@@ -176,9 +182,18 @@ mod tests {
     #[test]
     fn queue_orders_late_events_without_using_arrival_order() {
         let mut queue = InputQueue::default();
-        queue.push(InputEvent::new(InputKind::DonLeft, Timestamp::from_millis(30)));
-        queue.push(InputEvent::new(InputKind::KaRight, Timestamp::from_millis(10)));
-        queue.push(InputEvent::new(InputKind::DonRight, Timestamp::from_millis(20)));
+        queue.push(InputEvent::new(
+            InputKind::DonLeft,
+            Timestamp::from_millis(30),
+        ));
+        queue.push(InputEvent::new(
+            InputKind::KaRight,
+            Timestamp::from_millis(10),
+        ));
+        queue.push(InputEvent::new(
+            InputKind::DonRight,
+            Timestamp::from_millis(20),
+        ));
 
         let ready = queue.drain_through(Timestamp::from_millis(20));
         assert_eq!(ready.len(), 2);
