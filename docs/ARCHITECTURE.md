@@ -1,40 +1,42 @@
 # アーキテクチャ
 
-最終更新: 2026-09-20
+最終更新: 2026-09-25
 
-## 現行 Kotlin 版（回帰 oracle・リリース正本）
-
-```text
-app/
-├─ audio/  AudioEngine（MediaPlayer+SE バス）, AudioPreparation
-├─ core/   TjaParser / TjaModel / TjaLyricFileParser / GameEngine（決定論的状態機械）/ Replay
-├─ data/   SongLibrary / ScoreStore / Prefs / GenreIni
-├─ skin/   OpenTaikoSkin / OpenTaikoSkinConfig / OpenTaikoSkinStore / OpenTaikoImageDecoder
-└─ ui/     GameView / SongSelectView / ResultView / SkinFonts / GogoLaneAnimation / UiTheme
-MainActivity.kt
-```
-
-- `GameEngine` は仮想時計の `update(timeMs)` で判定・分岐・スコア・ゲージ・ロールを進める決定論的状態機械。描画は観測のみ。
-- 時計は audio 出力遅延補正込みで MediaPlayer を基準にする（Kotlin 版の既知限界）。
-
-## 目標 Rust 版
+## 現行 Rust 正本
 
 ```text
 rust/
-├─ tja-core      TJA parser / chart model / deterministic simulation（platform API 不含）
-├─ tja-skin      SkinConfig.ini / #include / directory 規約 / Lua bridge
-├─ tja-render    wgpu sprite renderer / glyph cache / layer model / 1920x1080 logical canvas
-├─ tja-audio     decode thread + PCM ring buffer + realtime mixer / audio master clock
-├─ tja-input     timestamped Don/Ka/Decide/Back/Pause/Option 抽象
-├─ tja-library   曲探索 / metadata index / search / ZIP import / encoding
-└─ tja-app       画面遷移・シーン統合（song select / gameplay / result）
+├─ tja-core      TJA parser / chart model / deterministic game simulation
+├─ tja-skin      SkinConfig.ini / #include / texture / Lua bridge
+├─ tja-render    1920x1080 logical canvas / sprite rasterizer / draw order
+├─ tja-audio     decode thread / PCM ring / realtime mixer / audio master clock
+├─ tja-input     timestamped Don/Ka/Decide/Back/Pause input model
+├─ tja-library   song metadata / chart and audio resolution
+├─ tja-app       select / gameplay / result session and JNI entry points
+└─ difftest      OpenTaiko compatibility fixtures, goldens, and audio gates
 ```
 
-- ゲーム時計 = 実送出 PCM frame ÷ sample rate。壁時計 master / MediaPlayer 追従は廃止。
-- engine.update(audio_time) + engine.input(timestamped_event)。同一 chart・同一入力 → 同一結果。
-- 描画は OpenTaiko の draw order を layer model として固定（推測の関数呼び出し順にしない）。
-- Android: 最小 Kotlin shell（lifecycle/SAF/surface）。iOS: 最小 Swift shell（API 設計段階から想定）。
+- `tja-core` owns chart timing, note state, judgement, score, gauge, rolls, and result data.
+- `tja-audio` owns decoded BGM/SE output and the clock used by gameplay and effects. The wall clock is not the gameplay master.
+- `tja-render` and `tja-skin` own the OpenTaiko draw order, logical coordinates, texture cells, and bundled SimpleStyle assets.
+- `tja-app` combines the sessions and exposes the Android JNI surface. The supplied charts and audio fixtures are tested in `difftest`.
 
-## 移行方針
+## Android shell
 
-Kotlin 版を oracle に、同一 fixture・同一端末で差分を測って Rust 版を育てる。cutover 条件は `docs/RUST_OPENTAIKO_REWRITE_PLAN.md`。既存ユーザーデータ（score/history/settings）は cutover 時に migration で維持する。
+```text
+app/src/main/java/com/drawk/tjapocket/native/
+├─ NativeSelectActivity.kt       MAIN/LAUNCHER entry point
+├─ NativeDifficultyActivity.kt   difficulty selection shell
+├─ NativeGameActivity.kt         gameplay/result shell and touch forwarding
+├─ NativeBridge.kt               Rust JNI declarations
+├─ NativeSkin.kt                 bundled skin asset access
+└─ NativeWindow.kt               surface/window configuration
+```
+
+The Kotlin layer is deliberately limited to lifecycle, surface, file access, touch forwarding, and JNI calls. Chart decoding, game state, rendering, audio decoding, and result state live in Rust. The former Kotlin `MainActivity`, Canvas UI, parser, engine, skin, audio, and data runtime were removed on 2026-09-22, so they cannot win launcher resolution or become a second implementation.
+
+For the supported Normal Up/Down gameplay scripts, Rust probes the background Lua draw stream and exports the actual skin-relative texture paths. Android preloads them and draws supported sprite transforms/blends from dynamic command slots in `BackgroundBitmapView` on display callbacks. Dynamic background positions use the audio-clock anchor; unsupported Lua operations keep the CPU renderer. This is not yet proof of device smoothness or full OpenTaiko pixel parity.
+
+## Scope and boundaries
+
+The current vertical slice is song select → gameplay → result. Dan, Tower, 2P/3P/4P/5P, practice, and iOS remain outside this cutover. OpenTaiko pixel identity and human auditory comparison are separate acceptance gates even when host tests pass.
