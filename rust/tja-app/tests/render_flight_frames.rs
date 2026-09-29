@@ -5,6 +5,7 @@ use tja_library::score_store::ScoreStore;
 fn write_bmp(path: &Path, pixels: &[u32], width: usize, height: usize) {
     let row_pad = (4 - (width * 3) % 4) % 4;
     let data_size = (width * 3 + row_pad) * height;
+    #[allow(clippy::same_item_push)]
     let mut bmp = Vec::with_capacity(54 + data_size);
     bmp.extend_from_slice(b"BM");
     bmp.extend_from_slice(&(54 + data_size as u32).to_le_bytes());
