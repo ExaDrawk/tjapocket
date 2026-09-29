@@ -26,9 +26,7 @@ fn write_bmp(path: &Path, pixels: &[u32], width: usize, height: usize) {
             bmp.push(((pixel >> 8) & 0xFF) as u8);
             bmp.push(((pixel >> 16) & 0xFF) as u8);
         }
-        for _ in 0..row_pad {
-            bmp.push(0);
-        }
+        bmp.extend(std::iter::repeat_n(0u8, row_pad));
     }
     let _ = std::fs::write(path, bmp);
 }
