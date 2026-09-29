@@ -2,20 +2,73 @@
 //! `#include`, resolution handling, texture decoding, and per-note sprite
 //! cell math matching OpenTaiko's NotesManager (reference commit `56904e4`).
 
+mod backdrop;
 pub mod config;
+pub mod difficulty;
+pub mod fonts;
+pub mod lua;
+mod nameplate;
+mod numbers;
 pub mod result;
 pub mod select;
+pub mod song_loading;
 pub mod texture;
 
+use std::collections::HashMap;
+use std::time::Instant;
 use tja_core::NoteType;
-use tja_render::{Frame, Texture};
+use tja_render::font::GlyphFont;
+use tja_render::{decimal_digits, draw_decimal, BlendMode, Frame, Texture};
+
+use crate::lua::{LuaDrawCommand, LuaScript, LuaScriptError, ResolvedLuaDraw};
+use crate::nameplate::NameplateSkin;
 
 pub use config::SkinConfig;
+pub use difficulty::{DifficultyBar, DifficultySkin};
+pub use fonts::SkinFonts;
 pub use result::ResultSkin;
-pub use select::{genre_index, SelectSkin, SongBar};
+pub use select::{
+    genre_index, SelectAnimation, SelectSkin, SongBar, SongBarKind, SongBarOpen, SongScroll,
+    CUSTOM_CHARTS_BACKGROUND_COLOR, CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
+};
 pub use texture::{decode_png, from_file, LoadError};
 
+fn genre_panel_color(genre: &str) -> u32 {
+    match genre.trim() {
+        "アニメ" | "Anime" => 0xFFFF_A0FF,
+        "クラシック" | "Classical" => 0xFFEC_B414,
+        "バラエティ" | "Variety" => 0xFF30_E458,
+        "どうよう" | "キッズ" | "Children & Folk" => 0xFFFE_C010,
+        "ボーカロイド" | "VOCALOID" | "Vocaloid" => 0xFFC0_C8E0,
+        "ゲームミュージック" | "ゲームバラエティ" | "Game Music" => 0xFFC0_82F0,
+        "J-POP" | "POP" | "ポップス" => 0xFF40_C8E0,
+        "ナムコオリジナル" => 0xFFFF_461C,
+        "OpenTaikoオリジナル" | "OpenTaiko Original" => 0xFFF8_E828,
+        "太鼓タワー" | "Taiko Towers" => 0xFFFE_C010,
+        "段位道場" => 0xFF2A_78A0,
+        _ => 0xFFE8_609C,
+    }
+}
+
 impl GameSkin {
+    /// Notes.png frame selection from CStage演奏ドラム画面.GetPxFaceTextureOffset.
+    /// `musical_phase` is the current chart sixteenth-note index; the milestone
+    /// age is measured from the 50- or 300-combo trigger.
+    pub fn note_animation_row(
+        &self,
+        combo: u32,
+        musical_phase: i64,
+        milestone_elapsed_ms: Option<f64>,
+    ) -> usize {
+        note_animation_row(
+            self.notes_animated,
+            self.notes.height / self.notes_cell_h.max(1) as usize,
+            combo,
+            musical_phase,
+            milestone_elapsed_ms,
+        )
+    }
+
     /// Draw the judge popup row (0=良, 1=可, 2=不可) with OpenTaiko's
     /// 410ms slide + fade timing. Judge.png is five rows of judge text
     /// images (CActImplJudgeText), not a persistent gameplay frame.
@@ -28,30 +81,9 @@ impl GameSkin {
         gs: f32,
         elapsed_ms: f32,
     ) {
-        let Some(tex) = &self.judge else { return };
-        let rows = 5usize;
-        let ch = tex.height / rows;
-        if ch == 0 || row >= rows {
-            return;
-        }
-        let (move_value, opacity) = judge_animation_values(elapsed_ms);
-        if opacity == 0.0 {
-            return;
-        }
-        let dx = (x + move_value * self.judge_move.0) * gs;
-        let dy = (y + move_value * self.judge_move.1) * gs;
-        tex.blit_with_opacity(
-            frame,
-            0,
-            row * ch,
-            tex.width,
-            ch,
-            dx,
-            dy,
-            tex.width as f32 * gs,
-            ch as f32 * gs,
-            opacity,
-        );
+        self.visit_judge_popup_sprites(row, x, y, gs, elapsed_ms, |command| {
+            self.draw_gameplay_sprite(frame, command)
+        });
     }
 
     /// Draw a normal SENote row above the note top-left (x, y).
@@ -70,7 +102,9 @@ impl GameSkin {
         y: f32,
         gs: f32,
     ) {
-        let Some((sheet, row)) = senote_source(kind, fixed_row) else { return };
+        let Some((sheet, row)) = self.senote_sprite_for_note(kind, fixed_row) else {
+            return;
+        };
         let texture = match sheet {
             SenoteSheet::Main => self.senotes.as_ref(),
             SenoteSheet::Extension => self.senotes_extension.as_ref(),
@@ -78,6 +112,825 @@ impl GameSkin {
         if let Some(texture) = texture {
             draw_senote_texture(frame, texture, row, self.senote_cell, x, y, gs);
         }
+    }
+
+    /// Source sheet and row for the exact SENote sprite used by the software
+    /// renderer; Android's hardware Canvas uses the same selection contract.
+    pub fn senote_sprite_for_note(
+        &self,
+        kind: NoteType,
+        fixed_row: Option<i32>,
+    ) -> Option<(SenoteSheet, usize)> {
+        let (sheet, row) = senote_source(kind, fixed_row)?;
+        let texture = match sheet {
+            SenoteSheet::Main => self.senotes.as_ref(),
+            SenoteSheet::Extension => self.senotes_extension.as_ref(),
+        }?;
+        let (cell_w, cell_h) = (self.senote_cell.0 as usize, self.senote_cell.1 as usize);
+        let top = row.checked_mul(cell_h)?;
+        (cell_w > 0 && cell_h > 0 && cell_w <= texture.width && top + cell_h <= texture.height)
+            .then_some((sheet, row))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn note_sprite_commands(
+        &self,
+        kind: NoteType,
+        anim_row: usize,
+        head: (f32, f32),
+        roll_tail: Option<(f32, f32)>,
+        target_radius: f32,
+        show_body_tail: bool,
+        fixed_senote: Option<i32>,
+        show_adlib: bool,
+        anchor_time_ms: f32,
+        velocity: (f32, f32),
+    ) -> Option<[Option<GameplaySpriteDraw>; 4]> {
+        let cell_w = self.notes_cell_w as usize;
+        let cell_h = self.notes_cell_h as usize;
+        if cell_w == 0 || cell_h == 0 || !target_radius.is_finite() || target_radius <= 0.0 {
+            return None;
+        }
+        let scale = target_radius * 2.0 / cell_h as f32;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let rows = self.notes.height / cell_h;
+        if rows == 0 {
+            return None;
+        }
+        let row = anim_row.min(rows - 1);
+        let source_y = row * cell_h;
+        let width = cell_w as f32 * scale;
+        let height = cell_h as f32 * scale;
+        let mut commands = [None; 4];
+        let mut note_drawn = false;
+
+        if let Some(tail) = roll_tail {
+            match kind {
+                NoteType::Balloon => {
+                    let (sx, sy, sw, sh) = roll_cell_rect(&self.notes, 11, row, cell_w, cell_h, 2)?;
+                    commands[0] = Some(animated_gameplay_sprite(
+                        GameplaySpriteTexture::Notes,
+                        (sx, sy, sw, sh),
+                        (head.0, head.1, sw as f32 * scale, sh as f32 * scale),
+                        1.0,
+                        anchor_time_ms,
+                        velocity,
+                        0.0,
+                        false,
+                    ));
+                    note_drawn = true;
+                }
+                NoteType::Kusudama => {
+                    let texture = self.kusu.as_ref()?;
+                    let kusu_rows = texture.height / cell_h;
+                    let kusu_row = row.min(kusu_rows.saturating_sub(1));
+                    let (sx, sy, sw, sh) = roll_cell_rect(texture, 0, kusu_row, cell_w, cell_h, 2)?;
+                    commands[0] = Some(animated_gameplay_sprite(
+                        GameplaySpriteTexture::Kusudama,
+                        (sx, sy, sw, sh),
+                        (head.0, head.1, sw as f32 * scale, sh as f32 * scale),
+                        1.0,
+                        anchor_time_ms,
+                        velocity,
+                        0.0,
+                        false,
+                    ));
+                    note_drawn = true;
+                }
+                _ => {
+                    if let Some(columns) = roll_columns(kind) {
+                        let (texture, texture_slot) = match columns.texture {
+                            RollTextureKind::Notes => (&self.notes, GameplaySpriteTexture::Notes),
+                            RollTextureKind::FuseRoll => {
+                                (self.fuse_roll.as_ref()?, GameplaySpriteTexture::FuseRoll)
+                            }
+                        };
+                        let texture_rows = texture.height / cell_h;
+                        if texture_rows == 0 {
+                            return None;
+                        }
+                        if let Some(roll_commands) = roll_sprite_commands(
+                            texture,
+                            texture_slot,
+                            columns,
+                            cell_w,
+                            cell_h,
+                            row.min(texture_rows - 1),
+                            head,
+                            tail,
+                            scale,
+                            anchor_time_ms,
+                            velocity,
+                            show_body_tail,
+                        ) {
+                            commands[..3].copy_from_slice(&roll_commands);
+                            note_drawn = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !note_drawn {
+            match kind {
+                NoteType::Mine => {
+                    let texture = self.mine.as_ref()?;
+                    commands[0] = Some(animated_gameplay_sprite(
+                        GameplaySpriteTexture::Mine,
+                        (0, 0, texture.width, texture.height),
+                        (
+                            head.0,
+                            head.1,
+                            texture.width as f32 * scale,
+                            texture.height as f32 * scale,
+                        ),
+                        1.0,
+                        anchor_time_ms,
+                        velocity,
+                        0.0,
+                        false,
+                    ));
+                    note_drawn = true;
+                }
+                NoteType::Kadon => {
+                    let texture = self.swap.as_ref()?;
+                    let swap_rows = texture.height / cell_h;
+                    if swap_rows == 0 || texture.width < cell_w {
+                        return None;
+                    }
+                    commands[0] = Some(animated_gameplay_sprite(
+                        GameplaySpriteTexture::Swap,
+                        (0, row.min(swap_rows - 1) * cell_h, cell_w, cell_h),
+                        (head.0, head.1, width, height),
+                        1.0,
+                        anchor_time_ms,
+                        velocity,
+                        0.0,
+                        false,
+                    ));
+                    note_drawn = true;
+                }
+                NoteType::Adlib => {
+                    if show_adlib {
+                        let texture = self.adlib.as_ref()?;
+                        let adlib_rows = texture.height / cell_h;
+                        if adlib_rows == 0 || texture.width < cell_w {
+                            return None;
+                        }
+                        commands[0] = Some(animated_gameplay_sprite(
+                            GameplaySpriteTexture::Adlib,
+                            (0, row.min(adlib_rows - 1) * cell_h, cell_w, cell_h),
+                            (head.0, head.1, width, height),
+                            50.0 / 255.0,
+                            anchor_time_ms,
+                            velocity,
+                            0.0,
+                            false,
+                        ));
+                    }
+                    note_drawn = true;
+                }
+                NoteType::Kusudama => {
+                    let texture = self.kusu.as_ref()?;
+                    let kusu_rows = texture.height / cell_h;
+                    if kusu_rows == 0 || texture.width < cell_w {
+                        return None;
+                    }
+                    commands[0] = Some(animated_gameplay_sprite(
+                        GameplaySpriteTexture::Kusudama,
+                        (0, row.min(kusu_rows - 1) * cell_h, cell_w, cell_h),
+                        (head.0, head.1, width, height),
+                        1.0,
+                        anchor_time_ms,
+                        velocity,
+                        0.0,
+                        false,
+                    ));
+                    note_drawn = true;
+                }
+                _ => {}
+            }
+        }
+
+        if !note_drawn {
+            let source_x = note_column(kind) * cell_w;
+            if source_x.checked_add(cell_w)? > self.notes.width
+                || source_y + cell_h > self.notes.height
+            {
+                return None;
+            }
+            commands[0] = Some(animated_gameplay_sprite(
+                GameplaySpriteTexture::Notes,
+                (source_x, source_y, cell_w, cell_h),
+                (head.0, head.1, width, height),
+                1.0,
+                anchor_time_ms,
+                velocity,
+                0.0,
+                false,
+            ));
+        }
+
+        if let Some((sheet, senote_row)) = self.senote_sprite_for_note(kind, fixed_senote) {
+            let senote_size = (self.senote_cell.0 as usize, self.senote_cell.1 as usize);
+            let senote_height = self.senote_cell.1 as usize;
+            let texture = match sheet {
+                SenoteSheet::Main => GameplaySpriteTexture::Senotes,
+                SenoteSheet::Extension => GameplaySpriteTexture::SenotesExtension,
+            };
+            commands[3] = Some(animated_gameplay_sprite(
+                texture,
+                (0, senote_row * senote_height, senote_size.0, senote_size.1),
+                (
+                    head.0 + self.senote_offset.0 * scale,
+                    head.1 + self.senote_offset.1 * scale,
+                    senote_size.0 as f32 * scale,
+                    senote_size.1 as f32 * scale,
+                ),
+                1.0,
+                anchor_time_ms,
+                velocity,
+                0.0,
+                false,
+            ));
+        }
+        Some(commands)
+    }
+
+    /// Apply one sprite command with the same source alpha, opacity, and tint
+    /// rules used by both the software and Android hardware paths.
+    pub fn draw_gameplay_sprite(&self, frame: &mut Frame, command: GameplaySpriteDraw) -> bool {
+        let texture = match command.texture {
+            GameplaySpriteTexture::Notes => Some(&self.notes),
+            GameplaySpriteTexture::Senotes => self.senotes.as_ref(),
+            GameplaySpriteTexture::SenotesExtension => self.senotes_extension.as_ref(),
+            GameplaySpriteTexture::SoulExplosion => self.soul_explosion.as_ref(),
+            GameplaySpriteTexture::ChipEffect => self.chip_effect.as_ref(),
+            GameplaySpriteTexture::GogoLane => self.lane_gogo.as_ref(),
+            GameplaySpriteTexture::GaugeBase => self.gauge_base.as_ref(),
+            GameplaySpriteTexture::GaugeFill => self.gauge.as_ref(),
+            GameplaySpriteTexture::GaugeClear => self.clear.as_ref(),
+            GameplaySpriteTexture::GaugeSoul => self.soul.as_ref(),
+            GameplaySpriteTexture::TaikoDonFlash => self.taiko_don.as_ref(),
+            GameplaySpriteTexture::TaikoKaFlash => self.taiko_ka.as_ref(),
+            GameplaySpriteTexture::Score => self.score.as_ref(),
+            GameplaySpriteTexture::ScoreAdd => self.score_add.as_ref(),
+            GameplaySpriteTexture::Combo => self.combo.as_ref(),
+            GameplaySpriteTexture::ComboBig => self.combo_big.as_ref(),
+            GameplaySpriteTexture::ComboMidium => self.combo_midium.as_ref(),
+            GameplaySpriteTexture::ComboHuge => self.combo_huge.as_ref(),
+            GameplaySpriteTexture::ComboText => self.combo_text.as_ref(),
+            GameplaySpriteTexture::ComboGuide0 => self.combo_guides[0].as_ref(),
+            GameplaySpriteTexture::ComboGuide1 => self.combo_guides[1].as_ref(),
+            GameplaySpriteTexture::ComboGuide2 => self.combo_guides[2].as_ref(),
+            GameplaySpriteTexture::ComboEffect => self.combo_effect.as_ref(),
+            GameplaySpriteTexture::JudgePopup => self.judge.as_ref(),
+            GameplaySpriteTexture::Mine => self.mine.as_ref(),
+            GameplaySpriteTexture::Swap => self.swap.as_ref(),
+            GameplaySpriteTexture::Adlib => self.adlib.as_ref(),
+            GameplaySpriteTexture::Kusudama => self.kusu.as_ref(),
+            GameplaySpriteTexture::FuseRoll => self.fuse_roll.as_ref(),
+            GameplaySpriteTexture::Bar => self.bar.as_ref(),
+            GameplaySpriteTexture::LuaBackground => command
+                .dynamic_texture_index
+                .and_then(|index| self.background_sprite_assets.get(index as usize))
+                .map(|asset| &asset.texture),
+        };
+        let Some(texture) = texture else { return false };
+        draw_texture_gameplay_sprite(frame, texture, command)
+    }
+
+    /// The P1 dynamic gauge/labels and drum flash as immutable sprite draws.
+    /// Both software and Android Canvas paths share these exact crops/anchors.
+    pub fn gauge_taiko_sprite_commands(
+        &self,
+        gauge_value: f32,
+        don_flash: bool,
+        kat_flash: bool,
+        gs: f32,
+    ) -> [Option<GameplaySpriteDraw>; 6] {
+        let mut commands = [None; 6];
+        let (x, y) = self.gauge_pos;
+        if let Some(base) = &self.gauge_base {
+            commands[0] = Some(static_gameplay_sprite(
+                GameplaySpriteTexture::GaugeBase,
+                (0, 0, base.width, base.height),
+                (
+                    x * gs,
+                    y * gs,
+                    base.width as f32 * gs,
+                    base.height as f32 * gs,
+                ),
+                1.0,
+            ));
+        }
+        if let Some(fill) = &self.gauge {
+            let (sx, sy, sw, sh) = self.gauge_rect;
+            let source_x = sx as usize;
+            let source_y = sy as usize;
+            let source_w = (sw as usize).min(fill.width.saturating_sub(source_x));
+            let source_h = (sh as usize).min(fill.height.saturating_sub(source_y));
+            let fill_w = ((source_w as f32) * (gauge_value / 100.0).clamp(0.0, 1.0)) as usize;
+            if fill_w > 0 && source_h > 0 {
+                commands[1] = Some(static_gameplay_sprite(
+                    GameplaySpriteTexture::GaugeFill,
+                    (source_x, source_y, fill_w, source_h),
+                    (
+                        (x + sx as f32) * gs,
+                        (y + sy as f32) * gs,
+                        fill_w as f32 * gs,
+                        source_h as f32 * gs,
+                    ),
+                    1.0,
+                ));
+            }
+        }
+        if let Some(clear) = &self.clear {
+            let (sx, sy, sw, sh) = if gauge_value >= 100.0 {
+                self.clear_text_clear_rect
+            } else {
+                self.clear_text_rect
+            };
+            if sw > 0 && sh > 0 && (sx as usize) < clear.width && (sy as usize) < clear.height {
+                let sw = (sw as usize).min(clear.width - sx as usize);
+                let sh = (sh as usize).min(clear.height - sy as usize);
+                commands[2] = Some(static_gameplay_sprite(
+                    GameplaySpriteTexture::GaugeClear,
+                    (sx as usize, sy as usize, sw, sh),
+                    (
+                        self.clear_text_pos.0 * gs,
+                        self.clear_text_pos.1 * gs,
+                        sw as f32 * gs,
+                        sh as f32 * gs,
+                    ),
+                    1.0,
+                ));
+            }
+        }
+        if let Some(soul) = &self.soul {
+            let source_h = (soul.height / 2).max(1);
+            commands[3] = Some(static_gameplay_sprite(
+                GameplaySpriteTexture::GaugeSoul,
+                (0, 0, soul.width, source_h),
+                (
+                    self.soul_pos.0 * gs,
+                    self.soul_pos.1 * gs,
+                    soul.width as f32 * gs,
+                    source_h as f32 * gs,
+                ),
+                1.0,
+            ));
+        }
+        let flash = if don_flash {
+            self.taiko_don
+                .as_ref()
+                .map(|texture| (GameplaySpriteTexture::TaikoDonFlash, texture))
+        } else if kat_flash {
+            self.taiko_ka
+                .as_ref()
+                .map(|texture| (GameplaySpriteTexture::TaikoKaFlash, texture))
+        } else {
+            None
+        };
+        if let Some((slot, texture)) = flash {
+            commands[4] = Some(static_gameplay_sprite(
+                slot,
+                (0, 0, texture.width, texture.height),
+                (
+                    self.taiko_pos.0 * gs,
+                    self.taiko_pos.1 * gs,
+                    texture.width as f32 * gs,
+                    texture.height as f32 * gs,
+                ),
+                1.0,
+            ));
+        }
+        commands
+    }
+
+    pub fn bar_sprite_command(
+        &self,
+        x: f32,
+        note_y: f32,
+        gs: f32,
+        anchor_time_ms: f32,
+        velocity: (f32, f32),
+    ) -> Option<GameplaySpriteDraw> {
+        let texture = self.bar.as_ref()?;
+        let cell_w = self.notes_cell_w as usize;
+        let cell_h = self.notes_cell_h as usize;
+        if cell_w == 0 || cell_h == 0 || texture.width == 0 || texture.height == 0 {
+            return None;
+        }
+        let source_h = cell_h.min(texture.height);
+        let centered_x = x + (cell_w as f32 - texture.width as f32) / 2.0;
+        Some(animated_gameplay_sprite(
+            GameplaySpriteTexture::Bar,
+            (0, 0, texture.width, source_h),
+            (
+                centered_x * gs,
+                note_y * gs,
+                texture.width as f32 * gs,
+                source_h as f32 * gs,
+            ),
+            1.0,
+            anchor_time_ms,
+            velocity,
+            0.0,
+            false,
+        ))
+    }
+
+    pub fn hardware_gameplay_hud_sprites_supported(&self) -> bool {
+        self.gauge_base.is_some()
+            && self.gauge.is_some()
+            && self.clear.is_some()
+            && self.soul.is_some()
+            && self.taiko_base.is_some()
+            && self.taiko_don.is_some()
+            && self.taiko_ka.is_some()
+            && self.score.is_some()
+            && self.score_add.is_some()
+            && self.combo.is_some()
+            && self.combo_big.is_some()
+            && self.combo_midium.is_some()
+            && self.combo_huge.is_some()
+            && self.combo_text.is_some()
+            && self.combo_guides.iter().all(Option::is_some)
+            && self.combo_effect.is_some()
+            && self.judge.is_some()
+            && self.mine.is_some()
+            && self.swap.is_some()
+            && self.adlib.is_some()
+            && self.kusu.is_some()
+            && self.fuse_roll.is_some()
+            && self.bar.is_some()
+    }
+
+    pub fn visit_score_sprites(
+        &self,
+        value: u64,
+        gs: f32,
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        let Some(texture) = &self.score else {
+            return false;
+        };
+        let cell_w = self.score_cell.0 as usize;
+        let cell_h = self.score_cell.1 as usize;
+        if cell_w == 0 || cell_h == 0 || cell_w > texture.width || cell_h > texture.height {
+            return false;
+        }
+        let columns = (texture.width / cell_w).max(1);
+        let mut digits = [0u8; 20];
+        let full_count = decimal_digits(value, &mut digits);
+        let count = full_count.min(7);
+        let start = full_count.saturating_sub(count);
+        let (x, y) = self.score_pos;
+        for (index, digit) in digits[start..full_count].iter().enumerate() {
+            if !emit(static_gameplay_sprite(
+                GameplaySpriteTexture::Score,
+                (
+                    (*digit as usize).min(columns - 1) * cell_w,
+                    0,
+                    cell_w,
+                    cell_h,
+                ),
+                (
+                    (x + (7 - count + index) as f32 * self.score_padding) * gs,
+                    (y - cell_h as f32) * gs,
+                    cell_w as f32 * gs,
+                    cell_h as f32 * gs,
+                ),
+                1.0,
+            )) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn visit_score_add_sprites(
+        &self,
+        value: u64,
+        elapsed_ms: f32,
+        gs: f32,
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        if value == 0 || elapsed_ms >= 465.0 {
+            return true;
+        }
+        let Some(texture) = &self.score_add else {
+            return false;
+        };
+        let cell_w = self.score_cell.0 as usize;
+        let cell_h = self.score_cell.1 as usize;
+        if cell_w == 0 || cell_h == 0 || cell_w > texture.width || cell_h > texture.height {
+            return false;
+        }
+        let tick = (elapsed_ms / 2.0).floor() as i32;
+        let (x_add, y_add, alpha) = if tick < 10 {
+            (25.0, 0.0, 150.0 / 256.0)
+        } else if tick < 20 {
+            (10.0, 0.0, 200.0 / 256.0)
+        } else if tick < 30 {
+            (-5.0, 0.0, 250.0 / 256.0)
+        } else if tick < 40 {
+            (-9.0, 0.0, 1.0)
+        } else if tick < 50 {
+            (-10.0, 0.0, 1.0)
+        } else if tick < 60 {
+            (-9.0, 0.0, 1.0)
+        } else if tick < 70 {
+            (-5.0, 0.0, 1.0)
+        } else if tick < 80 {
+            (-3.0, 0.0, 1.0)
+        } else {
+            let alpha = if tick > 210 { 0.0 } else { 1.0 };
+            let y_add = if tick > 200 {
+                20.0
+            } else if tick > 190 {
+                12.0
+            } else if tick > 180 {
+                5.0
+            } else if tick > 170 {
+                0.0
+            } else if tick > 160 {
+                -6.0
+            } else if tick > 150 {
+                -8.0
+            } else if tick > 140 {
+                -7.0
+            } else if tick > 130 {
+                -5.0
+            } else if tick > 120 {
+                -1.0
+            } else {
+                0.0
+            };
+            (0.0, y_add, alpha)
+        };
+        if alpha <= 0.0 {
+            return true;
+        }
+        let mut digits = [0u8; 20];
+        let full_count = decimal_digits(value, &mut digits);
+        let count = full_count.min(7);
+        let start = full_count.saturating_sub(count);
+        let columns = (texture.width / cell_w).max(1);
+        let (x, y) = self.score_add_pos;
+        for (index, digit) in digits[start..full_count].iter().enumerate() {
+            if !emit(static_gameplay_sprite(
+                GameplaySpriteTexture::ScoreAdd,
+                (
+                    (*digit as usize).min(columns - 1) * cell_w,
+                    0,
+                    cell_w,
+                    cell_h,
+                ),
+                (
+                    (x + x_add + (7 - count + index) as f32 * self.score_padding) * gs,
+                    (y + y_add - cell_h as f32) * gs,
+                    cell_w as f32 * gs,
+                    cell_h as f32 * gs,
+                ),
+                alpha,
+            )) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn visit_combo_sprites(
+        &self,
+        value: u32,
+        gs: f32,
+        elapsed_ms: f32,
+        guide_index: usize,
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        if value == 0 {
+            return true;
+        }
+        let mut digits = [0u8; 10];
+        let digit_count = decimal_digits(value as u64, &mut digits);
+        if digit_count == 0 {
+            return true;
+        }
+        let (cell_w, cell_h) = (self.combo_cell.0 as usize, self.combo_cell.1 as usize);
+        if cell_w == 0 || cell_h == 0 {
+            return false;
+        }
+        let (texture, texture_slot, position, padding, category) = if digit_count <= 2 {
+            let (texture, slot) = if digit_count == 2 && value >= 50 {
+                (
+                    self.combo_midium.as_ref().or(self.combo.as_ref()),
+                    GameplaySpriteTexture::ComboMidium,
+                )
+            } else {
+                (self.combo.as_ref(), GameplaySpriteTexture::Combo)
+            };
+            (texture, slot, self.combo_pos, self.combo_padding.0, 0usize)
+        } else if digit_count == 3 {
+            let (texture, slot) = self
+                .combo_huge
+                .as_ref()
+                .map(|texture| (Some(texture), GameplaySpriteTexture::ComboHuge))
+                .or_else(|| {
+                    self.combo_big
+                        .as_ref()
+                        .map(|texture| (Some(texture), GameplaySpriteTexture::ComboBig))
+                })
+                .or_else(|| {
+                    self.combo
+                        .as_ref()
+                        .map(|texture| (Some(texture), GameplaySpriteTexture::Combo))
+                })
+                .unwrap_or((None, GameplaySpriteTexture::ComboHuge));
+            (
+                texture,
+                slot,
+                self.combo_ex_pos,
+                self.combo_padding.1,
+                1usize,
+            )
+        } else {
+            let (texture, slot) = self
+                .combo_huge
+                .as_ref()
+                .map(|texture| (Some(texture), GameplaySpriteTexture::ComboHuge))
+                .or_else(|| {
+                    self.combo_big
+                        .as_ref()
+                        .map(|texture| (Some(texture), GameplaySpriteTexture::ComboBig))
+                })
+                .or_else(|| {
+                    self.combo
+                        .as_ref()
+                        .map(|texture| (Some(texture), GameplaySpriteTexture::Combo))
+                })
+                .unwrap_or((None, GameplaySpriteTexture::ComboHuge));
+            (
+                texture,
+                slot,
+                self.combo_ex4_pos,
+                self.combo_padding.2,
+                2usize,
+            )
+        };
+        let Some(texture) = texture else { return false };
+        if cell_w > texture.width || cell_h > texture.height {
+            return false;
+        }
+        let right_x = match digit_count {
+            1 => position.0,
+            2 => position.0 + padding / 2.0,
+            3 => position.0 + padding,
+            count if count % 2 == 0 => {
+                position.0 + padding / 2.0 + padding * (count / 2 - 1) as f32
+            }
+            count => position.0 + padding * ((count - 1) / 2) as f32,
+        };
+        let combo_tick = ((elapsed_ms.max(0.0) / 16.6667) as usize).min(12);
+        const COMBO_SCALE: [f32; 13] = [
+            0.0, 0.042, 0.120, 0.160, 0.180, 0.120, 0.110, 0.095, 0.086, 0.044, 0.032, 0.011, 0.0,
+        ];
+        let x_scale = self.combo_scale[category].max(0.01);
+        let y_scale = (x_scale + COMBO_SCALE[combo_tick]).max(0.01);
+        for index in 0..digit_count {
+            let digit = digits[digit_count - index - 1].min(9) as usize;
+            let center_x = right_x - padding * index as f32;
+            let width = cell_w as f32 * x_scale * gs;
+            let height = cell_h as f32 * y_scale * gs;
+            if !emit(static_gameplay_sprite(
+                texture_slot,
+                (digit * cell_w, 0, cell_w, cell_h),
+                (
+                    center_x * gs - width / 2.0,
+                    position.1 * gs - height,
+                    width,
+                    height,
+                ),
+                1.0,
+            )) {
+                return false;
+            }
+        }
+        let mut emit_bottom_center =
+            |texture: &Texture, slot: GameplaySpriteTexture, x: f32, y: f32| {
+                let width = texture.width as f32 * gs;
+                let height = texture.height as f32 * gs;
+                emit(static_gameplay_sprite(
+                    slot,
+                    (0, 0, texture.width, texture.height),
+                    (x * gs - width / 2.0, y * gs - height, width, height),
+                    1.0,
+                ))
+            };
+        if let Some(text) = &self.combo_text {
+            if !emit_bottom_center(
+                text,
+                GameplaySpriteTexture::ComboText,
+                self.combo_text_pos.0,
+                self.combo_text_pos.1,
+            ) {
+                return false;
+            }
+        }
+        if let Some(guide) = self
+            .combo_guides
+            .get(guide_index.min(2))
+            .and_then(Option::as_ref)
+        {
+            let slot = match guide_index.min(2) {
+                0 => GameplaySpriteTexture::ComboGuide0,
+                1 => GameplaySpriteTexture::ComboGuide1,
+                _ => GameplaySpriteTexture::ComboGuide2,
+            };
+            if !emit_bottom_center(guide, slot, self.combo_text_pos.0, self.combo_text_pos.1) {
+                return false;
+            }
+        }
+        if let Some(effect) = &self.combo_effect {
+            let effect_tick = ((elapsed_ms.max(0.0) / 16.6667) as usize).min(31);
+            if effect_tick < 32 {
+                let effect_scale = self.combo_scale[category].max(0.01);
+                let effect_x_step = self.combo_cell.0 as f32 / 4.0 * effect_scale;
+                let effect_y_step = self.combo_cell.1 as f32 / 4.0 * effect_scale;
+                for index in 0..digit_count {
+                    let x = right_x - padding * index as f32;
+                    let mut draw_effect = |x: f32, y: f32| {
+                        let width = effect.width as f32 * effect_scale * gs;
+                        let height = effect.height as f32 * effect_scale * gs;
+                        emit(static_gameplay_sprite(
+                            GameplaySpriteTexture::ComboEffect,
+                            (0, 0, effect.width, effect.height),
+                            (x * gs - width / 2.0, y * gs - height, width, height),
+                            1.0,
+                        ))
+                    };
+                    if effect_tick < 13
+                        && !draw_effect(
+                            x,
+                            position.1 - effect_y_step - effect_tick as f32 * 1.05 - 13.0,
+                        )
+                    {
+                        return false;
+                    }
+                    if (8..23).contains(&effect_tick)
+                        && !draw_effect(
+                            x + effect_x_step,
+                            position.1 - effect_y_step - (effect_tick - 10) as f32 * 1.05 - 3.0,
+                        )
+                    {
+                        return false;
+                    }
+                    if (14..29).contains(&effect_tick)
+                        && !draw_effect(
+                            x - effect_x_step,
+                            position.1 - effect_y_step - (effect_tick - 20) as f32 * 1.05 - 8.0,
+                        )
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub fn visit_judge_popup_sprites(
+        &self,
+        row: usize,
+        x: f32,
+        y: f32,
+        gs: f32,
+        elapsed_ms: f32,
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        let Some(texture) = &self.judge else {
+            return false;
+        };
+        let rows = 5usize;
+        let cell_h = texture.height / rows;
+        if cell_h == 0 || row >= rows {
+            return false;
+        }
+        let (move_value, opacity) = judge_animation_values(elapsed_ms);
+        if opacity == 0.0 {
+            return true;
+        }
+        let dx = (x + move_value * self.judge_move.0) * gs;
+        let dy = (y + move_value * self.judge_move.1) * gs;
+        emit(static_gameplay_sprite(
+            GameplaySpriteTexture::JudgePopup,
+            (0, row * cell_h, texture.width, cell_h),
+            (dx, dy, texture.width as f32 * gs, cell_h as f32 * gs),
+            opacity,
+        ))
     }
 }
 
@@ -94,7 +947,9 @@ fn draw_senote_texture(
     if cw == 0 || ch == 0 {
         return;
     }
-    let Some(top) = row.checked_mul(ch) else { return };
+    let Some(top) = row.checked_mul(ch) else {
+        return;
+    };
     if top + ch > tex.height || cw > tex.width {
         return;
     }
@@ -104,9 +959,209 @@ fn draw_senote_texture(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SenoteSheet {
+pub enum SenoteSheet {
     Main,
     Extension,
+}
+
+/// Stable texture slots shared with Android's `GpuNotesView` command buffer.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GameplaySpriteTexture {
+    Notes = 0,
+    Senotes = 1,
+    SenotesExtension = 2,
+    SoulExplosion = 3,
+    ChipEffect = 4,
+    GogoLane = 5,
+    GaugeBase = 6,
+    GaugeFill = 7,
+    GaugeClear = 8,
+    GaugeSoul = 9,
+    TaikoDonFlash = 10,
+    TaikoKaFlash = 11,
+    Score = 12,
+    ScoreAdd = 13,
+    Combo = 14,
+    ComboBig = 15,
+    ComboMidium = 16,
+    ComboHuge = 17,
+    ComboText = 18,
+    ComboGuide0 = 19,
+    ComboGuide1 = 20,
+    ComboGuide2 = 21,
+    ComboEffect = 22,
+    JudgePopup = 23,
+    Mine = 24,
+    Swap = 25,
+    Adlib = 26,
+    Kusudama = 27,
+    FuseRoll = 28,
+    Bar = 29,
+    LuaBackground = 30,
+}
+
+/// One nearest-neighbour sprite draw in the 1920x1080 gameplay coordinate
+/// space. The fixed-width form is copied to the platform renderer without
+/// allocating a per-frame object list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GameplaySpriteDraw {
+    pub texture: GameplaySpriteTexture,
+    /// Runtime texture index for a Lua background sprite, if any.
+    pub dynamic_texture_index: Option<u16>,
+    pub source: (usize, usize, usize, usize),
+    pub destination: (f32, f32, f32, f32),
+    pub opacity: f32,
+    pub tint: u32,
+    /// Audio-clock anchor and logical pixels/second for a sprite that moves
+    /// linearly between producer frames (regular note heads and SENotes).
+    pub anchor_time_ms: f32,
+    pub velocity: (f32, f32),
+    pub rotation_degrees: f32,
+    pub flip_x: bool,
+    pub blend_mode: BlendMode,
+}
+
+impl GameplaySpriteDraw {
+    pub const FLOAT_COUNT: usize = 16;
+}
+
+const MAX_BACKGROUND_SPRITES: usize = 1024;
+const MAX_BACKGROUND_SPRITE_TEXTURES: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct BackgroundSpriteAnchor {
+    wire_texture_slot: u16,
+    source: (usize, usize, usize, usize),
+    x: f32,
+    y: f32,
+    time_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+struct BackgroundSpriteAsset {
+    relative_path: String,
+    texture: Texture,
+}
+
+fn static_gameplay_sprite(
+    texture: GameplaySpriteTexture,
+    source: (usize, usize, usize, usize),
+    destination: (f32, f32, f32, f32),
+    opacity: f32,
+) -> GameplaySpriteDraw {
+    GameplaySpriteDraw {
+        texture,
+        dynamic_texture_index: None,
+        source,
+        destination,
+        opacity,
+        tint: 0xFFFF_FFFF,
+        anchor_time_ms: 0.0,
+        velocity: (0.0, 0.0),
+        rotation_degrees: 0.0,
+        flip_x: false,
+        blend_mode: BlendMode::Normal,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn animated_gameplay_sprite(
+    texture: GameplaySpriteTexture,
+    source: (usize, usize, usize, usize),
+    destination: (f32, f32, f32, f32),
+    opacity: f32,
+    anchor_time_ms: f32,
+    velocity: (f32, f32),
+    rotation_degrees: f32,
+    flip_x: bool,
+) -> GameplaySpriteDraw {
+    GameplaySpriteDraw {
+        texture,
+        dynamic_texture_index: None,
+        source,
+        destination,
+        opacity,
+        tint: 0xFFFF_FFFF,
+        anchor_time_ms,
+        velocity,
+        rotation_degrees,
+        flip_x,
+        blend_mode: BlendMode::Normal,
+    }
+}
+
+fn draw_texture_gameplay_sprite(
+    frame: &mut Frame,
+    texture: &Texture,
+    command: GameplaySpriteDraw,
+) -> bool {
+    let (sx, sy, sw, sh) = command.source;
+    if sw == 0
+        || sh == 0
+        || sx > texture.width.saturating_sub(sw)
+        || sy > texture.height.saturating_sub(sh)
+    {
+        return false;
+    }
+    let (x, y, width, height) = command.destination;
+    if command.rotation_degrees != 0.0 && !command.flip_x {
+        texture.blit_rotated_with_opacity_tint_blend(
+            frame,
+            sx,
+            sy,
+            sw,
+            sh,
+            x + width / 2.0,
+            y + height / 2.0,
+            width,
+            height,
+            command.rotation_degrees,
+            command.opacity,
+            (command.tint != 0xFFFF_FFFF).then_some(command.tint),
+            command.blend_mode,
+        );
+    } else if command.rotation_degrees != 0.0 || command.flip_x {
+        if command.blend_mode != BlendMode::Normal {
+            return false;
+        }
+        texture.blit_rotated_with_opacity_and_tint_flip(
+            frame,
+            sx,
+            sy,
+            sw,
+            sh,
+            x + width / 2.0,
+            y + height / 2.0,
+            width,
+            height,
+            command.rotation_degrees,
+            command.opacity,
+            (command.tint != 0xFFFF_FFFF).then_some(command.tint),
+            command.flip_x,
+        );
+    } else if command.opacity == 1.0
+        && command.tint == 0xFFFF_FFFF
+        && command.blend_mode == BlendMode::Normal
+    {
+        texture.blit(frame, sx, sy, sw, sh, x, y, width, height);
+    } else {
+        texture.blit_with_opacity_tint_blend(
+            frame,
+            sx,
+            sy,
+            sw,
+            sh,
+            x,
+            y,
+            width,
+            height,
+            command.opacity,
+            Some(command.tint),
+            command.blend_mode,
+        );
+    }
+    true
 }
 
 /// OpenTaiko's default SENote rows, including the special extension sheet.
@@ -132,7 +1187,9 @@ fn senote_source(kind: NoteType, fixed_row: Option<i32>) -> Option<(SenoteSheet,
         NoteType::Adlib => None,
         _ => Some(0),
     };
-    let row = fixed_row.and_then(|value| usize::try_from(value).ok()).or(default_row)?;
+    let row = fixed_row
+        .and_then(|value| usize::try_from(value).ok())
+        .or(default_row)?;
     Some((SenoteSheet::Main, row))
 }
 
@@ -147,6 +1204,39 @@ pub fn gogo_lane_reveal(elapsed_ms: f32) -> (f32, f32) {
         7..=8 => (0.8, 13.0),
         _ => (1.0, 0.0),
     }
+}
+
+fn note_animation_row(
+    animated: bool,
+    rows: usize,
+    combo: u32,
+    musical_phase: i64,
+    milestone_elapsed_ms: Option<f64>,
+) -> usize {
+    let last_row = rows.saturating_sub(1).min(2);
+    if !animated || last_row == 0 || combo < 50 {
+        return 0;
+    }
+    let phase = musical_phase.rem_euclid(4) as usize;
+    let milestone_ended = milestone_elapsed_ms.unwrap_or(f64::INFINITY).max(0.0) >= 664.0;
+    let row = if combo >= 300 {
+        if phase % 2 == 1 {
+            if milestone_ended {
+                2
+            } else {
+                1
+            }
+        } else {
+            0
+        }
+    } else if combo >= 150 {
+        usize::from(phase % 2 == 1)
+    } else if phase <= 1 && milestone_ended {
+        1
+    } else {
+        0
+    };
+    row.min(last_row)
 }
 
 const JUDGE_TOTAL_MS: f32 = 410.0;
@@ -172,14 +1262,55 @@ fn judge_animation_values(elapsed_ms: f32) -> (f32, f32) {
 /// by the regular path (DrawNoteTexture uses these columns verbatim).
 pub fn note_column(kind: NoteType) -> usize {
     match kind {
-        NoteType::Don | NoteType::Kadon => 1,
+        NoteType::Don => 1,
         NoteType::Kat => 2,
         NoteType::DonBig | NoteType::DonHand => 3,
         NoteType::KatBig | NoteType::KatHand => 4,
         NoteType::Roll => 5,
         NoteType::RollBig => 6,
-        NoteType::Balloon | NoteType::Kusudama | NoteType::FuseRoll => 11,
+        NoteType::Balloon | NoteType::FuseRoll => 11,
+        NoteType::Kusudama | NoteType::Mine | NoteType::Adlib | NoteType::Kadon => 0,
         _ => 1,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollTextureKind {
+    Notes,
+    FuseRoll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RollColumns {
+    texture: RollTextureKind,
+    head: usize,
+    body: usize,
+    tail: usize,
+}
+
+fn roll_columns(kind: NoteType) -> Option<RollColumns> {
+    match kind {
+        NoteType::Roll | NoteType::RollKat => Some(RollColumns {
+            texture: RollTextureKind::Notes,
+            head: 5,
+            body: 6,
+            tail: 7,
+        }),
+        NoteType::RollBig | NoteType::RollClap => Some(RollColumns {
+            texture: RollTextureKind::Notes,
+            head: 8,
+            body: 9,
+            tail: 10,
+        }),
+        NoteType::FuseRoll => Some(RollColumns {
+            texture: RollTextureKind::FuseRoll,
+            // FuseRoll.png is the same three-cell roll strip, normalized to
+            // column zero instead of Notes.png's roll origin at column five.
+            head: 0,
+            body: 1,
+            tail: 2,
+        }),
+        _ => None,
     }
 }
 
@@ -187,49 +1318,695 @@ pub fn note_column(kind: NoteType) -> usize {
 pub struct GameSkin {
     /// Notes.png: 13 columns x N animation rows of Game_Notes_Size cells.
     pub notes: Texture,
+    /// OpenTaiko's dedicated non-Notes.png sprites for mines, swap notes,
+    /// and optional ADLIB markers.
+    pub mine: Option<Texture>,
+    pub swap: Option<Texture>,
+    pub adlib: Option<Texture>,
+    /// Kusudama note sprite (Graphics/5_Game/Kusu.png), normally two cells wide.
+    pub kusu: Option<Texture>,
+    /// Fuse roll strip (Graphics/5_Game/FuseRoll.png), normally three cells wide.
+    pub fuse_roll: Option<Texture>,
     /// Judge frame texture (Graphics/5_Game/Judge.png), optional.
     pub judge: Option<Texture>,
     /// Lane background (Graphics/5_Game/12_Lane/Background_Main.png), optional.
     pub lane: Option<Texture>,
     /// GOGO lane background (12_Lane/Background_GoGo.png), optional.
     pub lane_gogo: Option<Texture>,
+    /// Lower gray lane strip (12_Lane/Background_Sub.png), optional.
+    pub lane_sub: Option<Texture>,
+    /// OpenTaiko's vertical measure line sprite (Graphics/5_Game/Bar.png).
+    pub bar: Option<Texture>,
     /// Main SENote labels (Graphics/5_Game/SENotes.png): Game_SENote_Size cells.
     pub senotes: Option<Texture>,
     /// Special SENote labels (Graphics/5_Game/SENotes_Extension.png).
     pub senotes_extension: Option<Texture>,
     pub senote_cell: (u32, u32),
     pub senote_offset: (f32, f32),
+    /// OpenTaiko's flying-note arrival effects.
+    pub chip_effect: Option<Texture>,
+    pub soul_explosion: Option<Texture>,
+    pub notes_flash_cell: (u32, u32),
+    pub notes_flash_frames: usize,
+    pub notes_flash_timer_ms: f32,
+    pub flying_notes_start: (f32, f32),
+    pub flying_notes_endpoint: (f32, f32),
+    pub flying_notes_sine: f32,
+    pub flying_notes_timer_ms: f32,
     /// OpenTaiko Game_Lane_X/Y top-left position for player 1.
     pub lane_pos: (f32, f32),
+    /// OpenTaiko Game_Lane_Sub_X/Y position for player 1.
+    pub lane_sub_pos: (f32, f32),
     /// Judge popup slide (Game_Judge_Move) and position (Game_Judge_X/Y).
     pub judge_move: (f32, f32),
     pub judge_pos: (f32, f32),
     /// Game_Notes_Size = [w, h] per cell (GameConfig.ini).
     pub notes_cell_w: u32,
     pub notes_cell_h: u32,
+    notes_animated: bool,
     /// Skin resolution the coordinates refer to (Resolution=1920,1080).
     pub resolution: (f32, f32),
-    /// Combo.png: ten horizontal digit cells for the gameplay combo counter.
+    /// OpenTaiko's four combo digit sheets.  The active sheet changes at the
+    /// same 50/300 thresholds as CAct演奏Combo共通.
     pub combo: Option<Texture>,
+    pub combo_big: Option<Texture>,
+    pub combo_midium: Option<Texture>,
+    pub combo_huge: Option<Texture>,
     pub combo_cell: (u32, u32),
     pub combo_padding: (f32, f32, f32),
-    /// P1 centre position from Game_Taiko_Combo_X/Y.
+    pub combo_scale: [f32; 3],
+    /// P1 positions from Game_Taiko_Combo_X/Y, _Ex_X/Y and _Ex4_X/Y.
     pub combo_pos: (f32, f32),
+    pub combo_ex_pos: (f32, f32),
+    pub combo_ex4_pos: (f32, f32),
+    pub combo_text: Option<Texture>,
+    pub combo_guides: [Option<Texture>; 3],
+    pub combo_effect: Option<Texture>,
+    pub combo_text_pos: (f32, f32),
+    /// OpenTaiko gameplay UI textures and their P1 positions.
+    pub taiko_background: Option<Texture>,
+    pub taiko_base: Option<Texture>,
+    pub taiko_don: Option<Texture>,
+    pub taiko_ka: Option<Texture>,
+    pub taiko_frame: Option<Texture>,
+    pub gauge_base: Option<Texture>,
+    pub gauge: Option<Texture>,
+    pub score: Option<Texture>,
+    /// OpenTaiko gameplay judge meter and its 11-column number sheet.
+    pub judge_meter: Option<Texture>,
+    pub result_number: Option<Texture>,
+    pub judge_meter_pos: (f32, f32),
+    pub judge_count_pos: [(f32, f32); 4],
+    pub judge_rate_pos: [(f32, f32); 4],
+    pub result_number_interval: (f32, f32),
+    /// Automatic-play badge from the gameplay mod-icon strip.
+    pub auto_icon: Option<Texture>,
+    pub auto_icon_pos: (f32, f32),
+    /// Red P1 score sheet used by OpenTaiko's transient score-add animation.
+    pub score_add: Option<Texture>,
+    pub score_add_pos: (f32, f32),
+    /// Course symbol sheets indexed Easy, Normal, Hard, Oni, Edit.
+    pub course_symbols: [Option<Texture>; 5],
+    pub course_symbol_pos: (f32, f32),
+    /// Large course symbol drawn behind the lane by `CActImplLaneTaiko`.
+    /// SimpleStyle uses this as the prominent difficulty backdrop (for
+    /// example the large green Normal mark visible above the lane).
+    pub course_symbol_backs: [Option<Texture>; 5],
+    pub course_symbol_back_pos: (f32, f32),
+    /// Gameplay genre label template and fonts from the SimpleStyle skin.
+    pub genre_template: Option<Texture>,
+    pub title_font: Option<GlyphFont>,
+    pub music_name_pos: (f32, f32),
+    pub music_name_max_width: f32,
+    pub music_name_font_size: f32,
+    pub genre_pos: (f32, f32),
+    pub genre_text_offset: (f32, f32),
+    pub genre_text_font_size: f32,
+    pub clear: Option<Texture>,
+    pub clear_text_pos: (f32, f32),
+    pub clear_text_rect: (u32, u32, u32, u32),
+    pub clear_text_clear_rect: (u32, u32, u32, u32),
+    pub soul: Option<Texture>,
+    pub soul_pos: (f32, f32),
+    /// SimpleStyle nameplate module shared by select, difficulty and gameplay.
+    nameplate: NameplateSkin,
+    /// SimpleStyle Normal/Up/0 and Down/0 background layers. These are the
+    /// same assets drawn by OpenTaiko's bundled Script.lua.
+    pub background_up_1st: Option<Texture>,
+    pub background_up_2nd: Option<Texture>,
+    pub background_up_3rd: Option<Texture>,
+    pub background_down: Option<Texture>,
+    pub background_down_scroll: Option<Texture>,
+    pub taiko_background_pos: (f32, f32),
+    pub taiko_pos: (f32, f32),
+    pub taiko_frame_pos: (f32, f32),
+    pub gauge_pos: (f32, f32),
+    pub gauge_rect: (u32, u32, u32, u32),
+    pub score_pos: (f32, f32),
+    pub score_cell: (u32, u32),
+    pub score_padding: f32,
+    /// OpenTaiko background scripts for the default 1P scene.  Keep the
+    /// script path intact so an external skin can replace the bundled assets
+    /// without a Rust-side filename adapter.
+    background_up_script: Option<LuaScript>,
+    background_down_script: Option<LuaScript>,
+    background_up_commands: Vec<LuaDrawCommand>,
+    background_down_commands: Vec<LuaDrawCommand>,
+    background_up_script_textures: HashMap<String, Texture>,
+    background_down_script_textures: HashMap<String, Texture>,
+    background_up_sprite_slots: HashMap<String, u16>,
+    background_down_sprite_slots: HashMap<String, u16>,
+    background_sprite_assets: Vec<BackgroundSpriteAsset>,
+    background_up_script_last_ms: Option<f64>,
+    background_down_script_last_ms: Option<f64>,
+    background_sprite_stream_disabled: bool,
+    background_sprite_anchors: [Option<BackgroundSpriteAnchor>; MAX_BACKGROUND_SPRITES],
+    /// Retained background pixels avoid replaying every tiled Script.lua
+    /// sprite on high-refresh displays.  The cache is refreshed at the
+    /// 60Hz gameplay clock while notes and judgement continue at display rate.
+    gameplay_background_cache: Option<GameplayBackgroundCache>,
+    /// The Android playfield presents the lower scrolling background as a
+    /// separate high-refresh layer. Keep its viewport cache independent from
+    /// the full-frame cache above; alternating 1920x1080 and 1920x540 views
+    /// would otherwise invalidate the retained pixels on every callback.
+    gameplay_background_overlay_cache: Option<GameplayBackgroundCache>,
+    /// Retained gameplay layers that do not change at display rate.  This
+    /// keeps the OpenTaiko layer order while avoiding repeated lane/frame,
+    /// nameplate, title and taiko-base blits at 120Hz.
+    gameplay_static_cache: Option<GameplayStaticCache>,
+}
+
+struct GameplayBackgroundCache {
+    pixels: Vec<u32>,
+    width: usize,
+    height: usize,
+    last_ms: Option<f64>,
+    gauge: f32,
+    is_clear: bool,
+    bpm: f32,
+}
+
+struct GameplayStaticCache {
+    pixels: Vec<u32>,
+    width: usize,
+    height: usize,
+    last_ms: Option<f64>,
+}
+
+fn roll_cell_rect(
+    texture: &Texture,
+    column: usize,
+    row: usize,
+    cell_w: usize,
+    cell_h: usize,
+    width_cells: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let sx = column.checked_mul(cell_w)?;
+    let sy = row.checked_mul(cell_h)?;
+    let sw = width_cells.checked_mul(cell_w)?;
+    if sw == 0
+        || cell_h == 0
+        || sx.checked_add(sw)? > texture.width
+        || sy.checked_add(cell_h)? > texture.height
+    {
+        return None;
+    }
+    Some((sx, sy, sw, cell_h))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_roll_cell(
+    frame: &mut Frame,
+    texture: &Texture,
+    column: usize,
+    row: usize,
+    cell_w: usize,
+    cell_h: usize,
+    width_cells: usize,
+    x: f32,
+    y: f32,
+    scale: f32,
+) -> bool {
+    let Some((sx, sy, sw, sh)) = roll_cell_rect(texture, column, row, cell_w, cell_h, width_cells)
+    else {
+        return false;
+    };
+    texture.blit_with_opacity_tint_blend(
+        frame,
+        sx,
+        sy,
+        sw,
+        sh,
+        x,
+        y,
+        sw as f32 * scale,
+        sh as f32 * scale,
+        1.0,
+        None,
+        BlendMode::Normal,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn draw_roll_cell_rotated(
+    frame: &mut Frame,
+    texture: &Texture,
+    column: usize,
+    row: usize,
+    cell_w: usize,
+    cell_h: usize,
+    center: (f32, f32),
+    size: (f32, f32),
+    angle_degrees: f32,
+    flip_x: bool,
+) -> bool {
+    let Some((sx, sy, sw, sh)) = roll_cell_rect(texture, column, row, cell_w, cell_h, 1) else {
+        return false;
+    };
+    texture.blit_rotated_with_opacity_and_tint_flip(
+        frame,
+        sx,
+        sy,
+        sw,
+        sh,
+        center.0,
+        center.1,
+        size.0,
+        size.1,
+        angle_degrees,
+        1.0,
+        None,
+        flip_x,
+    );
+    true
+}
+
+fn opentaiko_roll_body_center(head: (f32, f32), tail: (f32, f32), cell: (f32, f32)) -> (f32, f32) {
+    let midpoint = (
+        ((head.0 as i64 + tail.0 as i64) / 2) as f32,
+        ((head.1 as i64 + tail.1 as i64) / 2) as f32,
+    );
+    (
+        (midpoint.0 + cell.0 / 2.0).trunc(),
+        (midpoint.1 + cell.1 / 2.0).trunc(),
+    )
+}
+
+fn opentaiko_roll_tail_center(
+    tail: (f32, f32),
+    cell: (f32, f32),
+    angle_degrees: f32,
+) -> (f32, f32) {
+    let radians = angle_degrees.to_radians();
+    let (sin, cos) = radians.sin_cos();
+    let anchor = (tail.0 + cell.0 / 2.0, tail.1 + cell.1 / 2.0);
+    let origin_x = cos * (-cell.0 / 2.0) + cell.0 / 2.0;
+    let origin_y = -sin * (-cell.0 / 2.0) + cell.1 / 2.0;
+    let top_left = ((anchor.0 - origin_x).trunc(), (anchor.1 - origin_y).trunc());
+    (top_left.0 + cell.0 / 2.0, top_left.1 + cell.1 / 2.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn roll_sprite_commands(
+    texture: &Texture,
+    texture_slot: GameplaySpriteTexture,
+    columns: RollColumns,
+    cell_w: usize,
+    cell_h: usize,
+    anim_row: usize,
+    head: (f32, f32),
+    tail: (f32, f32),
+    scale: f32,
+    anchor_time_ms: f32,
+    velocity: (f32, f32),
+    show_body_tail: bool,
+) -> Option<[Option<GameplaySpriteDraw>; 3]> {
+    let mut commands = [None; 3];
+    let rows = texture.height.checked_div(cell_h)?;
+    if rows == 0 || cell_w == 0 || cell_h == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let anim_row = anim_row.min(rows - 1);
+    let (head_x, head_y) = (head.0.trunc(), head.1.trunc());
+    let (tail_x, tail_y) = (tail.0.trunc(), tail.1.trunc());
+    if !show_body_tail {
+        let (sx, sy, sw, sh) = roll_cell_rect(texture, columns.head, anim_row, cell_w, cell_h, 1)?;
+        commands[0] = Some(animated_gameplay_sprite(
+            texture_slot,
+            (sx, sy, sw, sh),
+            (head_x, head_y, sw as f32 * scale, sh as f32 * scale),
+            1.0,
+            anchor_time_ms,
+            velocity,
+            0.0,
+            false,
+        ));
+        return Some(commands);
+    }
+
+    let head_size = (cell_w as f32 * scale, cell_h as f32 * scale);
+    let dx = tail_x - head_x;
+    let dy = tail_y - head_y;
+    let distance = dx.hypot(dy);
+    let angle = -dy.atan2(dx).to_degrees();
+    let body_size = (distance + 2.0 * scale, head_size.1);
+    let body_center = opentaiko_roll_body_center((head_x, head_y), (tail_x, tail_y), head_size);
+    let (body_sx, body_sy, body_sw, body_sh) =
+        roll_cell_rect(texture, columns.body, 0, cell_w, cell_h, 1)?;
+    commands[0] = Some(animated_gameplay_sprite(
+        texture_slot,
+        (body_sx, body_sy, body_sw, body_sh),
+        (
+            body_center.0 - body_size.0 / 2.0,
+            body_center.1 - body_size.1 / 2.0,
+            body_size.0,
+            body_size.1,
+        ),
+        1.0,
+        anchor_time_ms,
+        velocity,
+        angle,
+        true,
+    ));
+
+    let tail_center = opentaiko_roll_tail_center((tail_x, tail_y), head_size, angle);
+    let (tail_sx, tail_sy, tail_sw, tail_sh) =
+        roll_cell_rect(texture, columns.tail, anim_row, cell_w, cell_h, 1)?;
+    commands[1] = Some(animated_gameplay_sprite(
+        texture_slot,
+        (tail_sx, tail_sy, tail_sw, tail_sh),
+        (
+            tail_center.0 - head_size.0 / 2.0,
+            tail_center.1 - head_size.1 / 2.0,
+            head_size.0,
+            head_size.1,
+        ),
+        1.0,
+        anchor_time_ms,
+        velocity,
+        angle,
+        false,
+    ));
+
+    let (head_sx, head_sy, head_sw, head_sh) =
+        roll_cell_rect(texture, columns.head, anim_row, cell_w, cell_h, 1)?;
+    commands[2] = Some(animated_gameplay_sprite(
+        texture_slot,
+        (head_sx, head_sy, head_sw, head_sh),
+        (head_x, head_y, head_size.0, head_size.1),
+        1.0,
+        anchor_time_ms,
+        velocity,
+        0.0,
+        false,
+    ));
+    Some(commands)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_roll_sprites(
+    frame: &mut Frame,
+    texture: &Texture,
+    columns: RollColumns,
+    cell_w: usize,
+    cell_h: usize,
+    anim_row: usize,
+    head: (f32, f32),
+    tail: (f32, f32),
+    scale: f32,
+) -> bool {
+    let slot = match columns.texture {
+        RollTextureKind::Notes => GameplaySpriteTexture::Notes,
+        RollTextureKind::FuseRoll => GameplaySpriteTexture::FuseRoll,
+    };
+    let Some(commands) = roll_sprite_commands(
+        texture,
+        slot,
+        columns,
+        cell_w,
+        cell_h,
+        anim_row,
+        head,
+        tail,
+        scale,
+        0.0,
+        (0.0, 0.0),
+        true,
+    ) else {
+        return false;
+    };
+    commands
+        .into_iter()
+        .flatten()
+        .all(|command| draw_texture_gameplay_sprite(frame, texture, command))
+}
+
+/// Run one background script frame without constructing a temporary command
+/// stream. Each Lua phase is drawn before the next phase reuses the same
+/// caller-owned buffer, preserving command order while keeping the steady
+/// state allocation-free.
+#[allow(clippy::too_many_arguments)]
+fn draw_lua_background(
+    script: &mut LuaScript,
+    commands: &mut Vec<LuaDrawCommand>,
+    textures: &mut HashMap<String, Texture>,
+    frame: &mut Frame,
+    scale: f32,
+    clears: &[bool],
+    gauges: &[f32],
+    bpms: &[f32],
+    delta_seconds: f32,
+) -> Result<(), LuaScriptError> {
+    script.set_game_context(1, false, clears, gauges, bpms)?;
+
+    script.init_into(commands)?;
+    script.draw_commands(frame, commands, scale, textures)?;
+
+    script.update_into(delta_seconds, commands)?;
+    script.draw_commands(frame, commands, scale, textures)?;
+
+    script.draw_into(commands)?;
+    script.draw_commands(frame, commands, scale, textures)?;
+    Ok(())
+}
+
+fn register_background_sprite_asset(
+    filename: &str,
+    texture: &Texture,
+    script_dir: &std::path::Path,
+    skin_root: &std::path::Path,
+    script_slots: &mut HashMap<String, u16>,
+    assets: &mut Vec<BackgroundSpriteAsset>,
+    path_slots: &mut HashMap<String, u16>,
+) -> bool {
+    if script_slots.contains_key(filename) {
+        return true;
+    }
+    let path = script_dir.join(filename);
+    let Ok(relative) = path.strip_prefix(skin_root) else {
+        return false;
+    };
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let slot = if let Some(&slot) = path_slots.get(&relative) {
+        slot
+    } else {
+        if assets.len() >= MAX_BACKGROUND_SPRITE_TEXTURES {
+            return false;
+        }
+        let slot = assets.len() as u16;
+        assets.push(BackgroundSpriteAsset {
+            relative_path: relative.clone(),
+            texture: texture.clone(),
+        });
+        path_slots.insert(relative, slot);
+        slot
+    };
+    script_slots.insert(filename.to_owned(), slot);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prime_lua_background_assets(
+    script: &mut LuaScript,
+    commands: &mut Vec<LuaDrawCommand>,
+    textures: &mut HashMap<String, Texture>,
+    script_slots: &mut HashMap<String, u16>,
+    skin_root: &std::path::Path,
+    assets: &mut Vec<BackgroundSpriteAsset>,
+    path_slots: &mut HashMap<String, u16>,
+) -> Result<bool, LuaScriptError> {
+    let clears = [false];
+    let gauges = [0.0];
+    let bpms = [120.0];
+    let script_dir = script.script_dir().to_path_buf();
+    script.set_game_context(1, false, &clears, &gauges, &bpms)?;
+    for phase in 0..3 {
+        match phase {
+            0 => script.init_into(commands)?,
+            1 => script.update_into(0.0, commands)?,
+            _ => script.draw_into(commands)?,
+        }
+        let mut supported = true;
+        script.visit_resolved_draws(commands, 1.0, textures, |resolved| match resolved {
+            ResolvedLuaDraw::Sprite {
+                filename,
+                texture,
+                draw,
+            } => {
+                if !draw.opacity.is_finite()
+                    || !draw.rotation_degrees.is_finite()
+                    || draw.blend_mode == BlendMode::Sub
+                {
+                    supported = false;
+                    return;
+                }
+                supported &= register_background_sprite_asset(
+                    filename,
+                    texture,
+                    &script_dir,
+                    skin_root,
+                    script_slots,
+                    assets,
+                    path_slots,
+                );
+            }
+            ResolvedLuaDraw::Text { .. } | ResolvedLuaDraw::Number { .. } => {
+                supported = false;
+            }
+        })?;
+        if !supported {
+            return Ok(false);
+        }
+        for command in commands.iter() {
+            if let LuaDrawCommand::AddGraph { filename } = command {
+                let Some(texture) = textures.get(filename) else {
+                    return Ok(false);
+                };
+                if !register_background_sprite_asset(
+                    filename,
+                    texture,
+                    &script_dir,
+                    skin_root,
+                    script_slots,
+                    assets,
+                    path_slots,
+                ) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_lua_background_sprites(
+    script: &mut LuaScript,
+    commands: &mut Vec<LuaDrawCommand>,
+    textures: &mut HashMap<String, Texture>,
+    scale: f32,
+    clears: &[bool],
+    gauges: &[f32],
+    bpms: &[f32],
+    sprite_slots: &HashMap<String, u16>,
+    delta_seconds: f32,
+    now_ms: f64,
+    anchors: &mut [Option<BackgroundSpriteAnchor>],
+    emitted: &mut usize,
+    emit: &mut impl FnMut(GameplaySpriteDraw) -> bool,
+) -> Result<bool, LuaScriptError> {
+    script.set_game_context(1, false, clears, gauges, bpms)?;
+    for phase in 0..3 {
+        match phase {
+            0 => script.init_into(commands)?,
+            1 => script.update_into(delta_seconds, commands)?,
+            _ => script.draw_into(commands)?,
+        }
+        let mut supported = true;
+        script.visit_resolved_draws(commands, scale, textures, |resolved| match resolved {
+            ResolvedLuaDraw::Sprite {
+                filename,
+                texture: _,
+                draw,
+            } => {
+                let Some(&dynamic_texture_index) = sprite_slots.get(filename) else {
+                    supported = false;
+                    return;
+                };
+                if !draw.opacity.is_finite()
+                    || !draw.rotation_degrees.is_finite()
+                    || draw.blend_mode == BlendMode::Sub
+                {
+                    supported = false;
+                    return;
+                }
+                let Some(anchor) = anchors.get_mut(*emitted) else {
+                    supported = false;
+                    return;
+                };
+                let wire_texture_slot =
+                    GameplaySpriteTexture::LuaBackground as u16 + dynamic_texture_index;
+                let (x, y, _, _) = draw.destination;
+                let velocity = anchor
+                    .filter(|previous| {
+                        previous.wire_texture_slot == wire_texture_slot
+                            && previous.source == draw.source
+                            && now_ms > previous.time_ms
+                            && now_ms - previous.time_ms <= 100.0
+                    })
+                    .map(|previous| {
+                        let scale = 1000.0 / (now_ms - previous.time_ms) as f32;
+                        ((x - previous.x) * scale, (y - previous.y) * scale)
+                    })
+                    .unwrap_or((0.0, 0.0));
+                let command = GameplaySpriteDraw {
+                    texture: GameplaySpriteTexture::LuaBackground,
+                    dynamic_texture_index: Some(dynamic_texture_index),
+                    source: draw.source,
+                    destination: draw.destination,
+                    opacity: draw.opacity,
+                    tint: draw.tint.unwrap_or(0xFFFF_FFFF),
+                    anchor_time_ms: now_ms as f32,
+                    velocity,
+                    rotation_degrees: draw.rotation_degrees,
+                    flip_x: false,
+                    blend_mode: draw.blend_mode,
+                };
+                if emit(command) {
+                    *anchor = Some(BackgroundSpriteAnchor {
+                        wire_texture_slot,
+                        source: draw.source,
+                        x,
+                        y,
+                        time_ms: now_ms,
+                    });
+                    *emitted += 1;
+                } else {
+                    supported = false;
+                }
+            }
+            ResolvedLuaDraw::Text { .. } | ResolvedLuaDraw::Number { .. } => {
+                supported = false;
+            }
+        })?;
+        if !supported {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn background_delta_seconds(now_ms: f64, last_ms: &mut Option<f64>) -> f32 {
+    let value = last_ms
+        .map(|previous| ((now_ms - previous).max(0.0) / 1000.0).min(0.1) as f32)
+        .unwrap_or(0.0);
+    *last_ms = Some(now_ms);
+    value
 }
 
 impl GameSkin {
     /// Load from a skin directory (SkinConfig.ini + includes + textures).
     pub fn load(dir: &std::path::Path) -> Result<GameSkin, String> {
-        let config = SkinConfig::load(dir).map_err(|e| e)?;
+        let config = SkinConfig::load(dir)?;
         let (cw, ch) = config.size2("Game_Notes_Size", (195, 195));
-        let notes =
-            texture::from_file(&dir.join("Graphics/5_Game/Notes.png"))
-                .map_err(|e| e.to_string())?;
+        let notes_animated = config.int2("Game_Notes_Anime", 1) != 0;
+        let notes = texture::from_file(&dir.join("Graphics/5_Game/Notes.png"))
+            .map_err(|e| e.to_string())?;
+        let mine = texture::from_file(&dir.join("Graphics/5_Game/Mine.png")).ok();
+        let swap = texture::from_file(&dir.join("Graphics/5_Game/Swap.png")).ok();
+        let adlib = texture::from_file(&dir.join("Graphics/5_Game/Adlib.png")).ok();
+        let kusu = texture::from_file(&dir.join("Graphics/5_Game/Kusu.png")).ok();
+        let fuse_roll = texture::from_file(&dir.join("Graphics/5_Game/FuseRoll.png")).ok();
         let judge = texture::from_file(&dir.join("Graphics/5_Game/Judge.png")).ok();
         let lane =
             texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_Main.png")).ok();
         let lane_gogo =
             texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_GoGo.png")).ok();
+        let lane_sub =
+            texture::from_file(&dir.join("Graphics/5_Game/12_Lane/Background_Sub.png")).ok();
+        let bar = texture::from_file(&dir.join("Graphics/5_Game/Bar.png")).ok();
         let senotes = texture::from_file(&dir.join("Graphics/5_Game/SENotes.png")).ok();
         let senotes_extension =
             texture::from_file(&dir.join("Graphics/5_Game/SENotes_Extension.png")).ok();
@@ -244,6 +2021,13 @@ impl GameSkin {
             };
             (get("Game_SENotes_Offset_X"), get("Game_SENotes_Offset_Y"))
         };
+        let notes_flash_cell = config.size2("Game_Effect_NotesFlash", (270, 270));
+        let notes_flash_frames = config
+            .get("Game_Effect_NotesFlash")
+            .and_then(|value| value.split(',').nth(2))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .max(1);
         let config_single = |key: &str, default: f32| -> f32 {
             config
                 .get(key)
@@ -251,18 +2035,66 @@ impl GameSkin {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(default)
         };
-        let lane_pos = (config_single("Game_Lane_X", 499.0), config_single("Game_Lane_Y", 288.0));
+        let config_point = |x_key: &str, y_key: &str, default: (f32, f32)| -> (f32, f32) {
+            (
+                config_single(x_key, default.0),
+                config_single(y_key, default.1),
+            )
+        };
+        let flying_notes_start = config_point(
+            "Game_Effect_FlyingNotes_StartPoint_X",
+            "Game_Effect_FlyingNotes_StartPoint_Y",
+            (621.0, 390.0),
+        );
+        let config_pair = |key: &str, default: (f32, f32)| -> (f32, f32) {
+            let values: Vec<f32> = config
+                .get(key)
+                .map(|value| {
+                    value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                values.first().copied().unwrap_or(default.0),
+                values.get(1).copied().unwrap_or(default.1),
+            )
+        };
+        let result_number_interval = config_pair("Result_Number_Interval", (33.0, 0.0));
+        let title_font = SkinFonts::load(dir, &config).main;
+        let background_up_script =
+            LuaScript::load(&dir.join("Graphics/5_Game/5_Background/Normal/Up/0/Script.lua")).ok();
+        let background_down_script =
+            LuaScript::load(&dir.join("Graphics/5_Game/5_Background/Normal/Down/0/Script.lua"))
+                .ok();
+        let lane_pos = (
+            config_single("Game_Lane_X", 499.0),
+            config_single("Game_Lane_Y", 287.0),
+        );
+        let lane_sub_pos = config_point(
+            "Game_Lane_Sub_X",
+            "Game_Lane_Sub_Y",
+            (lane_pos.0, lane_pos.1 + 201.0),
+        );
         let judge_move = {
             let raw = config.get("Game_Judge_Move");
             let parts: Vec<f32> = raw
-                .map(|v| v.split(',').map(|s| s.trim().parse().unwrap_or(0.0)).collect())
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().parse().unwrap_or(0.0))
+                        .collect()
+                })
                 .unwrap_or_default();
             (
                 parts.first().copied().unwrap_or(0.0),
-                parts.get(1).copied().unwrap_or(30.0),
+                parts.get(1).copied().unwrap_or(20.0),
             )
         };
-        let judge_pos = (config_single("Game_Judge_X", 546.0), config_single("Game_Judge_Y", 228.0));
+        let judge_pos = (
+            config_single("Game_Judge_X", 554.0),
+            config_single("Game_Judge_Y", 234.0),
+        );
         let combo_pos = (
             config_single("Game_Taiko_Combo_X", 401.0),
             config_single("Game_Taiko_Combo_Y", 401.0),
@@ -283,71 +2115,1685 @@ impl GameSkin {
                 values.get(2).copied().unwrap_or(60.0),
             )
         };
-        Ok(GameSkin {
+        let combo_scale = {
+            let values: Vec<f32> = config
+                .get("Game_Taiko_Combo_Scale")
+                .map(|value| {
+                    value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            [
+                values.first().copied().unwrap_or(1.0),
+                values.get(1).copied().unwrap_or(1.0),
+                values.get(2).copied().unwrap_or(0.9),
+            ]
+        };
+        let combo_ex_pos = (
+            config_single("Game_Taiko_Combo_Ex_X", combo_pos.0),
+            config_single("Game_Taiko_Combo_Ex_Y", combo_pos.1),
+        );
+        let combo_ex4_pos = (
+            config_single("Game_Taiko_Combo_Ex4_X", combo_ex_pos.0),
+            config_single("Game_Taiko_Combo_Ex4_Y", combo_ex_pos.1),
+        );
+        let combo_text_pos = (
+            config_single("Game_Taiko_Combo_Text_X", combo_pos.0),
+            config_single("Game_Taiko_Combo_Text_Y", combo_pos.1),
+        );
+        let mut skin = GameSkin {
             notes,
+            mine,
+            swap,
+            adlib,
+            kusu,
+            fuse_roll,
             judge,
             lane,
             lane_gogo,
+            lane_sub,
+            bar,
             senotes,
             senotes_extension,
             senote_cell: (senote_w, senote_h),
             senote_offset,
+            chip_effect: texture::from_file(&dir.join("Graphics/5_Game/ChipEffect.png")).ok(),
+            soul_explosion: texture::from_file(
+                &dir.join("Graphics/5_Game/7_Gauge/1P_Explosion.png"),
+            )
+            .ok(),
+            notes_flash_cell,
+            notes_flash_frames,
+            notes_flash_timer_ms: config_single("Game_Effect_NotesFlash_Timer", 20.0).max(1.0),
+            flying_notes_start,
+            flying_notes_endpoint: config_point(
+                "Game_Effect_FlyingNotes_EndPoint_X",
+                "Game_Effect_FlyingNotes_EndPoint_Y",
+                (1833.0, 246.0),
+            ),
+            flying_notes_sine: config_single("Game_Effect_FlyingNotes_Sine", 330.0),
+            flying_notes_timer_ms: config_single("Game_Effect_FlyingNotes_Timer", 4.0).max(1.0),
             lane_pos,
+            lane_sub_pos,
             judge_move,
             judge_pos,
             notes_cell_w: cw,
             notes_cell_h: ch,
+            notes_animated,
             resolution: config.resolution(),
             combo: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo.png")).ok(),
+            combo_big: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Big.png")).ok(),
+            combo_midium: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Midium.png"))
+                .ok(),
+            combo_huge: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Huge.png"))
+                .ok(),
             combo_cell: config.size2("Game_Taiko_Combo_Size", (60, 72)),
             combo_padding,
+            combo_scale,
             combo_pos,
+            combo_ex_pos,
+            combo_ex4_pos,
+            combo_text: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Text.png"))
+                .ok(),
+            combo_guides: [
+                texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Guide0.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Guide1.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Guide2.png")).ok(),
+            ],
+            combo_effect: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Combo_Effect.png"))
+                .ok(),
+            combo_text_pos,
+            taiko_background: texture::from_file(
+                &dir.join("Graphics/5_Game/6_Taiko/1P_Background.png"),
+            )
+            .ok(),
+            taiko_base: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Base.png")).ok(),
+            taiko_don: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Don.png")).ok(),
+            taiko_ka: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Ka.png")).ok(),
+            taiko_frame: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/1P_Frame.png")).ok(),
+            gauge_base: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/1P_Base.png")).ok(),
+            gauge: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/1P.png")).ok(),
+            score: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Score.png")).ok(),
+            judge_meter: texture::from_file(&dir.join("Graphics/5_Game/Judge_Meter.png")).ok(),
+            result_number: texture::from_file(&dir.join("Graphics/6_Result/Number.png")).ok(),
+            judge_meter_pos: config_pair("Game_Judge_Meter", (0.0, 540.0)),
+            judge_count_pos: [
+                config_pair("Game_Judge_Meter_Perfect", (153.0, 741.0)),
+                config_pair("Game_Judge_Meter_Good", (153.0, 798.0)),
+                config_pair("Game_Judge_Meter_Miss", (153.0, 855.0)),
+                config_pair("Game_Judge_Meter_Roll", (153.0, 951.0)),
+            ],
+            judge_rate_pos: [
+                config_pair("Game_Judge_Meter_HitRate", (309.0, 654.0)),
+                config_pair("Game_Judge_Meter_PerfectRate", (309.0, 741.0)),
+                config_pair("Game_Judge_Meter_GoodRate", (309.0, 798.0)),
+                config_pair("Game_Judge_Meter_MissRate", (309.0, 855.0)),
+            ],
+            result_number_interval,
+            auto_icon: texture::from_file(&dir.join("Graphics/5_Game/21_ModIcons/Auto.png")).ok(),
+            auto_icon_pos: config_pair("Game_Taiko_ModIcons", (120.0, 354.0)),
+            score_add: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Score_1P.png")).ok(),
+            score_add_pos: config_point("Game_Score_Add_X", "Game_Score_Add_Y", (20.0, 186.0)),
+            course_symbols: [
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Easy.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Normal.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Hard.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Oni.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Edit.png")).ok(),
+            ],
+            course_symbol_pos: (
+                config_single("Game_CourseSymbol_X", -6.0),
+                config_single("Game_CourseSymbol_Y", 350.0),
+            ),
+            course_symbol_backs: [
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Easy_Back.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Normal_Back.png"))
+                    .ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Hard_Back.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Oni_Back.png")).ok(),
+                texture::from_file(&dir.join("Graphics/5_Game/4_CourseSymbol/Edit_Back.png")).ok(),
+            ],
+            course_symbol_back_pos: (
+                config_single("Game_CourseSymbol_Back_X", 420.0),
+                config_single("Game_CourseSymbol_Back_Y", -165.0),
+            ),
+            genre_template: texture::from_file(&dir.join("Graphics/5_Game/13_GENRE/Template.png"))
+                .ok(),
+            title_font,
+            music_name_pos: config_point("Game_MusicName_X", "Game_MusicName_Y", (1890.0, 36.0)),
+            music_name_max_width: config_single("Game_MusicName_MaxWidth", 990.0),
+            music_name_font_size: config_single("Game_MusicName_FontSize", 41.0),
+            genre_pos: config_point("Game_Genre_X", "Game_Genre_Y", (1523.0, 105.0)),
+            genre_text_offset: {
+                let values: Vec<f32> = config
+                    .get("Game_GenreText_Offset")
+                    .map(|value| {
+                        value
+                            .split(',')
+                            .filter_map(|part| part.trim().parse().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (
+                    values.first().copied().unwrap_or(218.0),
+                    values.get(1).copied().unwrap_or(35.0),
+                )
+            },
+            genre_text_font_size: config_single("Game_GenreText_FontSize", 18.0),
+            clear: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/Clear.png")).ok(),
+            clear_text_pos: config_point(
+                "Game_Gauge_ClearText_X",
+                "Game_Gauge_ClearText_Y",
+                (1557.0, 216.0),
+            ),
+            clear_text_rect: config.rect4("Game_Gauge_ClearText_Rect", (0, 66, 87, 36)),
+            clear_text_clear_rect: config
+                .rect4("Game_Gauge_ClearText_Clear_Rect", (87, 66, 87, 36)),
+            soul: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/Soul.png")).ok(),
+            soul_pos: config_point("Gauge_Soul_X", "Gauge_Soul_Y", (1776.0, 188.0)),
+            nameplate: NameplateSkin::load(dir, &config),
+            background_up_1st: texture::from_file(
+                &dir.join("Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_1st.png"),
+            )
+            .ok(),
+            background_up_2nd: texture::from_file(
+                &dir.join("Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_2nd.png"),
+            )
+            .ok(),
+            background_up_3rd: texture::from_file(
+                &dir.join("Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_3rd.png"),
+            )
+            .ok(),
+            background_down: texture::from_file(
+                &dir.join("Graphics/5_Game/5_Background/Normal/Down/0/Down.png"),
+            )
+            .ok(),
+            background_down_scroll: texture::from_file(
+                &dir.join("Graphics/5_Game/5_Background/Normal/Down/0/Down_Scroll.png"),
+            )
+            .ok(),
+            taiko_background_pos: config_point(
+                "Game_Taiko_Background_X",
+                "Game_Taiko_Background_Y",
+                (0.0, 276.0),
+            ),
+            taiko_pos: config_point("Game_Taiko_X", "Game_Taiko_Y", (308.0, 309.0)),
+            taiko_frame_pos: config_point(
+                "Game_Taiko_Frame_X",
+                "Game_Taiko_Frame_Y",
+                (494.0, 204.0),
+            ),
+            gauge_pos: config_point("Game_Gauge_X", "Game_Gauge_Y", (738.0, 216.0)),
+            gauge_rect: config.rect4("Game_Gauge_Rect", (0, 0, 1050, 66)),
+            score_pos: config_point("Game_Score_X", "Game_Score_Y", (38.0, 344.0)),
+            score_cell: config.size2("Game_Score_Size", (39, 51)),
+            score_padding: config_single("Game_Score_Padding", 32.0),
+            background_up_script,
+            background_down_script,
+            background_up_commands: Vec::new(),
+            background_down_commands: Vec::new(),
+            background_up_script_textures: HashMap::new(),
+            background_down_script_textures: HashMap::new(),
+            background_up_sprite_slots: HashMap::new(),
+            background_down_sprite_slots: HashMap::new(),
+            background_sprite_assets: Vec::new(),
+            background_up_script_last_ms: None,
+            background_down_script_last_ms: None,
+            background_sprite_stream_disabled: false,
+            background_sprite_anchors: [None; MAX_BACKGROUND_SPRITES],
+            gameplay_background_cache: None,
+            gameplay_background_overlay_cache: None,
+            gameplay_static_cache: None,
+        };
+        skin.prime_background_sprite_assets(dir);
+        Ok(skin)
+    }
+
+    fn prime_background_sprite_assets(&mut self, skin_root: &std::path::Path) {
+        let mut path_slots = HashMap::new();
+        let up_ok = if let Some(runtime_script) = &self.background_up_script {
+            let probe_path = runtime_script.script_dir().join("Script.lua");
+            LuaScript::load(&probe_path).is_ok_and(|mut probe| {
+                prime_lua_background_assets(
+                    &mut probe,
+                    &mut self.background_up_commands,
+                    &mut self.background_up_script_textures,
+                    &mut self.background_up_sprite_slots,
+                    skin_root,
+                    &mut self.background_sprite_assets,
+                    &mut path_slots,
+                )
+                .unwrap_or(false)
+            })
+        } else {
+            false
+        };
+        let down_ok = up_ok
+            && if let Some(runtime_script) = &self.background_down_script {
+                let probe_path = runtime_script.script_dir().join("Script.lua");
+                LuaScript::load(&probe_path).is_ok_and(|mut probe| {
+                    prime_lua_background_assets(
+                        &mut probe,
+                        &mut self.background_down_commands,
+                        &mut self.background_down_script_textures,
+                        &mut self.background_down_sprite_slots,
+                        skin_root,
+                        &mut self.background_sprite_assets,
+                        &mut path_slots,
+                    )
+                    .unwrap_or(false)
+                })
+            } else {
+                false
+            };
+        if !down_ok || self.background_sprite_assets.is_empty() {
+            self.background_sprite_stream_disabled = true;
+            self.background_sprite_assets.clear();
+            self.background_up_sprite_slots.clear();
+            self.background_down_sprite_slots.clear();
+        }
+    }
+
+    pub fn background_sprite_asset_paths(&self) -> impl Iterator<Item = &str> {
+        self.background_sprite_assets
+            .iter()
+            .map(|asset| asset.relative_path.as_str())
+    }
+
+    /// Emit the OpenTaiko gameplay background scripts as indexed GPU sprites.
+    /// If a command needs a CPU-only operation, leave this session on the
+    /// established pixel renderer rather than silently omitting that layer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_gameplay_background_sprites(
+        &mut self,
+        scale: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        if self.background_sprite_stream_disabled {
+            return false;
+        }
+
+        let clears = [is_clear];
+        let gauges = [gauge];
+        let bpms = [bpm];
+        let up_delta = background_delta_seconds(now_ms, &mut self.background_up_script_last_ms);
+        let down_delta = background_delta_seconds(now_ms, &mut self.background_down_script_last_ms);
+        let mut emitted = 0;
+
+        let up_ok = if let Some(script) = self.background_up_script.as_mut() {
+            write_lua_background_sprites(
+                script,
+                &mut self.background_up_commands,
+                &mut self.background_up_script_textures,
+                scale,
+                &clears,
+                &gauges,
+                &bpms,
+                &self.background_up_sprite_slots,
+                up_delta,
+                now_ms,
+                &mut self.background_sprite_anchors,
+                &mut emitted,
+                &mut emit,
+            )
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let down_ok = if up_ok {
+            if let Some(script) = self.background_down_script.as_mut() {
+                write_lua_background_sprites(
+                    script,
+                    &mut self.background_down_commands,
+                    &mut self.background_down_script_textures,
+                    scale,
+                    &clears,
+                    &gauges,
+                    &bpms,
+                    &self.background_down_sprite_slots,
+                    down_delta,
+                    now_ms,
+                    &mut self.background_sprite_anchors,
+                    &mut emitted,
+                    &mut emit,
+                )
+                .unwrap_or(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !down_ok || emitted == 0 {
+            eprintln!(
+                "tja-skin: background Script.lua command set is not hardware-renderable; keeping the CPU background renderer"
+            );
+            self.background_sprite_stream_disabled = true;
+            return false;
+        }
+        true
+    }
+
+    /// Draw the gameplay labels in the legacy combined order.
+    ///
+    /// The stage painter uses the two specialized methods below so the gauge
+    /// status remains in the gauge layer while the title/genre panel is drawn
+    /// at OpenTaiko's late panel-string layer.
+    pub fn draw_game_labels(
+        &mut self,
+        frame: &mut Frame,
+        title: &str,
+        genre: &str,
+        gauge: f32,
+        gs: f32,
+    ) {
+        self.draw_game_panel_labels(frame, title, genre, gs);
+        self.draw_game_gauge_labels(frame, gauge, gs);
+    }
+
+    /// Draw title and genre at OpenTaiko's late `actPanel` layer.
+    pub fn draw_game_panel_labels(&mut self, frame: &mut Frame, title: &str, genre: &str, gs: f32) {
+        if let Some(font) = self.title_font.as_mut() {
+            let base_size = self.music_name_font_size * gs;
+            let max_width = self.music_name_max_width * gs;
+            let measured = font.measure_text(title, base_size);
+            let size = if measured > max_width && measured > 0.0 {
+                (base_size * max_width / measured).max(1.0)
+            } else {
+                base_size
+            };
+            let right = self.music_name_pos.0 * gs;
+            let top = self.music_name_pos.1 * gs;
+            let title_center = right - font.measure_text(title, size) / 2.0;
+            numbers::draw_outlined_text(
+                font,
+                frame,
+                title,
+                title_center,
+                top,
+                size,
+                0xFFFFFFFF,
+                0xFF101010,
+                2.0 * gs,
+            );
+
+            if let Some(template) = &self.genre_template {
+                let (gx, gy) = self.genre_pos;
+                template.blit_tinted(
+                    frame,
+                    0,
+                    0,
+                    template.width,
+                    template.height,
+                    gx * gs,
+                    gy * gs,
+                    template.width as f32 * gs,
+                    template.height as f32 * gs,
+                    genre_panel_color(genre),
+                );
+                let text_x = (gx + self.genre_text_offset.0) * gs;
+                let text_y = (gy + self.genre_text_offset.1) * gs;
+                let genre_size = self.genre_text_font_size * gs;
+                numbers::draw_outlined_text(
+                    font,
+                    frame,
+                    genre,
+                    text_x,
+                    text_y,
+                    genre_size,
+                    0xFFFFFFFF,
+                    0xFF202020,
+                    1.5 * gs,
+                );
+            }
+        }
+    }
+
+    /// Draw clear state and soul marker in the gauge layer.
+    pub fn draw_game_gauge_labels(&self, frame: &mut Frame, gauge: f32, gs: f32) {
+        let commands = self.gauge_taiko_sprite_commands(gauge, false, false, gs);
+        for command in commands[2..4].iter().flatten().copied() {
+            self.draw_gameplay_sprite(frame, command);
+        }
+    }
+
+    /// Draw the default P1 SimpleStyle nameplate. OpenTaiko's Lua module
+    /// composes independent base/title/dan/player sprites and centers each
+    /// text item at the configured offsets; keep that same layering here.
+    pub fn draw_nameplate(&mut self, frame: &mut Frame, gs: f32) {
+        let (x, y) = self.nameplate.position();
+        self.draw_nameplate_at(frame, gs, x, y);
+    }
+
+    /// Draw the same nameplate at a scene-specific OpenTaiko coordinate.
+    pub fn draw_nameplate_at(&mut self, frame: &mut Frame, gs: f32, x: f32, y: f32) {
+        self.nameplate
+            .draw(frame, gs, x, y, self.title_font.as_mut());
+    }
+
+    /// Draw the SimpleStyle Normal background layers from its bundled
+    /// OpenTaiko Script.lua. The animation is tied to the audio clock so a
+    /// 30/60/120Hz display cannot change its position or timing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_game_background(
+        &mut self,
+        frame: &mut Frame,
+        fallback: u32,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+    ) {
+        let mut cache = self
+            .gameplay_background_cache
+            .take()
+            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, bpm));
+        self.draw_game_background_cached(
+            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, bpm,
+        );
+        self.gameplay_background_cache = Some(cache);
+    }
+
+    /// Draw the same background into a logical viewport without sharing the
+    /// full-frame cache. The Android shell uses this for the lower 540 logical
+    /// pixels, which are not covered by the lane/HUD overlay.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_game_background_overlay(
+        &mut self,
+        frame: &mut Frame,
+        fallback: u32,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+    ) {
+        let mut cache = self
+            .gameplay_background_overlay_cache
+            .take()
+            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, bpm));
+        self.draw_game_background_cached(
+            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, bpm,
+        );
+        self.gameplay_background_overlay_cache = Some(cache);
+    }
+
+    fn new_background_cache(gauge: f32, is_clear: bool, bpm: f32) -> GameplayBackgroundCache {
+        GameplayBackgroundCache {
+            pixels: Vec::new(),
+            width: 0,
+            height: 0,
+            last_ms: None,
+            gauge,
+            is_clear,
+            bpm,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_game_background_cached(
+        &mut self,
+        cache: &mut GameplayBackgroundCache,
+        frame: &mut Frame,
+        fallback: u32,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+    ) {
+        let dimensions_changed = cache.width != frame.width || cache.height != frame.height;
+        let clock_due = cache
+            .last_ms
+            .map(|last| now_ms - last >= 16.0)
+            .unwrap_or(true);
+        let context_changed = cache.is_clear != is_clear
+            || (cache.gauge - gauge).abs() > 0.01
+            || (cache.bpm - bpm).abs() > 0.01;
+        if dimensions_changed {
+            cache.width = frame.width;
+            cache.height = frame.height;
+            cache.pixels.resize(frame.width * frame.height, 0);
+            cache.last_ms = None;
+        }
+
+        if dimensions_changed || clock_due || context_changed {
+            let mut cached_frame = Frame::new_viewport(
+                &mut cache.pixels,
+                cache.width,
+                cache.height,
+                frame.origin_x,
+                frame.origin_y,
+            );
+            // Script backgrounds move between frames. Reusing the previous
+            // raster without clearing leaves trails where tiled sprites were.
+            cached_frame.fill(0);
+            if !self.draw_script_background(&mut cached_frame, gs, now_ms, gauge, is_clear, bpm) {
+                self.draw_static_game_background(&mut cached_frame, fallback, gs, now_ms);
+            }
+            cache.last_ms = Some(now_ms);
+            cache.gauge = gauge;
+            cache.is_clear = is_clear;
+            cache.bpm = bpm;
+        }
+
+        frame.pixels.copy_from_slice(&cache.pixels);
+    }
+
+    /// Draw and retain the gameplay layers whose pixels do not change at the
+    /// display cadence. The retained image is rebuilt from the audio clock at
+    /// most 60Hz, then copied for each presentation frame before dynamic
+    /// notes/judgement layers are drawn.
+    ///
+    /// The Android shell uses [`draw_gameplay_static_foreground`] for the
+    /// transparent retained surface and draws the Script.lua background in a
+    /// separate full-screen layer. Keeping this method as the combined path
+    /// preserves the desktop/test renderer and its single-frame golden output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gameplay_static(
+        &mut self,
+        frame: &mut Frame,
+        layout: &tja_render::GameplayLayout,
+        fallback: u32,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+        title: &str,
+        genre: &str,
+        course_index: i32,
+        auto_play: bool,
+    ) {
+        let mut cache = self
+            .gameplay_static_cache
+            .take()
+            .unwrap_or(GameplayStaticCache {
+                pixels: Vec::new(),
+                width: 0,
+                height: 0,
+                last_ms: None,
+            });
+        let dimensions_changed = cache.width != frame.width || cache.height != frame.height;
+        if dimensions_changed {
+            cache.width = frame.width;
+            cache.height = frame.height;
+            cache.pixels.resize(frame.width * frame.height, 0);
+            cache.last_ms = None;
+        }
+        // The moving background and all gameplay HUD/notes are now separate
+        // layers. Once this retained scene exists, rebuilding it at 15Hz only
+        // burns CPU and starves the display scheduler without changing a
+        // visible pixel.
+        if dimensions_changed || cache.last_ms.is_none() {
+            let mut cached = Frame::new(&mut cache.pixels, cache.width, cache.height);
+            self.draw_game_background(&mut cached, fallback, gs, now_ms, gauge, is_clear, bpm);
+            self.draw_gameplay_static_foreground(
+                &mut cached,
+                layout,
+                gs,
+                title,
+                genre,
+                course_index,
+                auto_play,
+            );
+            cache.last_ms = Some(now_ms);
+        }
+        frame.pixels.copy_from_slice(&cache.pixels);
+        self.gameplay_static_cache = Some(cache);
+    }
+
+    /// Draw the retained gameplay foreground without the animated background.
+    ///
+    /// Android composites this transparent layer above the independently
+    /// refreshed Script.lua background. The lane itself remains in the live
+    /// overlay because GOGO state, notes and hit effects change with the
+    /// audio clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gameplay_static_foreground(
+        &mut self,
+        frame: &mut Frame,
+        layout: &tja_render::GameplayLayout,
+        gs: f32,
+        title: &str,
+        genre: &str,
+        course_index: i32,
+        auto_play: bool,
+    ) {
+        // OpenTaiko calls DrawBackSymbol from CActImplLaneTaiko before
+        // painting the lane background. Keep the large difficulty mark in
+        // this retained foreground so it stays above the animated backdrop.
+        self.draw_course_symbol_back(frame, course_index, gs);
+
+        let fallback_lane_height = layout.note_radius * 2.0 + 24.0;
+        let lane_x = self.lane_pos.0 * gs;
+        let lane_top = self.lane_pos.1 * gs;
+        let lane_texture = self.lane.as_ref().or(self.lane_gogo.as_ref());
+        let (lane_left, lane_top, lane_width, lane_height) = match lane_texture {
+            Some(lane) => (
+                lane_x,
+                lane_top,
+                lane.width as f32 * gs,
+                lane.height as f32 * gs,
+            ),
+            None => (
+                0.0,
+                layout.lane_y - fallback_lane_height / 2.0,
+                layout.resolution_x,
+                fallback_lane_height,
+            ),
+        };
+        match self.lane.as_ref().or(self.lane_gogo.as_ref()) {
+            Some(lane) => lane.blit(
+                frame,
+                0,
+                0,
+                lane.width,
+                lane.height,
+                lane_left,
+                lane_top,
+                lane_width,
+                lane_height,
+            ),
+            None => frame.fill_rect(
+                lane_left,
+                lane_top,
+                lane_width,
+                lane_height,
+                layout.lane_color,
+            ),
+        }
+        if let Some(sub) = &self.lane_sub {
+            sub.blit(
+                frame,
+                0,
+                0,
+                sub.width,
+                sub.height,
+                self.lane_sub_pos.0 * gs,
+                self.lane_sub_pos.1 * gs,
+                sub.width as f32 * gs,
+                sub.height as f32 * gs,
+            );
+        }
+        self.draw_taiko_frame(frame, gs);
+        if !self.draw_judge_frame(frame, layout.judge_x, layout.note_y, gs) {
+            frame.fill_circle(
+                layout.judge_frame_x,
+                layout.judge_frame_y,
+                layout.note_radius + 10.0,
+                0xFF30_3030,
+            );
+            frame.fill_circle(
+                layout.judge_frame_x,
+                layout.judge_frame_y,
+                layout.note_radius - 4.0,
+                0xFF18_1818,
+            );
+        }
+
+        if let Some(background) = &self.taiko_background {
+            let (x, y) = self.taiko_background_pos;
+            background.blit(
+                frame,
+                0,
+                0,
+                background.width,
+                background.height,
+                x * gs,
+                y * gs,
+                background.width as f32 * gs,
+                background.height as f32 * gs,
+            );
+        }
+        self.draw_taiko(frame, false, false, gs);
+        self.draw_course_symbol(frame, course_index, gs);
+        self.draw_nameplate(frame, gs);
+        self.draw_game_panel_labels(frame, title, genre, gs);
+        if auto_play {
+            self.draw_auto_icon(frame, gs);
+        }
+    }
+
+    /// Draw the gameplay pixels that follow the audio clock. The Android
+    /// shell composites this compact layer over the retained full-resolution
+    /// scene, keeping score, gauge, hit feedback, and notes independent from
+    /// the expensive background upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gameplay_dynamic(
+        &self,
+        frame: &mut Frame,
+        layout: &tja_render::GameplayLayout,
+        scene: &tja_render::SceneState,
+        gs: f32,
+        judge_anim: Option<(usize, f32)>,
+    ) {
+        let mut unused_timings = [0u64; 4];
+        self.draw_gameplay_dynamic_with_timing(
+            frame,
+            layout,
+            scene,
+            gs,
+            judge_anim,
+            false,
+            &mut unused_timings,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_gameplay_dynamic_with_timing(
+        &self,
+        frame: &mut Frame,
+        layout: &tja_render::GameplayLayout,
+        scene: &tja_render::SceneState,
+        gs: f32,
+        judge_anim: Option<(usize, f32)>,
+        skip_hardware_sprites: bool,
+        timings_ns: &mut [u64; 4],
+    ) {
+        let stage_start = Instant::now();
+        if !skip_hardware_sprites {
+            self.draw_gauge(frame, scene.gauge, gs);
+            self.draw_game_gauge_labels(frame, scene.gauge, gs);
+
+            if !self.draw_taiko_flash(frame, scene.don_flash, scene.kat_flash, gs) {
+                let flash = scene.don_flash || scene.kat_flash;
+                let flash_grow = if flash { 14.0 } else { 0.0 };
+                frame.fill_circle(
+                    layout.drum_cx,
+                    layout.drum_cy,
+                    layout.drum_radius + flash_grow / 2.0,
+                    layout.drum_rim_color,
+                );
+                let face_color = if flash {
+                    tja_render::blend_colors(layout.drum_face_color, 0xFF, 0xD0, 0x60, 0.45)
+                } else {
+                    layout.drum_face_color
+                };
+                frame.fill_circle(
+                    layout.drum_cx,
+                    layout.drum_cy,
+                    layout.drum_radius - 14.0 + flash_grow,
+                    face_color,
+                );
+            }
+        }
+        timings_ns[0] = stage_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        let stage_start = Instant::now();
+        if !skip_hardware_sprites {
+            if scene.hit_effects.is_empty() {
+                self.draw_hit_effect(
+                    frame,
+                    scene.hit_effect_elapsed_ms,
+                    scene.hit_effect_column,
+                    gs,
+                );
+            } else {
+                for effect in &scene.hit_effects {
+                    self.draw_hit_effect(frame, effect.elapsed_ms, effect.column, gs);
+                }
+            }
+        }
+        timings_ns[1] = stage_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        let stage_start = Instant::now();
+        if !skip_hardware_sprites {
+            for flying in &scene.flying_notes {
+                self.draw_flying_note(frame, flying.elapsed_ms, flying.column, gs);
+            }
+        }
+        timings_ns[2] = stage_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        let stage_start = Instant::now();
+        if !skip_hardware_sprites {
+            let combo_guide = if scene.bad > 0 {
+                0
+            } else if scene.good > 0 {
+                1
+            } else {
+                2
+            };
+            if scene.combo > 0
+                && !self.draw_combo(
+                    frame,
+                    scene.combo,
+                    gs,
+                    scene.score_add_elapsed_ms,
+                    combo_guide,
+                )
+            {
+                let (cx, cy, cs) = (layout.combo_x, layout.combo_y, 4.0);
+                for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
+                    draw_decimal(frame, scene.combo, cx + ox, cy + oy, cs, 0xFF000000);
+                }
+                draw_decimal(frame, scene.combo, cx, cy, cs, 0xFFFFFFFF);
+            }
+            self.draw_score(frame, scene.score, gs);
+            self.draw_score_add(frame, scene.score_add, scene.score_add_elapsed_ms, gs);
+            if let Some((row, elapsed_ms)) = judge_anim {
+                self.draw_judge_popup(
+                    frame,
+                    row,
+                    self.judge_pos.0,
+                    self.judge_pos.1,
+                    gs,
+                    elapsed_ms,
+                );
+            }
+        }
+        timings_ns[3] = stage_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+    }
+
+    /// Draw one OpenTaiko FlyingNotes sprite between its configured start and
+    /// endpoint. The source row is the same row used by DisplayNote's flying
+    /// note overload (Game_Notes_Size[1] * 3).
+    pub fn draw_flying_note(
+        &self,
+        frame: &mut Frame,
+        elapsed_ms: f32,
+        note_column: usize,
+        gs: f32,
+    ) -> bool {
+        let Some(command) = self.flying_note_sprite(elapsed_ms, note_column, gs) else {
+            return false;
+        };
+        self.draw_gameplay_sprite(frame, command)
+    }
+
+    pub fn flying_note_sprite(
+        &self,
+        elapsed_ms: f32,
+        note_column: usize,
+        gs: f32,
+    ) -> Option<GameplaySpriteDraw> {
+        let duration_ms = 140.0 * self.flying_notes_timer_ms.max(1.0);
+        if !(0.0..=duration_ms).contains(&elapsed_ms) {
+            return None;
+        }
+        let progress = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+        let x = self.flying_notes_start.0
+            + (self.flying_notes_endpoint.0 - self.flying_notes_start.0) * progress;
+        let y = self.flying_notes_start.1
+            + (self.flying_notes_endpoint.1 - self.flying_notes_start.1) * progress
+            - (progress * std::f32::consts::PI).sin() * self.flying_notes_sine;
+        let cell_w = self.notes_cell_w as usize;
+        let cell_h = self.notes_cell_h as usize;
+        let source_x = note_column.saturating_mul(cell_w);
+        let source_y = cell_h.saturating_mul(3);
+        if cell_w == 0
+            || cell_h == 0
+            || source_x + cell_w > self.notes.width
+            || source_y + cell_h > self.notes.height
+        {
+            return None;
+        }
+        let width = cell_w as f32 * gs;
+        let height = cell_h as f32 * gs;
+        Some(GameplaySpriteDraw {
+            texture: GameplaySpriteTexture::Notes,
+            dynamic_texture_index: None,
+            source: (source_x, source_y, cell_w, cell_h),
+            destination: (x * gs - width / 2.0, y * gs - height / 2.0, width, height),
+            opacity: 1.0,
+            tint: 0xFFFF_FFFF,
+            anchor_time_ms: 0.0,
+            velocity: (0.0, 0.0),
+            rotation_degrees: 0.0,
+            flip_x: false,
+            blend_mode: BlendMode::Normal,
         })
     }
 
-    /// Draw skin digits centred on the OpenTaiko combo position. Returns true
-    /// when Combo.png was available; callers can keep a text fallback for
-    /// skins that do not provide the optional asset.
-    pub fn draw_combo(&self, frame: &mut Frame, value: u32, gs: f32) -> bool {
-        let Some(texture) = &self.combo else {
-            return false;
-        };
-        if value == 0 {
-            return true;
+    /// Draw OpenTaiko's CActImplChipEffects pair: the soul-gauge explosion
+    /// sheet and the yellow/white note-column chip sprite at its endpoint.
+    pub fn draw_hit_effect(
+        &self,
+        frame: &mut Frame,
+        elapsed_ms: f32,
+        note_column: usize,
+        gs: f32,
+    ) -> bool {
+        let commands = self.hit_effect_sprites(elapsed_ms, note_column, gs);
+        let mut drawn = false;
+        for command in commands.into_iter().flatten() {
+            drawn |= self.draw_gameplay_sprite(frame, command);
         }
-        let (cell_w, cell_h) = (self.combo_cell.0 as usize, self.combo_cell.1 as usize);
-        if cell_w == 0 || cell_h == 0 || cell_w > texture.width || cell_h > texture.height {
+        drawn
+    }
+
+    pub fn hit_effect_sprites(
+        &self,
+        elapsed_ms: f32,
+        note_column: usize,
+        gs: f32,
+    ) -> [Option<GameplaySpriteDraw>; 2] {
+        if !(0.0..=408.0).contains(&elapsed_ms) {
+            return [None, None];
+        }
+        let (x, y) = self.flying_notes_endpoint;
+        let mut commands = [None, None];
+        let (flash_w, flash_h) = self.notes_flash_cell;
+        if let Some(explosion) = &self.soul_explosion {
+            let available_frames = (explosion.width / flash_w.max(1) as usize).max(1);
+            let frame_count = self.notes_flash_frames.min(available_frames).max(1);
+            let timer = self.notes_flash_timer_ms.max(1.0);
+            let explosion_active = elapsed_ms < timer * frame_count as f32;
+            let frame_index = ((elapsed_ms / timer) as usize).min(frame_count - 1);
+            if explosion_active
+                && flash_w > 0
+                && flash_h > 0
+                && frame_index * flash_w as usize + flash_w as usize <= explosion.width
+                && flash_h as usize <= explosion.height
+            {
+                let width = flash_w as f32 * gs;
+                let height = flash_h as f32 * gs;
+                commands[0] = Some(GameplaySpriteDraw {
+                    texture: GameplaySpriteTexture::SoulExplosion,
+                    dynamic_texture_index: None,
+                    source: (
+                        frame_index * flash_w as usize,
+                        0,
+                        flash_w as usize,
+                        flash_h as usize,
+                    ),
+                    destination: (x * gs - width / 2.0, y * gs - height / 2.0, width, height),
+                    opacity: 1.0,
+                    tint: 0xFFFF_FFFF,
+                    anchor_time_ms: 0.0,
+                    velocity: (0.0, 0.0),
+                    rotation_degrees: 0.0,
+                    flip_x: false,
+                    blend_mode: BlendMode::Normal,
+                });
+            }
+        }
+
+        if let Some(chip) = &self.chip_effect {
+            let cell_w = self.notes_cell_w as usize;
+            let cell_h = self.notes_cell_h as usize;
+            let tick = ((elapsed_ms / 17.0) as usize).min(23);
+            let chip_state = if tick < 12 {
+                (tick as f32 * (20.0 / 255.0), 0xFFFFFF00)
+            } else if tick > 12 && tick < 24 {
+                (
+                    (1.0 - (tick.saturating_sub(10) as f32 * (18.0 / 255.0))).max(0.0),
+                    0xFFFFFFFF,
+                )
+            } else {
+                (0.0, 0xFFFFFFFF)
+            };
+            let source_x = note_column.saturating_mul(cell_w);
+            if cell_w > 0
+                && cell_h > 0
+                && source_x + cell_w <= chip.width
+                && cell_h <= chip.height
+                && chip_state.0 > 0.0
+            {
+                let width = cell_w as f32 * gs;
+                let height = cell_h as f32 * gs;
+                commands[1] = Some(GameplaySpriteDraw {
+                    texture: GameplaySpriteTexture::ChipEffect,
+                    dynamic_texture_index: None,
+                    source: (source_x, 0, cell_w, cell_h),
+                    destination: (x * gs - width / 2.0, y * gs - height / 2.0, width, height),
+                    opacity: chip_state.0,
+                    tint: chip_state.1,
+                    anchor_time_ms: 0.0,
+                    velocity: (0.0, 0.0),
+                    rotation_degrees: 0.0,
+                    flip_x: false,
+                    blend_mode: BlendMode::Normal,
+                });
+            }
+        }
+        commands
+    }
+
+    /// Draw only the short hit overlay over the retained taiko base.
+    pub fn draw_taiko_flash(
+        &self,
+        frame: &mut Frame,
+        don_flash: bool,
+        kat_flash: bool,
+        gs: f32,
+    ) -> bool {
+        if self.taiko_base.is_none() {
             return false;
         }
-        let digits = value.to_string();
-        let spacing = match digits.len() {
-            0 | 1 => cell_w as f32,
-            2 => self.combo_padding.0,
-            3 => self.combo_padding.1,
-            _ => self.combo_padding.2,
+        let commands = self.gauge_taiko_sprite_commands(0.0, don_flash, kat_flash, gs);
+        if let Some(command) = commands[4] {
+            self.draw_gameplay_sprite(frame, command);
+        }
+        true
+    }
+
+    fn draw_script_background(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+    ) -> bool {
+        let clears = [is_clear];
+        let gauges = [gauge];
+        let bpms = [bpm];
+        let up_delta = background_delta_seconds(now_ms, &mut self.background_up_script_last_ms);
+        let down_delta = background_delta_seconds(now_ms, &mut self.background_down_script_last_ms);
+
+        let up_ok = match self.background_up_script.as_mut() {
+            Some(script) => draw_lua_background(
+                script,
+                &mut self.background_up_commands,
+                &mut self.background_up_script_textures,
+                frame,
+                gs,
+                &clears,
+                &gauges,
+                &bpms,
+                up_delta,
+            ),
+            None => return false,
         };
-        let total_width = cell_w as f32 + spacing * (digits.len().saturating_sub(1) as f32);
-        let left = self.combo_pos.0 * gs - total_width * gs / 2.0;
-        let top = self.combo_pos.1 * gs - cell_h as f32 * gs / 2.0;
-        for (index, digit) in digits.bytes().take(10).enumerate() {
-            let digit = (digit.saturating_sub(b'0') as usize).min(9);
+        if let Err(error) = up_ok {
+            eprintln!("tja-skin gameplay up Lua: {error}");
+            return false;
+        }
+
+        let down_ok = match self.background_down_script.as_mut() {
+            Some(script) => draw_lua_background(
+                script,
+                &mut self.background_down_commands,
+                &mut self.background_down_script_textures,
+                frame,
+                gs,
+                &clears,
+                &gauges,
+                &bpms,
+                down_delta,
+            ),
+            None => return false,
+        };
+        if let Err(error) = down_ok {
+            eprintln!("tja-skin gameplay down Lua: {error}");
+            return false;
+        }
+        true
+    }
+
+    fn draw_static_game_background(&self, frame: &mut Frame, fallback: u32, gs: f32, now_ms: f64) {
+        frame.fill(fallback);
+        let seconds = (now_ms.max(0.0) / 1000.0) as f32;
+        let loop_width = 492.0f32;
+        let loop_height = 231.0f32;
+        let scroll_x = -(seconds * 59.0).rem_euclid(loop_width);
+        let scroll_y = (seconds * 14.0).rem_euclid(loop_height);
+
+        if let Some(texture) = &self.background_up_1st {
+            for i in 0..6 {
+                let x = scroll_x + loop_width * i as f32;
+                for row in -2..=1 {
+                    texture.blit(
+                        frame,
+                        0,
+                        0,
+                        texture.width,
+                        texture.height,
+                        x * gs,
+                        (row as f32 * loop_height + scroll_y) * gs,
+                        texture.width as f32 * gs,
+                        texture.height as f32 * gs,
+                    );
+                }
+            }
+        }
+        if let Some(texture) = &self.background_up_2nd {
+            for i in 0..6 {
+                let x = scroll_x + loop_width * i as f32;
+                for row in -1..=2 {
+                    texture.blit(
+                        frame,
+                        0,
+                        0,
+                        texture.width,
+                        texture.height,
+                        x * gs,
+                        (row as f32 * loop_height - scroll_y) * gs,
+                        texture.width as f32 * gs,
+                        texture.height as f32 * gs,
+                    );
+                }
+            }
+        }
+        if let Some(texture) = &self.background_up_3rd {
+            let phase = (seconds * 300.0).rem_euclid(600.0);
+            let (x, y) = if phase < 270.0 {
+                (
+                    phase * 0.9258,
+                    (phase * std::f32::consts::PI / 270.0).sin() * 40.0,
+                )
+            } else {
+                let x = 250.0 + (phase - 270.0) * 0.24;
+                let y = if phase < 490.0 {
+                    -((phase - 270.0) * std::f32::consts::PI / 170.0).sin() * 15.0
+                } else {
+                    let end = -(220.0 * std::f32::consts::PI / 170.0).sin() * 15.0;
+                    end + ((phase - 490.0) / 110.0) * -end
+                };
+                (x, y)
+            };
+            for i in 0..6 {
+                let tile_x = scroll_x + loop_width * i as f32 - x;
+                texture.blit(
+                    frame,
+                    0,
+                    0,
+                    texture.width,
+                    texture.height,
+                    tile_x * gs,
+                    (-y) * gs,
+                    texture.width as f32 * gs,
+                    texture.height as f32 * gs,
+                );
+            }
+        }
+
+        if let Some(texture) = &self.background_down {
             texture.blit(
                 frame,
-                digit * cell_w,
                 0,
-                cell_w,
-                cell_h,
-                left + index as f32 * spacing * gs,
-                top,
-                cell_w as f32 * gs,
-                cell_h as f32 * gs,
+                0,
+                texture.width,
+                texture.height,
+                0.0,
+                540.0 * gs,
+                texture.width as f32 * gs,
+                texture.height as f32 * gs,
+            );
+        }
+        if let Some(texture) = &self.background_down_scroll {
+            let scroll = (seconds * 250.0).rem_euclid(1883.0);
+            for i in 0..3 {
+                texture.blit(
+                    frame,
+                    0,
+                    0,
+                    texture.width,
+                    texture.height,
+                    (1883.0 * i as f32 - scroll) * gs,
+                    540.0 * gs,
+                    texture.width as f32 * gs,
+                    texture.height as f32 * gs,
+                );
+            }
+        }
+    }
+
+    /// Draw the P1 soul gauge using the same base/fill crop as
+    /// `CActImplGauge` for a regular (non-Dan, non-Tower) chart.
+    pub fn draw_gauge(&self, frame: &mut Frame, gauge_value: f32, gs: f32) {
+        let commands = self.gauge_taiko_sprite_commands(gauge_value, false, false, gs);
+        for command in commands[..2].iter().flatten().copied() {
+            self.draw_gameplay_sprite(frame, command);
+        }
+    }
+
+    /// Draw the P1 Taiko base and the short hit overlay used by
+    /// `CActImplMtaiko`. Returns false when the skin has no base asset.
+    pub fn draw_taiko(&self, frame: &mut Frame, don_flash: bool, kat_flash: bool, gs: f32) -> bool {
+        let Some(base) = &self.taiko_base else {
+            return false;
+        };
+        let (x, y) = self.taiko_pos;
+        base.blit(
+            frame,
+            0,
+            0,
+            base.width,
+            base.height,
+            x * gs,
+            y * gs,
+            base.width as f32 * gs,
+            base.height as f32 * gs,
+        );
+        let overlay = if don_flash {
+            self.taiko_don.as_ref()
+        } else if kat_flash {
+            self.taiko_ka.as_ref()
+        } else {
+            None
+        };
+        if let Some(texture) = overlay {
+            texture.blit(
+                frame,
+                0,
+                0,
+                texture.width,
+                texture.height,
+                x * gs,
+                y * gs,
+                texture.width as f32 * gs,
+                texture.height as f32 * gs,
             );
         }
         true
     }
 
-    /// Draw the note sprite for `kind` centred at (x, y) scaled so the cell
-    /// matches `radius*2` of the circle renderer's space.
+    /// Draw the OpenTaiko lane frame below the note layer. In the original
+    /// stage this belongs to `CActImplLaneTaiko`, before `t進行描画_チップ`;
+    /// drawing it after notes clips their upper half.
+    pub fn draw_taiko_frame(&self, frame: &mut Frame, gs: f32) {
+        let Some(texture) = &self.taiko_frame else {
+            return;
+        };
+        let (x, y) = self.taiko_frame_pos;
+        texture.blit(
+            frame,
+            0,
+            0,
+            texture.width,
+            texture.height,
+            x * gs,
+            y * gs,
+            texture.width as f32 * gs,
+            texture.height as f32 * gs,
+        );
+    }
+
+    /// Draw OpenTaiko's persistent judge target from the first Notes.png
+    /// cell. The cell is positioned at the scroll-field top-left, matching
+    /// the original stage instead of centering a procedural ring on the note
+    /// origin. That preserves the sprite's optical offset at 1920x1080.
+    pub fn draw_judge_frame(
+        &self,
+        frame: &mut Frame,
+        scroll_field_x: f32,
+        scroll_field_y: f32,
+        gs: f32,
+    ) -> bool {
+        let cell_w = self.notes_cell_w as usize;
+        let cell_h = self.notes_cell_h as usize;
+        if cell_w == 0 || cell_h == 0 || cell_w > self.notes.width || cell_h > self.notes.height {
+            return false;
+        }
+        self.notes.blit(
+            frame,
+            0,
+            0,
+            cell_w,
+            cell_h,
+            scroll_field_x * gs,
+            scroll_field_y * gs,
+            cell_w as f32 * gs,
+            cell_h as f32 * gs,
+        );
+        true
+    }
+
+    /// Draw a measure line at OpenTaiko's cell-centred anchor. `x` is the
+    /// note-cell top-left; the 4px Bar.png is centred in the 195px note cell
+    /// and clipped to that cell's height, matching CActImplLaneTaiko.
+    pub fn draw_bar(&self, frame: &mut Frame, x: f32, note_y: f32, gs: f32) -> bool {
+        self.bar_sprite_command(x, note_y, gs, 0.0, (0.0, 0.0))
+            .is_some_and(|command| self.draw_gameplay_sprite(frame, command))
+    }
+
+    /// Draw the current score in the seven-character OpenTaiko score slot.
+    pub fn draw_score(&self, frame: &mut Frame, value: u64, gs: f32) {
+        self.visit_score_sprites(value, gs, |command| {
+            self.draw_gameplay_sprite(frame, command)
+        });
+    }
+
+    /// Draw the short-lived red score-add digits using OpenTaiko's 465ms
+    /// slide/fade curve. `elapsed_ms` is on the same audio clock as notes.
+    pub fn draw_score_add(&self, frame: &mut Frame, value: u64, elapsed_ms: f32, gs: f32) -> bool {
+        let mut drew = false;
+        let valid = self.visit_score_add_sprites(value, elapsed_ms, gs, |command| {
+            drew |= self.draw_gameplay_sprite(frame, command);
+            true
+        });
+        valid && (drew || value != 0 && elapsed_ms < 465.0)
+    }
+
+    /// Draw the selected OpenTaiko course symbol at the Mtaiko position.
+    pub fn draw_course_symbol(&self, frame: &mut Frame, course_index: i32, gs: f32) -> bool {
+        let Some(symbol) = self
+            .course_symbols
+            .get(course_index.clamp(0, 4) as usize)
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+        symbol.blit(
+            frame,
+            0,
+            0,
+            symbol.width,
+            symbol.height,
+            self.course_symbol_pos.0 * gs,
+            self.course_symbol_pos.1 * gs,
+            symbol.width as f32 * gs,
+            symbol.height as f32 * gs,
+        );
+        true
+    }
+
+    /// Draw OpenTaiko's large course symbol behind the lane.  In the
+    /// reference draw order this is emitted by `CActImplLaneTaiko` before the
+    /// lane background, so it must remain in the retained static layer.
+    pub fn draw_course_symbol_back(&self, frame: &mut Frame, course_index: i32, gs: f32) -> bool {
+        let Some(symbol) = self
+            .course_symbol_backs
+            .get(course_index.clamp(0, 4) as usize)
+            .and_then(Option::as_ref)
+        else {
+            return false;
+        };
+        symbol.blit(
+            frame,
+            0,
+            0,
+            symbol.width,
+            symbol.height,
+            self.course_symbol_back_pos.0 * gs,
+            self.course_symbol_back_pos.1 * gs,
+            symbol.width as f32 * gs,
+            symbol.height as f32 * gs,
+        );
+        true
+    }
+
+    /// Draw OpenTaiko's live gameplay judgement meter and percentage digits.
+    /// The number positions intentionally follow the original bottom-left
+    /// anchor math from `CActJudgeMeter`, including the percent column.
+    pub fn draw_judge_meter(
+        &self,
+        frame: &mut Frame,
+        perfect: i64,
+        good: i64,
+        bad: i64,
+        roll_hits: i64,
+        gs: f32,
+    ) -> bool {
+        let (Some(meter), Some(numbers)) = (&self.judge_meter, &self.result_number) else {
+            return false;
+        };
+        meter.blit(
+            frame,
+            0,
+            0,
+            meter.width,
+            meter.height,
+            self.judge_meter_pos.0 * gs,
+            self.judge_meter_pos.1 * gs,
+            meter.width as f32 * gs,
+            meter.height as f32 * gs,
+        );
+
+        let total = perfect.saturating_add(good).saturating_add(bad);
+        let rate = |value: i64| -> i64 {
+            if total <= 0 {
+                0
+            } else {
+                ((value.max(0) as f64 * 100.0) / total as f64).round() as i64
+            }
+        };
+        let hit_rate = rate(perfect.saturating_add(good));
+        let values = [perfect, good, bad, roll_hits];
+        let interval_x = self.result_number_interval.0;
+        let interval_y = self.result_number_interval.1;
+        for (index, value) in values.into_iter().enumerate() {
+            self.draw_game_number(
+                frame,
+                numbers,
+                value,
+                self.judge_count_pos[index],
+                interval_x,
+                interval_y,
+                false,
+                false,
+                gs,
+            );
+        }
+        for (index, value) in [hit_rate, rate(perfect), rate(good), rate(bad)]
+            .into_iter()
+            .enumerate()
+        {
+            self.draw_game_number(
+                frame,
+                numbers,
+                value,
+                self.judge_rate_pos[index],
+                interval_x,
+                interval_y,
+                index == 0,
+                true,
+                gs,
+            );
+        }
+        true
+    }
+
+    /// Draw the OpenTaiko Auto mod icon at its configured gameplay slot.
+    pub fn draw_auto_icon(&self, frame: &mut Frame, gs: f32) -> bool {
+        let Some(icon) = &self.auto_icon else {
+            return false;
+        };
+        let (x, y) = self.auto_icon_pos;
+        icon.blit(
+            frame,
+            0,
+            0,
+            icon.width,
+            icon.height,
+            (x + 315.0) * gs,
+            (y + 45.0) * gs,
+            icon.width as f32 * gs,
+            icon.height as f32 * gs,
+        );
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_game_number(
+        &self,
+        frame: &mut Frame,
+        texture: &Texture,
+        value: i64,
+        anchor: (f32, f32),
+        interval_x: f32,
+        interval_y: f32,
+        large: bool,
+        percent: bool,
+        gs: f32,
+    ) {
+        let cell_w = texture.width as f32 / 11.0;
+        let cell_h = texture.height as f32 / 2.0;
+        if cell_w <= 0.0 || cell_h <= 0.0 {
+            return;
+        }
+        let step_x = interval_x * if large { 1.27 } else { 1.0 };
+        let step_y = interval_y * if large { 1.27 } else { 1.0 };
+        let source_top = if large { cell_h } else { 0.0 };
+        let mut draw_digit = |digit: usize, x: f32, y: f32| {
+            let source_left = (digit as f32 * cell_w) as usize;
+            let source_right = (((digit + 1) as f32 * cell_w) as usize).min(texture.width);
+            let source_top = source_top as usize;
+            let source_bottom = ((source_top as f32 + cell_h) as usize).min(texture.height);
+            if source_right > source_left && source_bottom > source_top {
+                texture.blit(
+                    frame,
+                    source_left,
+                    source_top,
+                    source_right - source_left,
+                    source_bottom - source_top,
+                    x * gs,
+                    y * gs,
+                    cell_w * gs,
+                    cell_h * gs,
+                );
+            }
+        };
+        if percent {
+            draw_digit(10, anchor.0 + step_x * 3.0, anchor.1 + step_y * 3.0);
+        }
+        let mut digits = [0u8; 20];
+        let count = decimal_digits(value.max(0) as u64, &mut digits);
+        for (index, digit) in digits[..count].iter().enumerate() {
+            let offset = index as f32 - 1.5;
+            draw_digit(
+                *digit as usize,
+                anchor.0 - step_x * offset,
+                anchor.1 - step_y * offset,
+            );
+        }
+    }
+
+    /// Draw OpenTaiko's combo text, guide and threshold-specific digit sheet.
+    /// The coordinates are the same bottom-centre anchors used by
+    /// `CAct演奏Combo共通`, so the 1/2/3/4+ digit layouts do not drift toward
+    /// the left as the combo grows.
+    pub fn draw_combo(
+        &self,
+        frame: &mut Frame,
+        value: u32,
+        gs: f32,
+        elapsed_ms: f32,
+        guide_index: usize,
+    ) -> bool {
+        self.visit_combo_sprites(value, gs, elapsed_ms, guide_index, |command| {
+            self.draw_gameplay_sprite(frame, command)
+        })
+    }
+
+    /// Draw an OpenTaiko roll from its head and end-note top-left positions.
+    ///
+    /// `head` and `tail` are in the same (already scaled) frame space as
+    /// `draw_note`; `anim_row` is the combo animation row used by the head and
+    /// tail. The body intentionally uses source row zero, matching
+    /// `NotesManager.DisplayRoll`. Balloon uses the two-cell Notes.png sprite,
+    /// Kusudama uses the two-cell Kusu.png sprite, and FuseRoll uses the
+    /// optional three-cell FuseRoll.png strip with origin column zero.
+    /// `show_body_tail=false` preserves only the head when OpenTaiko hides an
+    /// off-screen-tip roll that would otherwise obscure the judge area.
+    ///
+    /// Returns `true` when the requested asset and all required source cells
+    /// were available. The caller must supply the end position because the
+    /// current render snapshot does not carry roll end metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_roll_note(
+        &self,
+        frame: &mut Frame,
+        kind: NoteType,
+        anim_row: usize,
+        head: (f32, f32),
+        tail: (f32, f32),
+        target_radius: f32,
+        show_body_tail: bool,
+    ) -> bool {
+        let cell_w = self.notes_cell_w as usize;
+        let cell_h = self.notes_cell_h as usize;
+        if cell_w == 0 || cell_h == 0 || !target_radius.is_finite() || target_radius <= 0.0 {
+            return false;
+        }
+        let scale = target_radius * 2.0 / cell_h as f32;
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let notes_rows = self.notes.height / cell_h;
+        if notes_rows == 0 {
+            return false;
+        }
+        let anim_row = anim_row.min(notes_rows - 1);
+
+        match kind {
+            NoteType::Balloon => draw_roll_cell(
+                frame,
+                &self.notes,
+                11,
+                anim_row,
+                cell_w,
+                cell_h,
+                2,
+                head.0,
+                head.1,
+                scale,
+            ),
+            NoteType::Kusudama => self.kusu.as_ref().is_some_and(|kusu| {
+                let rows = kusu.height / cell_h;
+                rows > 0
+                    && draw_roll_cell(
+                        frame,
+                        kusu,
+                        0,
+                        anim_row.min(rows - 1),
+                        cell_w,
+                        cell_h,
+                        2,
+                        head.0,
+                        head.1,
+                        scale,
+                    )
+            }),
+            _ => {
+                let Some(columns) = roll_columns(kind) else {
+                    return false;
+                };
+                let texture = match columns.texture {
+                    RollTextureKind::Notes => &self.notes,
+                    RollTextureKind::FuseRoll => match self.fuse_roll.as_ref() {
+                        Some(texture) => texture,
+                        None => return false,
+                    },
+                };
+                let rows = texture.height / cell_h;
+                if rows == 0 {
+                    return false;
+                }
+                if show_body_tail {
+                    draw_roll_sprites(
+                        frame,
+                        texture,
+                        columns,
+                        cell_w,
+                        cell_h,
+                        anim_row.min(rows - 1),
+                        head,
+                        tail,
+                        scale,
+                    )
+                } else {
+                    draw_roll_cell(
+                        frame,
+                        texture,
+                        columns.head,
+                        anim_row.min(rows - 1),
+                        cell_w,
+                        cell_h,
+                        1,
+                        head.0,
+                        head.1,
+                        scale,
+                    )
+                }
+            }
+        }
+    }
+
+    /// Draw the note sprite at the OpenTaiko cell top-left `(x, y)`. The
+    /// gameplay caller supplies the scroll-field origin directly; centering
+    /// here would move every sprite by half a Notes.png cell.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_note(
         &self,
@@ -358,22 +3804,109 @@ impl GameSkin {
         x: f32,
         y: f32,
         target_radius: f32,
+        show_adlib: bool,
     ) {
         let cell_w = self.notes_cell_w as f32;
         let cell_h = self.notes_cell_h as f32;
         let target = target_radius * 2.0;
+        if cell_w <= 0.0 || cell_h <= 0.0 || !target.is_finite() || target <= 0.0 {
+            return;
+        }
         let scale = target / cell_h;
         let dw = cell_w * scale;
         let dh = cell_h * scale;
-        let row = anim_row.min(self.notes.height / self.notes_cell_h as usize - 1);
+        match kind {
+            NoteType::Mine => {
+                if let Some(texture) = &self.mine {
+                    texture.blit(
+                        frame,
+                        0,
+                        0,
+                        texture.width,
+                        texture.height,
+                        x,
+                        y,
+                        texture.width as f32 * scale,
+                        texture.height as f32 * scale,
+                    );
+                }
+                return;
+            }
+            NoteType::Kadon => {
+                if let Some(texture) = &self.swap {
+                    let rows = texture.height / self.notes_cell_h as usize;
+                    if rows > 0 {
+                        texture.blit(
+                            frame,
+                            0,
+                            anim_row.min(rows - 1) * self.notes_cell_h as usize,
+                            self.notes_cell_w as usize,
+                            self.notes_cell_h as usize,
+                            x,
+                            y,
+                            dw,
+                            dh,
+                        );
+                    }
+                }
+                return;
+            }
+            NoteType::Adlib => {
+                if show_adlib {
+                    if let Some(texture) = &self.adlib {
+                        let rows = texture.height / self.notes_cell_h as usize;
+                        if rows > 0 {
+                            texture.blit_with_opacity(
+                                frame,
+                                0,
+                                anim_row.min(rows - 1) * self.notes_cell_h as usize,
+                                self.notes_cell_w as usize,
+                                self.notes_cell_h as usize,
+                                x,
+                                y,
+                                dw,
+                                dh,
+                                50.0 / 255.0,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+            NoteType::Kusudama => {
+                if let Some(texture) = &self.kusu {
+                    let rows = texture.height / self.notes_cell_h as usize;
+                    if rows > 0 {
+                        texture.blit(
+                            frame,
+                            0,
+                            anim_row.min(rows - 1) * self.notes_cell_h as usize,
+                            self.notes_cell_w as usize,
+                            self.notes_cell_h as usize,
+                            x,
+                            y,
+                            dw,
+                            dh,
+                        );
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        let rows = self.notes.height / self.notes_cell_h as usize;
+        if rows == 0 || column * self.notes_cell_w as usize >= self.notes.width {
+            return;
+        }
+        let row = anim_row.min(rows - 1);
         self.notes.blit(
             frame,
             column * self.notes_cell_w as usize,
             row * self.notes_cell_h as usize,
             self.notes_cell_w as usize,
             self.notes_cell_h as usize,
-            x - dw / 2.0,
-            y - dh / 2.0,
+            x,
+            y,
             dw,
             dh,
         );
@@ -384,6 +3917,151 @@ impl GameSkin {
 mod tests {
     use super::*;
 
+    fn cell_sheet(columns: usize, rows: usize, cell: usize) -> Texture {
+        let mut pixels = vec![0; columns * rows * cell * cell];
+        for row in 0..rows {
+            for column in 0..columns {
+                let color = 0xFF00_0000 | (((column + 1) as u32) << 8) | ((row + 1) as u32);
+                for y in 0..cell {
+                    for x in 0..cell {
+                        pixels[(row * cell + y) * columns * cell + column * cell + x] = color;
+                    }
+                }
+            }
+        }
+        Texture::from_argb(columns * cell, rows * cell, pixels)
+    }
+
+    fn pixel(frame: &Frame<'_>, x: usize, y: usize) -> u32 {
+        frame.pixels[y * frame.width + x]
+    }
+
+    #[test]
+    fn roll_sprites_draw_head_body_tail_horizontally() {
+        let texture = cell_sheet(13, 4, 4);
+        let mut pixels = vec![0; 32 * 12];
+        let mut frame = Frame::new(&mut pixels, 32, 12);
+        assert!(draw_roll_sprites(
+            &mut frame,
+            &texture,
+            roll_columns(NoteType::Roll).unwrap(),
+            4,
+            4,
+            2,
+            (2.0, 2.0),
+            (14.0, 2.0),
+            1.0,
+        ));
+        assert_eq!(pixel(&frame, 3, 3), 0xFF00_0603); // head, col 5, row 2
+        assert_eq!(pixel(&frame, 10, 3), 0xFF00_0701); // body, col 6, row 0
+        assert_eq!(pixel(&frame, 18, 3), 0xFF00_0803); // tail, col 7, row 2
+    }
+
+    #[test]
+    fn roll_anchors_match_opentaiko_integer_rounding() {
+        assert_eq!(
+            opentaiko_roll_body_center((3.0, 4.0), (14.0, 7.0), (4.0, 4.0)),
+            (10.0, 7.0)
+        );
+        assert_eq!(
+            opentaiko_roll_tail_center((14.0, 7.0), (4.0, 4.0), 0.0),
+            (18.0, 9.0)
+        );
+        assert_eq!(
+            opentaiko_roll_tail_center((14.0, 7.0), (4.0, 4.0), -45.0),
+            (17.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn roll_body_mirrors_source_like_opentaiko_flip_x() {
+        let cell = 4;
+        let mut pixels = Vec::with_capacity(cell * cell);
+        for y in 0..cell {
+            for x in 0..cell {
+                pixels.push(0xFF00_0000 | (((x + 1) as u32) << 16) | (((y + 1) as u32) << 8));
+            }
+        }
+        let texture = Texture::from_argb(cell, cell, pixels);
+        let mut output = vec![0; 16 * 12];
+        let mut frame = Frame::new(&mut output, 16, 12);
+        assert!(draw_roll_cell_rotated(
+            &mut frame,
+            &texture,
+            0,
+            0,
+            cell,
+            cell,
+            (8.0, 6.0),
+            (8.0, 4.0),
+            0.0,
+            true,
+        ));
+        assert_eq!(pixel(&frame, 4, 6), 0xFF04_0300);
+        assert_eq!(pixel(&frame, 11, 6), 0xFF01_0300);
+    }
+
+    #[test]
+    fn roll_tail_uses_the_angled_endpoint_transform() {
+        let texture = cell_sheet(13, 4, 4);
+        let mut pixels = vec![0; 40 * 28];
+        let mut frame = Frame::new(&mut pixels, 40, 28);
+        assert!(draw_roll_sprites(
+            &mut frame,
+            &texture,
+            roll_columns(NoteType::Roll).unwrap(),
+            4,
+            4,
+            1,
+            (4.0, 4.0),
+            (16.0, 12.0),
+            1.0,
+        ));
+        assert_eq!(pixel(&frame, 5, 5), 0xFF00_0602); // head frame
+        assert_eq!(pixel(&frame, 12, 10), 0xFF00_0701); // rotated body center
+        assert_eq!(pixel(&frame, 20, 15), 0xFF00_0802);
+    }
+
+    #[test]
+    fn balloon_and_kusudama_draw_two_cell_sources() {
+        let notes = cell_sheet(13, 4, 4);
+        let kusu = cell_sheet(2, 4, 4);
+        let mut pixels = vec![0; 24 * 12];
+        let mut frame = Frame::new(&mut pixels, 24, 12);
+        assert!(draw_roll_cell(
+            &mut frame, &notes, 11, 1, 4, 4, 2, 2.0, 2.0, 1.0
+        ));
+        assert_eq!(pixel(&frame, 2, 2), 0xFF00_0C02);
+        assert_eq!(pixel(&frame, 9, 2), 0xFF00_0D02);
+
+        assert!(draw_roll_cell(
+            &mut frame, &kusu, 0, 3, 4, 4, 2, 12.0, 2.0, 1.0
+        ));
+        assert_eq!(pixel(&frame, 12, 2), 0xFF00_0104);
+        assert_eq!(pixel(&frame, 19, 2), 0xFF00_0204);
+    }
+
+    #[test]
+    fn fuse_roll_uses_zero_based_three_cell_strip() {
+        let texture = cell_sheet(3, 4, 4);
+        let mut pixels = vec![0; 32 * 12];
+        let mut frame = Frame::new(&mut pixels, 32, 12);
+        assert!(draw_roll_sprites(
+            &mut frame,
+            &texture,
+            roll_columns(NoteType::FuseRoll).unwrap(),
+            4,
+            4,
+            2,
+            (2.0, 2.0),
+            (14.0, 2.0),
+            1.0,
+        ));
+        assert_eq!(pixel(&frame, 3, 3), 0xFF00_0103);
+        assert_eq!(pixel(&frame, 10, 3), 0xFF00_0201);
+        assert_eq!(pixel(&frame, 18, 3), 0xFF00_0303);
+    }
+
     #[test]
     fn note_columns_match_notes_manager() {
         assert_eq!(note_column(NoteType::Don), 1);
@@ -392,6 +4070,10 @@ mod tests {
         assert_eq!(note_column(NoteType::KatBig), 4);
         assert_eq!(note_column(NoteType::Roll), 5);
         assert_eq!(note_column(NoteType::Balloon), 11);
+        assert_eq!(note_column(NoteType::Mine), 0);
+        assert_eq!(note_column(NoteType::Kadon), 0);
+        assert_eq!(note_column(NoteType::Adlib), 0);
+        assert_eq!(note_column(NoteType::Kusudama), 0);
     }
 
     #[test]
@@ -411,13 +4093,34 @@ mod tests {
 
     #[test]
     fn senote_rows_match_open_taiko_defaults() {
-        assert_eq!(senote_source(NoteType::Don, None), Some((SenoteSheet::Main, 0)));
-        assert_eq!(senote_source(NoteType::Kat, None), Some((SenoteSheet::Main, 3)));
-        assert_eq!(senote_source(NoteType::Don, Some(2)), Some((SenoteSheet::Main, 2)));
-        assert_eq!(senote_source(NoteType::Kadon, None), Some((SenoteSheet::Extension, 0)));
-        assert_eq!(senote_source(NoteType::Mine, None), Some((SenoteSheet::Extension, 1)));
-        assert_eq!(senote_source(NoteType::FuseRoll, None), Some((SenoteSheet::Extension, 2)));
-        assert_eq!(senote_source(NoteType::Kusudama, None), Some((SenoteSheet::Extension, 3)));
+        assert_eq!(
+            senote_source(NoteType::Don, None),
+            Some((SenoteSheet::Main, 0))
+        );
+        assert_eq!(
+            senote_source(NoteType::Kat, None),
+            Some((SenoteSheet::Main, 3))
+        );
+        assert_eq!(
+            senote_source(NoteType::Don, Some(2)),
+            Some((SenoteSheet::Main, 2))
+        );
+        assert_eq!(
+            senote_source(NoteType::Kadon, None),
+            Some((SenoteSheet::Extension, 0))
+        );
+        assert_eq!(
+            senote_source(NoteType::Mine, None),
+            Some((SenoteSheet::Extension, 1))
+        );
+        assert_eq!(
+            senote_source(NoteType::FuseRoll, None),
+            Some((SenoteSheet::Extension, 2))
+        );
+        assert_eq!(
+            senote_source(NoteType::Kusudama, None),
+            Some((SenoteSheet::Extension, 3))
+        );
         assert_eq!(senote_source(NoteType::Adlib, None), None);
     }
 
@@ -429,11 +4132,66 @@ mod tests {
         assert_eq!(gogo_lane_reveal(126.0), (0.8, 13.0));
         assert_eq!(gogo_lane_reveal(324.0), (1.0, 0.0));
     }
+
+    #[test]
+    fn note_animation_rows_follow_open_taiko_combo_thresholds() {
+        assert_eq!(note_animation_row(true, 4, 49, 1, None), 0);
+        assert_eq!(note_animation_row(true, 4, 50, 1, Some(663.0)), 0);
+        assert_eq!(note_animation_row(true, 4, 50, 1, Some(664.0)), 1);
+        assert_eq!(note_animation_row(true, 4, 50, 2, Some(700.0)), 0);
+        assert_eq!(note_animation_row(true, 4, 150, 1, None), 1);
+        assert_eq!(note_animation_row(true, 4, 150, 2, None), 0);
+        assert_eq!(note_animation_row(true, 4, 300, 3, Some(663.0)), 1);
+        assert_eq!(note_animation_row(true, 4, 300, 3, Some(664.0)), 2);
+        assert_eq!(note_animation_row(false, 4, 300, 3, Some(900.0)), 0);
+    }
 }
 
 #[cfg(test)]
 mod local_probe {
     use super::*;
+
+    #[test]
+    fn special_note_visual_fixture_parses_each_open_taiko_kind() {
+        let song = tja_core::parse_with(
+            include_str!("../testdata/visual_special_notes.tja"),
+            tja_core::ParseOptions::new("special-note-visual-test.tja"),
+        )
+        .expect("special-note fixture parses");
+        assert_eq!(
+            song.courses[0]
+                .notes
+                .iter()
+                .map(|note| note.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                NoteType::Don,
+                NoteType::Kat,
+                NoteType::DonBig,
+                NoteType::KatBig,
+                NoteType::Kadon,
+                NoteType::Mine,
+                NoteType::Adlib,
+                NoteType::Kusudama
+            ]
+        );
+    }
+
+    #[test]
+    fn long_roll_span_fixture_covers_the_stretched_body_path() {
+        let song = tja_core::parse_with(
+            include_str!("../testdata/long_roll_span.tja"),
+            tja_core::ParseOptions::new("long_roll_span.tja"),
+        )
+        .expect("long-roll fixture parses");
+        let roll = song.courses[0]
+            .notes
+            .iter()
+            .find(|note| note.kind == NoteType::Roll)
+            .expect("long-roll fixture has a roll head");
+        assert_eq!(roll.time_ms, 0.0);
+        assert_eq!(roll.end_time_ms, 8000.0);
+    }
 
     #[test]
     fn loads_bundled_skin_when_present() {
@@ -449,15 +4207,636 @@ mod local_probe {
                     s.notes.width, s.notes.height, s.notes_cell_w, s.notes_cell_h, s.resolution
                 );
                 assert!(s.combo.is_some(), "bundled skin must include Combo.png");
-                assert!(s.senotes_extension.is_some(), "bundled skin must include SENotes_Extension.png");
-                assert_eq!(s.lane_pos, (499.0, 288.0));
+                assert!(s.soul.is_some(), "bundled skin must include Soul.png");
+                assert!(s.kusu.is_some(), "bundled skin must include Kusu.png");
+                assert!(s.mine.is_some(), "bundled skin must include Mine.png");
+                assert!(s.swap.is_some(), "bundled skin must include Swap.png");
+                assert!(s.adlib.is_some(), "bundled skin must include Adlib.png");
+                assert!(
+                    s.fuse_roll.is_some(),
+                    "bundled skin must include FuseRoll.png"
+                );
+                assert!(
+                    s.gauge_base.is_some(),
+                    "bundled skin must include 1P_Base.png"
+                );
+                assert!(s.gauge.is_some(), "bundled skin must include 1P.png");
+                assert!(
+                    s.hardware_gameplay_hud_sprites_supported(),
+                    "bundled skin must include every Android gameplay HUD sheet"
+                );
+                assert!(
+                    s.judge_meter.is_some(),
+                    "bundled skin must include Judge_Meter.png"
+                );
+                assert!(
+                    s.result_number.is_some(),
+                    "bundled skin must include 6_Result/Number.png"
+                );
+                assert!(s.auto_icon.is_some(), "bundled skin must include Auto.png");
+                assert!(
+                    s.chip_effect.is_some(),
+                    "bundled skin must include ChipEffect.png"
+                );
+                assert!(
+                    s.soul_explosion.is_some(),
+                    "bundled skin must include 1P_Explosion.png"
+                );
+                assert!(
+                    s.score_add.is_some(),
+                    "bundled skin must include Score_1P.png"
+                );
+                assert!(
+                    s.course_symbols.iter().all(Option::is_some),
+                    "bundled skin must include gameplay course symbols"
+                );
+                assert!(
+                    s.course_symbol_backs.iter().all(Option::is_some),
+                    "bundled skin must include gameplay course symbol backdrops"
+                );
+                assert!(
+                    s.senotes_extension.is_some(),
+                    "bundled skin must include SENotes_Extension.png"
+                );
+                assert_eq!(s.lane_pos, (499.0, 287.0));
+                assert_eq!(s.lane_sub_pos, (499.0, 488.0));
+                assert!(s.notes_animated, "bundled skin enables note animation");
                 let mut pixels = vec![0u32; 640 * 360];
                 let mut frame = Frame::new(&mut pixels, 640, 360);
-                assert!(s.draw_combo(&mut frame, 173, 1.0 / 3.0));
-                drop(frame);
+                assert!(s.draw_combo(&mut frame, 173, 1.0 / 3.0, 0.0, 2));
                 assert!(pixels.iter().any(|pixel| *pixel != 0));
+                let mut effect_pixels = vec![0u32; 640 * 360];
+                let mut effect_frame = Frame::new(&mut effect_pixels, 640, 360);
+                assert!(s.draw_hit_effect(&mut effect_frame, 350.0, 1, 1.0 / 3.0));
+                assert!(!s.draw_hit_effect(&mut effect_frame, 409.0, 1, 1.0 / 3.0));
             }
             Err(e) => panic!("skin load failed: {e}"),
         }
+    }
+
+    #[test]
+    fn gauge_taiko_hardware_commands_match_software_pixels() {
+        let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
+        if !dir.exists() {
+            println!("skip: no bundled skin");
+            return;
+        }
+        let skin = GameSkin::load(dir).expect("bundled gameplay skin loads");
+        assert!(skin.hardware_gameplay_hud_sprites_supported());
+        assert_eq!(GameplaySpriteTexture::GaugeBase as u8, 6);
+        assert_eq!(GameplaySpriteTexture::GaugeFill as u8, 7);
+        assert_eq!(GameplaySpriteTexture::GaugeClear as u8, 8);
+        assert_eq!(GameplaySpriteTexture::GaugeSoul as u8, 9);
+        assert_eq!(GameplaySpriteTexture::TaikoDonFlash as u8, 10);
+        assert_eq!(GameplaySpriteTexture::TaikoKaFlash as u8, 11);
+
+        let gauge = 67.5;
+        let gs = 0.25;
+        for (don, ka) in [(true, false), (false, true)] {
+            let mut software = vec![0; 480 * 270];
+            {
+                let mut frame = Frame::new(&mut software, 480, 270);
+                skin.draw_gauge(&mut frame, gauge, gs);
+                skin.draw_game_gauge_labels(&mut frame, gauge, gs);
+                assert!(skin.draw_taiko_flash(&mut frame, don, ka, gs));
+            }
+
+            let mut hardware = vec![0; 480 * 270];
+            {
+                let mut frame = Frame::new(&mut hardware, 480, 270);
+                for command in skin
+                    .gauge_taiko_sprite_commands(gauge, don, ka, gs)
+                    .into_iter()
+                    .flatten()
+                {
+                    assert!(skin.draw_gameplay_sprite(&mut frame, command));
+                }
+            }
+            assert_eq!(hardware, software, "don={don} ka={ka}");
+        }
+    }
+
+    #[test]
+    fn hardware_score_combo_and_judge_commands_match_software_pixels() {
+        let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
+        if !dir.exists() {
+            println!("skip: no bundled skin");
+            return;
+        }
+        let skin = GameSkin::load(dir).expect("bundled gameplay skin loads");
+        let width = 640;
+        let height = 360;
+        let gs = 1.0 / 3.0;
+        let combo = 123;
+        let score = 456_789;
+        let score_add = 4_000;
+        let score_add_elapsed = 120.0;
+        let judge = (1, 140.0);
+
+        let mut software = vec![0; width * height];
+        {
+            let mut frame = Frame::new(&mut software, width, height);
+            assert!(skin.draw_combo(&mut frame, combo, gs, score_add_elapsed, 2));
+            skin.draw_score(&mut frame, score, gs);
+            assert!(skin.draw_score_add(&mut frame, score_add, score_add_elapsed, gs));
+            skin.draw_judge_popup(
+                &mut frame,
+                judge.0,
+                skin.judge_pos.0,
+                skin.judge_pos.1,
+                gs,
+                judge.1,
+            );
+        }
+
+        let mut hardware = vec![0; width * height];
+        {
+            let mut frame = Frame::new(&mut hardware, width, height);
+            let mut draw = |command| skin.draw_gameplay_sprite(&mut frame, command);
+            assert!(skin.visit_combo_sprites(combo, gs, score_add_elapsed, 2, &mut draw));
+            assert!(skin.visit_score_sprites(score, gs, &mut draw));
+            assert!(skin.visit_score_add_sprites(score_add, score_add_elapsed, gs, &mut draw));
+            assert!(skin.visit_judge_popup_sprites(
+                judge.0,
+                skin.judge_pos.0,
+                skin.judge_pos.1,
+                gs,
+                judge.1,
+                &mut draw,
+            ));
+        }
+        assert_eq!(hardware, software);
+    }
+
+    #[test]
+    fn hardware_note_commands_match_software_for_special_and_roll_notes() {
+        let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
+        if !dir.exists() {
+            println!("skip: no bundled skin");
+            return;
+        }
+        let skin = GameSkin::load(dir).expect("bundled gameplay skin loads");
+        assert!(skin.hardware_gameplay_hud_sprites_supported());
+        let tail = Some((490.0, 104.0));
+        let cases = [
+            (NoteType::Don, None, false, false),
+            (NoteType::Kat, None, false, false),
+            (NoteType::DonBig, None, false, false),
+            (NoteType::KatBig, None, false, false),
+            (NoteType::DonHand, None, false, false),
+            (NoteType::KatHand, None, false, false),
+            (NoteType::Mine, None, false, false),
+            (NoteType::Kadon, None, false, false),
+            (NoteType::Adlib, None, false, false),
+            (NoteType::Adlib, None, false, true),
+            (NoteType::Kusudama, None, false, false),
+            (NoteType::Kusudama, tail, true, false),
+            (NoteType::Balloon, tail, true, false),
+            (NoteType::Roll, tail, true, false),
+            (NoteType::RollBig, tail, true, false),
+            (NoteType::RollKat, tail, true, false),
+            (NoteType::RollClap, tail, true, false),
+            (NoteType::FuseRoll, tail, true, false),
+            (NoteType::Roll, tail, false, false),
+        ];
+        let cell_h = skin.notes_cell_h as f32;
+        let target_radius = cell_h * 0.25;
+        let scale = 0.5;
+        for (kind, roll_tail, show_body_tail, show_adlib) in cases {
+            let head = (96.0, 80.0);
+            let mut software = vec![0; 640 * 360];
+            {
+                let mut frame = Frame::new(&mut software, 640, 360);
+                let drew_roll = roll_tail.is_some_and(|tail| {
+                    skin.draw_roll_note(
+                        &mut frame,
+                        kind,
+                        1,
+                        head,
+                        tail,
+                        target_radius,
+                        show_body_tail,
+                    )
+                });
+                if !drew_roll {
+                    skin.draw_note(
+                        &mut frame,
+                        kind,
+                        note_column(kind),
+                        1,
+                        head.0,
+                        head.1,
+                        target_radius,
+                        show_adlib,
+                    );
+                }
+                skin.draw_senote_for_note(
+                    &mut frame,
+                    kind,
+                    Some(2),
+                    head.0 + skin.senote_offset.0 * scale,
+                    head.1 + skin.senote_offset.1 * scale,
+                    scale,
+                );
+            }
+
+            let commands = skin
+                .note_sprite_commands(
+                    kind,
+                    1,
+                    head,
+                    roll_tail,
+                    target_radius,
+                    show_body_tail,
+                    Some(2),
+                    show_adlib,
+                    500.0,
+                    (-360.0, 0.0),
+                )
+                .expect("bundled note sprite contract is hardware-renderable");
+            let mut hardware = vec![0; 640 * 360];
+            {
+                let mut frame = Frame::new(&mut hardware, 640, 360);
+                for command in commands.into_iter().flatten() {
+                    assert!(skin.draw_gameplay_sprite(&mut frame, command));
+                }
+            }
+            assert_eq!(
+                hardware, software,
+                "hardware note sprite differs for {kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundled_special_notes_use_their_open_taiko_textures() {
+        let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
+        if !dir.exists() {
+            println!("skip: no bundled skin");
+            return;
+        }
+        let skin = GameSkin::load(dir).expect("bundled skin loads");
+        let width = skin.notes_cell_w as usize;
+        let height = skin.notes_cell_h as usize;
+
+        fn render(width: usize, height: usize, draw: impl FnOnce(&mut Frame<'_>)) -> Vec<u32> {
+            let mut pixels = vec![0u32; width * height];
+            draw(&mut Frame::new(&mut pixels, width, height));
+            pixels
+        }
+
+        let draw_note = |kind: NoteType, show_adlib: bool| {
+            render(width, height, |frame| {
+                skin.draw_note(
+                    frame,
+                    kind,
+                    note_column(kind),
+                    1,
+                    0.0,
+                    0.0,
+                    height as f32 / 2.0,
+                    show_adlib,
+                )
+            })
+        };
+
+        let mine = skin.mine.as_ref().expect("Mine.png");
+        let mine_expected = render(width, height, |frame| {
+            mine.blit(
+                frame,
+                0,
+                0,
+                mine.width,
+                mine.height,
+                0.0,
+                0.0,
+                mine.width as f32,
+                mine.height as f32,
+            )
+        });
+        assert_eq!(draw_note(NoteType::Mine, false), mine_expected);
+
+        let swap = skin.swap.as_ref().expect("Swap.png");
+        let swap_expected = render(width, height, |frame| {
+            swap.blit(
+                frame,
+                0,
+                height,
+                width,
+                height,
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+            )
+        });
+        assert_eq!(draw_note(NoteType::Kadon, false), swap_expected);
+
+        assert!(draw_note(NoteType::Adlib, false)
+            .iter()
+            .all(|pixel| *pixel == 0));
+        let adlib = skin.adlib.as_ref().expect("Adlib.png");
+        let adlib_expected = render(width, height, |frame| {
+            adlib.blit_with_opacity(
+                frame,
+                0,
+                height,
+                width,
+                height,
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                50.0 / 255.0,
+            )
+        });
+        assert_eq!(draw_note(NoteType::Adlib, true), adlib_expected);
+
+        let kusu = skin.kusu.as_ref().expect("Kusu.png");
+        let kusu_expected = render(width, height, |frame| {
+            kusu.blit(
+                frame,
+                0,
+                height,
+                width,
+                height,
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+            )
+        });
+        assert_eq!(draw_note(NoteType::Kusudama, false), kusu_expected);
+    }
+
+    #[test]
+    fn gpu_background_sprite_stream_matches_the_open_taiko_cpu_scene() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/open-taiko");
+        let mut cpu_skin = GameSkin::load(&dir).expect("bundled skin loads");
+        let mut sprite_skin = GameSkin::load(&dir).expect("bundled skin loads");
+        let background_paths: Vec<_> = sprite_skin.background_sprite_asset_paths().collect();
+        assert!(
+            background_paths.contains(&"Graphics/5_Game/5_Background/Normal/Up/0/2P_Up_1st.png")
+        );
+        assert!(background_paths
+            .contains(&"Graphics/5_Game/5_Background/Normal/Down/0/Down_Scroll.png"));
+        assert!(background_paths.len() >= 9);
+        let (width, height) = (960, 540);
+        for (now_ms, gauge, is_clear) in [
+            (0.0, 0.0, false),
+            (16.0, 30.0, false),
+            (32.0, 75.0, false),
+            (48.0, 100.0, true),
+            (500.0, 100.0, true),
+        ] {
+            let mut cpu_pixels = vec![0; width * height];
+            cpu_skin.draw_game_background(
+                &mut Frame::new(&mut cpu_pixels, width, height),
+                0,
+                0.5,
+                now_ms,
+                gauge,
+                is_clear,
+                120.0,
+            );
+
+            let mut commands = Vec::with_capacity(64);
+            assert!(sprite_skin.write_gameplay_background_sprites(
+                0.5,
+                now_ms,
+                gauge,
+                is_clear,
+                120.0,
+                |command| {
+                    commands.push(command);
+                    true
+                },
+            ));
+            assert!(!commands.is_empty());
+            if now_ms == 16.0 {
+                let first = commands[0];
+                assert_eq!(first.anchor_time_ms, 16.0);
+                assert_eq!(first.texture, GameplaySpriteTexture::LuaBackground);
+                assert_eq!(first.dynamic_texture_index, Some(0));
+                assert!((first.velocity.0 + 29.5).abs() < 0.02);
+                assert!((first.velocity.1 - 7.0).abs() < 0.02);
+            }
+            let mut sprite_pixels = vec![0; width * height];
+            let mut frame = Frame::new(&mut sprite_pixels, width, height);
+            for &command in &commands {
+                assert!(sprite_skin.draw_gameplay_sprite(&mut frame, command));
+            }
+            let differences: Vec<_> = sprite_pixels
+                .iter()
+                .zip(&cpu_pixels)
+                .enumerate()
+                .filter_map(|(index, (&sprite, &cpu))| {
+                    (sprite != cpu).then_some((index, sprite, cpu))
+                })
+                .take(8)
+                .collect();
+            assert!(
+                differences.is_empty(),
+                "background at {now_ms}ms differs; first pixel mismatches: {differences:?}"
+            );
+        }
+
+        assert_eq!(GameplaySpriteTexture::LuaBackground as u8, 30);
+    }
+
+    #[test]
+    fn custom_background_graph_names_receive_runtime_texture_slots() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        assert_eq!(
+            [
+                BlendMode::Normal as u8,
+                BlendMode::Add as u8,
+                BlendMode::Multi as u8,
+                BlendMode::Sub as u8,
+                BlendMode::Screen as u8,
+            ],
+            [0, 1, 2, 3, 4],
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "tjaskin_background_slots_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let up_dir = root.join("Graphics/5_Game/5_Background/Normal/Up/0");
+        let down_dir = root.join("Graphics/5_Game/5_Background/Normal/Down/0");
+        std::fs::create_dir_all(up_dir.join("assets")).unwrap();
+        std::fs::create_dir_all(down_dir.join("tiles")).unwrap();
+        let bundled_asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../app/src/main/assets/open-taiko/Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_3rd.png",
+        );
+        std::fs::copy(&bundled_asset, up_dir.join("assets/sky.png")).unwrap();
+        std::fs::copy(&bundled_asset, down_dir.join("tiles/ground.png")).unwrap();
+        std::fs::write(
+            up_dir.join("Script.lua"),
+            r#"
+local x = 0
+function init()
+  func:AddGraph("assets/sky.png")
+  func:SetOpacity(128, "assets/sky.png")
+  func:SetColor(0.7, 0.4, 0.8, "assets/sky.png")
+  func:SetScale(0.5, 1.25, "assets/sky.png")
+  func:SetRotation(15, "assets/sky.png")
+  func:SetBlendMode("Add", "assets/sky.png")
+end
+function update() x = x + 10 * deltaTime end
+function draw() func:DrawGraph(x, 0, "assets/sky.png") end
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            down_dir.join("Script.lua"),
+            r#"
+function init() func:AddGraph("tiles/ground.png") end
+function draw() func:DrawGraph(0, 0, "tiles/ground.png") end
+"#,
+        )
+        .unwrap();
+
+        let mut assets = Vec::new();
+        let mut path_slots = HashMap::new();
+        let mut up_slots = HashMap::new();
+        let mut up_script = LuaScript::load(&up_dir.join("Script.lua")).unwrap();
+        assert!(prime_lua_background_assets(
+            &mut up_script,
+            &mut Vec::new(),
+            &mut HashMap::new(),
+            &mut up_slots,
+            &root,
+            &mut assets,
+            &mut path_slots,
+        )
+        .unwrap());
+        let mut down_slots = HashMap::new();
+        let mut down_script = LuaScript::load(&down_dir.join("Script.lua")).unwrap();
+        assert!(prime_lua_background_assets(
+            &mut down_script,
+            &mut Vec::new(),
+            &mut HashMap::new(),
+            &mut down_slots,
+            &root,
+            &mut assets,
+            &mut path_slots,
+        )
+        .unwrap());
+        assert_eq!(up_slots.get("assets/sky.png"), Some(&0));
+        assert_eq!(down_slots.get("tiles/ground.png"), Some(&1));
+        assert_eq!(
+            assets[0].relative_path,
+            "Graphics/5_Game/5_Background/Normal/Up/0/assets/sky.png"
+        );
+        assert_eq!(
+            assets[1].relative_path,
+            "Graphics/5_Game/5_Background/Normal/Down/0/tiles/ground.png"
+        );
+
+        let mut cpu_script = LuaScript::load(&up_dir.join("Script.lua")).unwrap();
+        let mut cpu_commands = Vec::new();
+        let mut cpu_textures = HashMap::new();
+        let (width, height) = (640, 360);
+        let mut cpu_pixels = vec![0; width * height];
+        draw_lua_background(
+            &mut cpu_script,
+            &mut cpu_commands,
+            &mut cpu_textures,
+            &mut Frame::new(&mut cpu_pixels, width, height),
+            0.5,
+            &[false],
+            &[0.0],
+            &[120.0],
+            0.0,
+        )
+        .unwrap();
+
+        let mut commands = Vec::new();
+        let mut textures = HashMap::new();
+        let mut anchors = [None; MAX_BACKGROUND_SPRITES];
+        let mut emitted = 0;
+        let mut output = Vec::new();
+        let render_stream = |stream: &[GameplaySpriteDraw]| {
+            let mut pixels = vec![0; width * height];
+            let mut frame = Frame::new(&mut pixels, width, height);
+            for &command in stream {
+                let index = command.dynamic_texture_index.unwrap() as usize;
+                assert!(draw_texture_gameplay_sprite(
+                    &mut frame,
+                    &assets[index].texture,
+                    command,
+                ));
+            }
+            pixels
+        };
+        assert!(write_lua_background_sprites(
+            &mut up_script,
+            &mut commands,
+            &mut textures,
+            0.5,
+            &[false],
+            &[0.0],
+            &[120.0],
+            &up_slots,
+            0.0,
+            0.0,
+            &mut anchors,
+            &mut emitted,
+            &mut |command| {
+                output.push(command);
+                true
+            },
+        )
+        .unwrap());
+        assert_eq!(render_stream(&output), cpu_pixels);
+        output.clear();
+        emitted = 0;
+        assert!(write_lua_background_sprites(
+            &mut up_script,
+            &mut commands,
+            &mut textures,
+            0.5,
+            &[false],
+            &[0.0],
+            &[120.0],
+            &up_slots,
+            0.016,
+            16.0,
+            &mut anchors,
+            &mut emitted,
+            &mut |command| {
+                output.push(command);
+                true
+            },
+        )
+        .unwrap());
+        let mut cpu_pixels = vec![0; width * height];
+        draw_lua_background(
+            &mut cpu_script,
+            &mut cpu_commands,
+            &mut cpu_textures,
+            &mut Frame::new(&mut cpu_pixels, width, height),
+            0.5,
+            &[false],
+            &[0.0],
+            &[120.0],
+            0.016,
+        )
+        .unwrap();
+        assert_eq!(render_stream(&output), cpu_pixels);
+        assert_eq!(output[0].dynamic_texture_index, Some(0));
+        assert!((output[0].velocity.0 - 5.0).abs() < 0.01);
+        assert_eq!(output[0].blend_mode, BlendMode::Add);
+        assert_eq!(output[0].rotation_degrees, 15.0);
+        assert_ne!(output[0].tint, 0xFFFF_FFFF);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
