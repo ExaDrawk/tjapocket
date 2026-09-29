@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.TJAPocket" parent="Theme.MaterialComponents.NoActionBar">
+    <style name="Theme.TJAPocket" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">#070D17</item>
         <item name="android:statusBarColor">#070D17</item>
         <item name="android:navigationBarColor">#070D17</item>

@@ -7,14 +7,15 @@ object NativeBridge {
     }
 
     external fun nativeCreateSession(
-        chart: String,
+        chart: ByteArray,
         layoutIni: String,
         bgm: ByteArray,
         don: ByteArray,
         kat: ByteArray,
         skinDir: String,
         autoPlay: Boolean,
-        leadInMs: Double
+        leadInMs: Double,
+        courseIndex: Int
     ): Long
 
     /** Mixes the next buffer of stereo i16 frames; returns frames produced. */
@@ -29,10 +30,104 @@ object NativeBridge {
     /** Player hit with MotionEvent.eventTime on the shared monotonic clock. */
     external fun nativeTapAt(handle: Long, don: Boolean, eventTimeMs: Long): Int
 
+    /** 0=DonLeft, 1=DonRight, 2=KaLeft, 3=KaRight. */
+    external fun nativeTapAtKind(handle: Long, kindCode: Int, eventTimeMs: Long): Int
+
+    /** Map an OS event against the AudioTrack playback head sampled alongside it. */
+    external fun nativeTapAtKindWithAudioHead(
+        handle: Long,
+        kindCode: Int,
+        eventTimeNanos: Long,
+        sampledAtNanos: Long,
+        playedFrames: Long,
+    ): Int
+
+    /** Re-anchor OS input timestamps after a lifecycle pause/resume. */
+    external fun nativeResetInputTimeline(handle: Long)
+
     external fun nativeNowMs(handle: Long): Double
+
+    /** Sample rate of the decoded BGM/PCM stream used by nativeFill. */
+    external fun nativeSampleRate(handle: Long): Int
+
+    /** Number of floats in one GameplaySpriteDraw across the JNI boundary. */
+    external fun nativeNoteSpriteFloatCount(): Int
+
+    /** Relative skin paths referenced by the active gameplay background scripts. */
+    external fun nativeBackgroundSpritePaths(handle: Long): Array<String>?
+
+    /** Collect the latest gameplay sprites without touching or rasterizing the lane bitmap. */
+    external fun nativeWriteHardwareSprites(
+        handle: Long,
+        sprites: FloatArray,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        includeBackgroundSprites: Boolean,
+    ): Int
+
+    /** Renders the CPU-only lane/bar underlay after HUD and notes move to Canvas. */
+    external fun nativeRenderLaneHardwareBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        timingNs: LongArray,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        originY: Int,
+    ): Boolean
+
+    /** Runtime audio-clock evidence: clock counters plus hit-SE diagnostics. */
+    external fun nativeAudioDiag(handle: Long, out: LongArray)
 
     /** Renders one ARGB8888 frame into [pixels] (width*height entries). */
     external fun nativeRender(handle: Long, pixels: IntArray, width: Int, height: Int)
+
+    /** Renders one ARGB_8888 frame directly into the bitmap's native pixels. */
+    external fun nativeRenderBitmap(handle: Long, bitmap: android.graphics.Bitmap, width: Int, height: Int): Boolean
+
+    /** Renders the retained gameplay foreground into a transparent bitmap. */
+    external fun nativeRenderStaticBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+    ): Boolean
+
+    /** Renders the moving gameplay background into a logical viewport. */
+    external fun nativeRenderBackgroundBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        originY: Int,
+    ): Boolean
+
+    /** Renders only the moving gameplay lane into a transparent ARGB_8888 bitmap. */
+    external fun nativeRenderLaneOverlayBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        originY: Int,
+    ): Boolean
+
+    /** Draw the non-note lane to the bitmap and return regular Notes.png cells for hardware Canvas. */
+    external fun nativeRenderLaneOverlayBitmapWithNoteSprites(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        noteSprites: FloatArray,
+        stageTimesNs: LongArray,
+        width: Int,
+        height: Int,
+        logicalWidth: Int,
+        logicalHeight: Int,
+        originY: Int,
+    ): Int
 
     external fun nativeDiag(handle: Long, out: IntArray)
 
@@ -43,13 +138,68 @@ object NativeBridge {
 
     external fun nativeSkinError(handle: Long): String?
 
+    /** OpenTaiko-recognized chart effects with no implementation in this runtime. */
+    external fun nativeUnsupportedCommands(handle: Long): String?
+
     external fun nativeDestroy(handle: Long)
 
     // ---- song select session ----
 
     external fun nativeCreateSelect(skinDir: String, entries: String): Long
+    external fun nativeCreateSelectFromRoot(skinDir: String, chartRoot: String): Long
+    external fun nativeExtractSongZip(archivePath: String, destination: String): Int
     external fun nativeSelectRender(handle: Long, pixels: IntArray, width: Int, height: Int, nowMs: Double)
+    /** Rasterizes directly into a mutable ARGB_8888 bitmap, avoiding two full-frame pixel copies. */
+    external fun nativeSelectRenderBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+        nowMs: Double,
+    ): Boolean
     external fun nativeSelectMove(handle: Long, delta: Int)
+    external fun nativeSelectCursor(handle: Long): Int
     external fun nativeSelectDecide(handle: Long): String?
+    external fun nativeSelectAudio(handle: Long): String?
+    /** Newline/tab-separated summary of TJA files that the latest scan could not parse. */
+    external fun nativeSelectScanIssues(): String?
     external fun nativeSelectDestroy(handle: Long)
+
+    // ---- difficulty selection screen ----
+
+    external fun nativeCreateDifficultyFromChart(
+        skinDir: String,
+        chartPath: String,
+    ): Long
+
+    external fun nativeDifficultyRender(
+        handle: Long,
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        transitionElapsedMs: Double,
+    )
+    external fun nativeDifficultyRenderBitmap(
+        handle: Long,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+        transitionElapsedMs: Double,
+    ): Boolean
+    external fun nativeDifficultyMove(handle: Long, delta: Int, transitionElapsedMs: Double)
+    external fun nativeDifficultyDecide(handle: Long): Int
+    external fun nativeDifficultyDestroy(handle: Long)
+
+    /** `title\tsubtitle` of the chart loaded into the difficulty session. */
+    external fun nativeDifficultySongMeta(handle: Long): String?
+
+    /** Renders one OpenTaiko song-loading transition frame into the bitmap. */
+    external fun nativeRenderSongLoadingBitmap(
+        skinDir: String,
+        title: String,
+        subtitle: String,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+    ): Boolean
 }

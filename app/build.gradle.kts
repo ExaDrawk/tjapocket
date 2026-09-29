@@ -35,6 +35,9 @@ android {
     }
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+        }
         release {
             isMinifyEnabled = false
             if (signingProps.isNotEmpty()) {
@@ -56,18 +59,9 @@ android {
     packaging {
         resources.excludes += "META-INF/*"
     }
-    testOptions {
-        unitTests.all {
-            // differential golden generator switch (ParserDiffGoldenTest)
-            it.systemProperty("golden.update", System.getProperty("golden.update") ?: "false")
-        }
-    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.appcompat:appcompat:1.7.0")
-    implementation("androidx.recyclerview:recyclerview:1.3.2")
-    implementation("com.google.android.material:material:1.12.0")
     testImplementation("junit:junit:4.13.2")
 }
