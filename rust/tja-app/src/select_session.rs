@@ -197,6 +197,14 @@ impl SelectSession {
         self.cursor
     }
 
+    /// Kind of the carousel node at `cursor` (tests and debug tooling).
+    pub fn cursor_kind(&self) -> tja_skin::SongBarKind {
+        self.songs
+            .get(self.cursor)
+            .map(|song| song.kind)
+            .unwrap_or(tja_skin::SongBarKind::Song)
+    }
+
     /// Attach the persistent save file; the HUD immediately reflects it.
     pub fn attach_save(&mut self, store: SharedScoreStore) {
         self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
