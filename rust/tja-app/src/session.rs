@@ -354,10 +354,16 @@ impl VisibleBarIndex {
         course: &tja_core::model::TjaCourse,
         now_ms: f64,
         current_branch: i32,
+        origin_shift_x: f64,
         out: &mut Vec<usize>,
     ) {
         out.clear();
-        if !self.indexed {
+        if !self.indexed
+            || origin_shift_x != 0.0 && (!self.use_speed_groups || self.use_interval_fallback)
+        {
+            // the rare merged/interval fallback was built for a
+            // fixed origin; scan its preallocated candidates while JPOS moves.
+            // Regular speed groups below use translated bounds with no scan.
             out.extend(0..bars.len());
             return;
         }
@@ -377,8 +383,8 @@ impl VisibleBarIndex {
             for group in &self.normal_groups {
                 if let Some((min_delta, max_delta)) = offsets_for_slope(
                     group.slope,
-                    self.left_bound_from_judge,
-                    self.right_bound_from_judge,
+                    self.left_bound_from_judge - origin_shift_x,
+                    self.right_bound_from_judge - origin_shift_x,
                 ) {
                     append_indexed_range(&group.bars, now_ms + min_delta, now_ms + max_delta, out);
                 }
@@ -402,8 +408,8 @@ impl VisibleBarIndex {
                 }
                 if let Some((min_offset, max_offset)) = offsets_for_slope(
                     group.slope,
-                    self.left_bound_from_judge,
-                    self.right_bound_from_judge,
+                    self.left_bound_from_judge - origin_shift_x,
+                    self.right_bound_from_judge - origin_shift_x,
                 ) {
                     append_indexed_range(
                         &group.bars,
@@ -529,6 +535,9 @@ pub struct Session {
     skin: Option<tja_skin::GameSkin>,
     /// Result screen skin, loaded alongside the game skin.
     result_skin: Option<tja_skin::ResultSkin>,
+    ending_skin: Option<tja_skin::ending::EndingSkin>,
+    ending_duration_ms: f64,
+    ending_sounds: [Option<Arc<DecodedAudio>>; 4],
     /// Load failure reason, surfaced through JNI diagnostics.
     skin_error: Option<String>,
     /// OpenTaiko-known chart effects that this runtime still cannot reproduce.
@@ -571,6 +580,10 @@ pub struct Session {
     mix_scratch: Vec<f32>,
     snapshot_cache: Option<(u64, RenderSnapshot)>,
     snapshot_dirty: bool,
+    /// `CActFIFOStart` curtain assets for the FadeIn over the first gameplay
+    /// frames; None when the skin has no 4_SongLoading curtain.
+    fifo_start: Option<tja_skin::song_loading::FifoStart>,
+    fifo_start_epoch: Option<Instant>,
 }
 
 /// Owned, immutable input to the display layers. Building this once per audio
@@ -585,8 +598,10 @@ pub struct RenderSnapshot {
     pub scene: Arc<SceneState>,
     pub skin_notes: Arc<Vec<SkinNote>>,
     pub judge_anim: Option<(usize, f32)>,
+    pub judge_origin_velocity: (f32, f32),
     pub end_seen: bool,
     pub result_elapsed_ms: f64,
+    pub ending_elapsed_ms: Option<f64>,
     pub result: tja_core::PlayResultTja,
     pub title: Arc<String>,
     pub genre: Arc<String>,
@@ -596,6 +611,9 @@ pub struct RenderSnapshot {
     pub note_animation_phase: i64,
     pub combo_milestone_elapsed_ms: Option<f64>,
     pub auto_play: bool,
+    /// `CActFIFOStart` FadeIn counter, frozen per snapshot so the CPU pixels
+    /// and the hardware sprite commands draw identical curtain geometry.
+    pub fifo_counter_ms: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -609,6 +627,45 @@ pub struct SkinNote {
     start_ms: f64,
     end_ms: f64,
     velocity: (f32, f32),
+}
+
+fn write_judge_bar_sprites(
+    skin: &tja_skin::GameSkin,
+    snapshot: &RenderSnapshot,
+    out: &mut [f32],
+    count: &mut usize,
+) -> Option<()> {
+    let judge = skin.judge_frame_sprite(
+        snapshot.layout.judge_x,
+        snapshot.layout.note_y,
+        snapshot.scale,
+        snapshot.t as f32,
+        snapshot.judge_origin_velocity,
+    )?;
+    if !write_note_sprite_command(out, count, judge) {
+        return None;
+    }
+    if snapshot.scene.bars.len() != snapshot.scene.bar_velocities.len() {
+        return None;
+    }
+    for (x, velocity) in snapshot
+        .scene
+        .bars
+        .iter()
+        .zip(&snapshot.scene.bar_velocities)
+    {
+        let command = skin.bar_sprite_command(
+            *x,
+            snapshot.layout.note_y,
+            snapshot.scale,
+            snapshot.t as f32,
+            (*velocity, snapshot.judge_origin_velocity.1),
+        )?;
+        if !write_note_sprite_command(out, count, command) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn write_note_sprite_command(
@@ -733,6 +790,19 @@ fn skin_note_intersects_view(
 pub struct CreateError(pub String);
 
 impl Session {
+    fn layout_at(&self, time_ms: f64, scale: f32) -> GameplayLayout {
+        let offset = self.engine.judge_scroll_offset_at(time_ms);
+        // GetJPOSCROLLX/Y convert the original 1280x720 units to skin pixels
+        // with integer truncation before the final raster-density transform.
+        let dx = (offset.0 * self.layout.resolution_x as f64 / 1280.0).trunc() as f32 * scale;
+        let dy = (offset.1 * self.layout.resolution_y as f64 / 720.0).trunc() as f32 * scale;
+        let mut layout = self.layout.scaled(scale);
+        layout.judge_x += dx;
+        layout.note_y += dy;
+        layout.judge_frame_x += dx;
+        layout.judge_frame_y += dy;
+        layout
+    }
     pub fn new(
         chart_text: &str,
         layout_ini: &str,
@@ -848,6 +918,23 @@ impl Session {
             se_kat: se_kat.map(Arc::new),
             skin,
             result_skin,
+            ending_skin: skin_dir
+                .filter(|dir| tja_skin::ending::EndingSkin::available(dir))
+                .map(tja_skin::ending::EndingSkin::new),
+            ending_duration_ms: if skin_dir.is_some_and(tja_skin::ending::EndingSkin::available) {
+                tja_skin::ending::END_DURATION_MS
+            } else {
+                0.0
+            },
+            ending_sounds: std::array::from_fn(|index| {
+                let name = ["Failed", "Clear", "FullCombo", "AllPerfect"][index];
+                let path = skin_dir?.join("Sounds").join(format!("{name}.ogg"));
+                let bytes = std::fs::read(path).ok()?;
+                let audio = tja_audio::decode_audio(&bytes)
+                    .ok()?
+                    .resampled_to(sample_rate);
+                Some(Arc::new(audio))
+            }),
             skin_error,
             unsupported_commands,
             frame_counter: 0,
@@ -877,6 +964,8 @@ impl Session {
             flying_hits: Vec::with_capacity(128),
             se_triggers: 0,
             mix_scratch: Vec::with_capacity(ANDROID_AUDIO_BLOCK_SAMPLES),
+            fifo_start: skin_dir.and_then(|dir| tja_skin::song_loading::FifoStart::load(dir).ok()),
+            fifo_start_epoch: None,
             snapshot_cache: None,
             snapshot_dirty: true,
         })
@@ -924,6 +1013,19 @@ impl Session {
             if self.result_start_ms.is_none() {
                 self.result_start_ms = Some(t);
                 self.result_wall_start = Some(Instant::now());
+                let result = self.engine.result();
+                let mode = if !result.cleared {
+                    0
+                } else if result.all_perfect {
+                    3
+                } else if result.full_combo {
+                    2
+                } else {
+                    1
+                };
+                if let Some(sound) = self.ending_sounds[mode].clone() {
+                    self.mixer.play_se(sound, 1.0, 0);
+                }
             }
         }
     }
@@ -960,7 +1062,40 @@ impl Session {
     }
 
     pub fn end_seen(&self) -> bool {
-        self.end_seen
+        self.end_seen && self.ending_elapsed_ms() >= self.ending_duration_ms
+    }
+
+    pub fn ending(&self) -> bool {
+        self.end_seen && !self.end_seen()
+    }
+    /// CStage結果: first decide skips to MountainAppearValue, next returns.
+    pub fn confirm_result(&mut self) -> bool {
+        if !self.end_seen() {
+            return false;
+        }
+        let result = self.engine.result();
+        let threshold =
+            tja_skin::result::ResultTimeline::new(0.0, result.gauge).mountain_start_ms();
+        if self.ending_elapsed_ms() - self.ending_duration_ms >= threshold {
+            return true;
+        }
+        self.result_wall_start = Some(
+            Instant::now()
+                - std::time::Duration::from_secs_f64(
+                    (self.ending_duration_ms + threshold) / 1000.0,
+                ),
+        );
+        self.snapshot_dirty = true;
+        if let Some(skin) = &mut self.result_skin {
+            skin.skip_animation(result.gauge);
+        }
+        false
+    }
+
+    fn ending_elapsed_ms(&self) -> f64 {
+        self.result_wall_start
+            .map(|start| start.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0)
     }
 
     pub fn skin_loaded(&self) -> bool {
@@ -1267,7 +1402,6 @@ impl Session {
         let mut frame = Frame::new(pixels, width, height);
         if snapshot.end_seen {
             if let Some(result_skin) = self.result_skin.as_mut() {
-                let anim = (snapshot.result_elapsed_ms / 1250.0).clamp(0.0, 1.0) as f32;
                 result_skin.draw(
                     &mut frame,
                     snapshot.scale,
@@ -1276,7 +1410,6 @@ impl Session {
                     snapshot.course_index,
                     snapshot.course_level,
                     snapshot.result_elapsed_ms,
-                    anim,
                     snapshot.auto_play,
                 );
                 return;
@@ -1292,12 +1425,27 @@ impl Session {
                 snapshot.scene.gauge,
                 snapshot.scene.gauge >= 100.0,
                 snapshot.bpm,
+                snapshot.scene.gogo,
                 snapshot.title.as_str(),
                 snapshot.genre.as_str(),
                 snapshot.course_index,
                 snapshot.auto_play,
             );
             render_lane_overlay_frame(&mut frame, &snapshot, Some(skin), false, None);
+            if let (Some(ending), Some(elapsed)) =
+                (&mut self.ending_skin, snapshot.ending_elapsed_ms)
+            {
+                if let Err(error) =
+                    ending.draw(&mut frame, snapshot.scale, elapsed, &snapshot.result)
+                {
+                    self.skin_error = Some(error.to_string());
+                }
+            }
+            // CActFIFOStart FadeIn plays on top of every gameplay actor for
+            // the first 800 ms; the platform sprite path draws the same draws.
+            if let Some(fifo) = self.fifo_start.as_ref() {
+                fifo.draw_fade_in(&mut frame, snapshot.scale, snapshot.fifo_counter_ms);
+            }
             return;
         }
         draw_gameplay(&mut frame, &snapshot.layout, &snapshot.scene);
@@ -1315,7 +1463,13 @@ impl Session {
         let current_score = self.engine.score().max(0) as u64;
         let scale =
             (width as f32 / self.layout.resolution_x).min(height as f32 / self.layout.resolution_y);
-        let layout = self.layout.scaled(scale);
+        let layout = self.layout_at(t, scale);
+        let future_layout = self.layout_at(t + GPU_NOTE_VELOCITY_WINDOW_MS, scale);
+        let inverse_window_ms = 1000.0 / GPU_NOTE_VELOCITY_WINDOW_MS as f32;
+        let judge_origin_velocity = (
+            (future_layout.judge_x - layout.judge_x) * inverse_window_ms,
+            (future_layout.note_y - layout.note_y) * inverse_window_ms,
+        );
         let course = self.engine.course();
         let current_branch = self.engine.current_branch();
         // Render callbacks are serialized by the JNI session lock. Reclaim
@@ -1479,7 +1633,7 @@ impl Session {
             }
             if self.skin.is_some() && !waiting_for_multi_hit {
                 let (future_x, future_y) = note_position(
-                    &layout,
+                    &future_layout,
                     course,
                     note,
                     t + GPU_NOTE_VELOCITY_WINDOW_MS,
@@ -1513,6 +1667,7 @@ impl Session {
             course,
             t,
             current_branch,
+            ((layout.judge_x / scale) - self.layout.judge_x) as f64,
             &mut self.visible_bar_candidates,
         );
         for &bar_index in &self.visible_bar_candidates {
@@ -1528,7 +1683,13 @@ impl Session {
             if (-200.0..layout.resolution_x + 200.0).contains(&x) {
                 scene.bars.push(x);
                 let look_ahead_ms = GPU_NOTE_VELOCITY_WINDOW_MS;
-                let future_x = bar_x(&layout, course, bar, t + look_ahead_ms, current_branch);
+                let future_x = bar_x(
+                    &future_layout,
+                    course,
+                    bar,
+                    t + look_ahead_ms,
+                    current_branch,
+                );
                 scene
                     .bar_velocities
                     .push((future_x - x) * (1000.0 / look_ahead_ms as f32));
@@ -1572,10 +1733,8 @@ impl Session {
             .gogo_start_ms
             .map(|start| (t - start).max(0.0))
             .unwrap_or(0.0);
-        let result_elapsed_ms = self
-            .result_wall_start
-            .map(|start| start.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0);
+        let elapsed = self.ending_elapsed_ms();
+        let result_elapsed_ms = (elapsed - self.ending_duration_ms).max(0.0);
 
         RenderSnapshot {
             t,
@@ -1585,8 +1744,10 @@ impl Session {
             scene: scene_arc,
             skin_notes: skin_notes_arc,
             judge_anim,
-            end_seen: self.end_seen,
+            judge_origin_velocity,
+            end_seen: self.end_seen(),
             result_elapsed_ms,
+            ending_elapsed_ms: self.ending().then_some(elapsed),
             result: live_result,
             title,
             genre,
@@ -1598,6 +1759,14 @@ impl Session {
                 .combo_milestone_start_ms
                 .map(|start| (t - start).max(0.0)),
             auto_play: self.auto_play,
+            fifo_counter_ms: {
+                // The original starts FadeIn on the game stage's first draw;
+                // the wall-clock epoch is frozen into the snapshot so both
+                // render paths agree within one audio quantum.
+                let epoch = self.fifo_start_epoch.unwrap_or_else(Instant::now);
+                self.fifo_start_epoch = Some(epoch);
+                epoch.elapsed().as_secs_f64() * 1000.0
+            },
         }
     }
 
@@ -1610,9 +1779,12 @@ impl Session {
             self.advance_playhead();
         }
         let clock_frame = self.clock.played_frames();
+        let requested_scale =
+            (width as f32 / self.layout.resolution_x).min(height as f32 / self.layout.resolution_y);
         if !self.end_seen && !self.snapshot_dirty {
             if let Some((cached_frame, snapshot)) = &self.snapshot_cache {
                 if *cached_frame == clock_frame
+                    && snapshot.scale == requested_scale
                     && snapshot.layout.resolution_x > 0.0
                     && snapshot.layout.resolution_y > 0.0
                 {
@@ -1658,6 +1830,17 @@ impl Session {
     /// Encode regular Notes.png and SENotes cells for Android's hardware
     /// Canvas. `None` requests the pixel renderer fallback when the skin or
     /// caller buffer is unavailable/too small.
+    /// Diagnostic geometry also works when a legacy HUD requires CPU fallback.
+    pub fn write_judge_bar_geometry(
+        &self,
+        snapshot: &RenderSnapshot,
+        out: &mut [f32],
+    ) -> Option<usize> {
+        let mut count = 0;
+        write_judge_bar_sprites(self.skin.as_ref()?, snapshot, out, &mut count)?;
+        Some(count)
+    }
+
     pub fn write_hardware_sprites(
         &mut self,
         snapshot: &RenderSnapshot,
@@ -1732,33 +1915,14 @@ impl Session {
                 }
             }
         }
-        if snapshot.scene.bars.len() != snapshot.scene.bar_velocities.len() {
-            return None;
-        }
-        for (x, velocity) in snapshot
-            .scene
-            .bars
-            .iter()
-            .zip(&snapshot.scene.bar_velocities)
-        {
-            let command = skin.bar_sprite_command(
-                *x,
-                snapshot.layout.note_y,
-                scale,
-                snapshot.t as f32,
-                (*velocity, 0.0),
-            )?;
-            if !write_note_sprite_command(out, &mut count, command) {
-                return None;
-            }
-        }
+        write_judge_bar_sprites(skin, snapshot, out, &mut count)?;
         let target_radius = skin.notes_cell_h as f32 * scale / 2.0;
         for note in snapshot.skin_notes.iter() {
             let active_balloon =
                 note.kind.is_balloon() && snapshot.t >= note.start_ms && snapshot.t < note.end_ms;
             let head = skin_note_origin(note, &snapshot.layout, snapshot.t);
             let velocity = if active_balloon {
-                (0.0, 0.0)
+                snapshot.judge_origin_velocity
             } else {
                 note.velocity
             };
@@ -1867,6 +2031,52 @@ impl Session {
                 return None;
             }
         }
+        // CActFIFOStart FadeIn is the topmost actor: emit it after every HUD
+        // command so Android's Canvas draws it last. The curtain texture set
+        // mirrors the enum ids the platform renderer decodes (160..=164).
+        if let Some(fifo) = self.fifo_start.as_ref() {
+            let mut draws = Vec::with_capacity(8);
+            fifo.fade_in_draws(snapshot.fifo_counter_ms, scale, &mut draws);
+            for draw in draws {
+                if draw.opacity <= 0.0 {
+                    continue;
+                }
+                let texture = match draw.texture {
+                    tja_skin::song_loading::FifoTexture::Fade => {
+                        tja_skin::GameplaySpriteTexture::FifoFade
+                    }
+                    tja_skin::song_loading::FifoTexture::Bg => {
+                        tja_skin::GameplaySpriteTexture::FifoBg
+                    }
+                    tja_skin::song_loading::FifoTexture::BgWait => {
+                        tja_skin::GameplaySpriteTexture::FifoBgWait
+                    }
+                    tja_skin::song_loading::FifoTexture::Plate => {
+                        tja_skin::GameplaySpriteTexture::FifoPlate
+                    }
+                    tja_skin::song_loading::FifoTexture::Chara => {
+                        tja_skin::GameplaySpriteTexture::FifoChara
+                    }
+                };
+                let (sx, sy, sw, sh) = draw.source;
+                let command = tja_skin::GameplaySpriteDraw {
+                    texture,
+                    dynamic_texture_index: None,
+                    source: (sx as usize, sy as usize, sw as usize, sh as usize),
+                    destination: draw.destination,
+                    opacity: draw.opacity,
+                    tint: 0xFFFF_FFFF,
+                    anchor_time_ms: snapshot.t as f32,
+                    velocity: (0.0, 0.0),
+                    rotation_degrees: 0.0,
+                    flip_x: false,
+                    blend_mode: tja_render::BlendMode::Normal,
+                };
+                if !write_note_sprite_command(out, &mut count, command) {
+                    return None;
+                }
+            }
+        }
         Some(count)
     }
 
@@ -1889,7 +2099,7 @@ impl Session {
             self.clock.written_frames(),
             self.clock.played_frames(),
             self.clock.buffered_frames(),
-            self.mixer.bgm_frame(),
+            self.mixer.output_frame(),
             self.mixer.bgm_duration_frames(),
             self.now_ms().to_bits(),
             self.engine.course().chart_end_time_ms.to_bits(),
@@ -1943,6 +2153,9 @@ fn draw_skin_lane_overlay(
         }
     }
     if !use_hardware_sprite_layer {
+        if !skin.draw_judge_frame(frame, layout.judge_x, layout.note_y, scale) {
+            tja_render::draw_judge_frame(frame, layout);
+        }
         for x in &scene.bars {
             if !skin.draw_bar(frame, *x, layout.note_y, scale) {
                 frame.fill_rect(*x, lane_top, 3.0, lane_height, layout.bar_color);
@@ -2108,13 +2321,22 @@ fn render_lane_overlay_frame(
 pub struct GameplayRenderer {
     skin: Option<tja_skin::GameSkin>,
     result_skin: Option<tja_skin::ResultSkin>,
+    ending_skin: Option<tja_skin::ending::EndingSkin>,
 }
 
 impl GameplayRenderer {
+    pub fn skip_result_animation(&mut self, gauge: f64) {
+        if let Some(skin) = &mut self.result_skin {
+            skin.skip_animation(gauge);
+        }
+    }
     pub fn new(skin_dir: Option<&std::path::Path>) -> Self {
         Self {
             skin: skin_dir.and_then(|dir| tja_skin::GameSkin::load(dir).ok()),
             result_skin: skin_dir.and_then(|dir| tja_skin::ResultSkin::load(dir).ok()),
+            ending_skin: skin_dir
+                .filter(|dir| tja_skin::ending::EndingSkin::available(dir))
+                .map(tja_skin::ending::EndingSkin::new),
         }
     }
 
@@ -2128,7 +2350,6 @@ impl GameplayRenderer {
         let mut frame = Frame::new(pixels, width, height);
         if snapshot.end_seen {
             if let Some(result_skin) = self.result_skin.as_mut() {
-                let anim = (snapshot.result_elapsed_ms / 1250.0).clamp(0.0, 1.0) as f32;
                 result_skin.draw(
                     &mut frame,
                     snapshot.scale,
@@ -2137,7 +2358,6 @@ impl GameplayRenderer {
                     snapshot.course_index,
                     snapshot.course_level,
                     snapshot.result_elapsed_ms,
-                    anim,
                     snapshot.auto_play,
                 );
             } else {
@@ -2155,12 +2375,22 @@ impl GameplayRenderer {
                 snapshot.scene.gauge,
                 snapshot.scene.gauge >= 100.0,
                 snapshot.bpm,
+                snapshot.scene.gogo,
                 snapshot.title.as_str(),
                 snapshot.genre.as_str(),
                 snapshot.course_index,
                 snapshot.auto_play,
             );
             render_lane_overlay_frame(&mut frame, snapshot, Some(skin), false, None);
+            if let (Some(ending), Some(elapsed)) =
+                (&mut self.ending_skin, snapshot.ending_elapsed_ms)
+            {
+                if let Err(error) =
+                    ending.draw(&mut frame, snapshot.scale, elapsed, &snapshot.result)
+                {
+                    eprintln!("TjaEnding: {error}");
+                }
+            }
         } else {
             draw_gameplay(&mut frame, &snapshot.layout, &snapshot.scene);
         }
@@ -2189,6 +2419,11 @@ impl GameplayRenderer {
                 snapshot.auto_play,
             );
         }
+        if let (Some(ending), Some(elapsed)) = (&mut self.ending_skin, snapshot.ending_elapsed_ms) {
+            if let Err(error) = ending.draw(&mut frame, snapshot.scale, elapsed, &snapshot.result) {
+                eprintln!("TjaEnding: {error}");
+            }
+        }
     }
 
     pub fn render_background(
@@ -2210,6 +2445,7 @@ impl GameplayRenderer {
                 snapshot.scene.gauge,
                 snapshot.scene.gauge >= 100.0,
                 snapshot.bpm,
+                snapshot.scene.gogo,
             );
         } else {
             frame.fill(snapshot.layout.background_color);
@@ -2268,6 +2504,235 @@ mod tests {
     use tja_input::Timestamp;
 
     #[test]
+    fn nijiiro_legacy_skin_uses_its_own_notes_cells_and_logical_resolution() {
+        let dir = std::path::Path::new("../../app/src/main/assets/skins/jpn-nijiiro");
+        let layout = std::fs::read_to_string(dir.join("TjaPocketGameplay.ini")).unwrap();
+        assert!(
+            tja_render::font::GlyphFont::from_file(&dir.join("Fonts/DF-MaruGothic-Pro-5.otf"))
+                .is_ok()
+        );
+        assert!(tja_render::font::GlyphFont::from_file(
+            &dir.join("Fonts/FOT-大江戸勘亭流 Std E.otf")
+        )
+        .is_ok());
+        let mut session = Session::new_with_skin_course(
+            "TITLE:Skin probe\nBPM:120\nCOURSE:Oni\n#START\n1234,\n#END\n",
+            &layout,
+            Some(bgm()),
+            None,
+            None,
+            0.0,
+            Some(dir),
+            false,
+            Some(3),
+        )
+        .unwrap();
+        assert!(
+            session.skin_loaded(),
+            "{}",
+            session.skin_error.as_deref().unwrap_or("")
+        );
+        assert!(
+            session.result_skin.is_some(),
+            "Nijiiro results must load without substituting SimpleStyle"
+        );
+        let skin = session.skin.as_ref().unwrap();
+        assert_eq!(skin.resolution, (1280.0, 720.0));
+        assert_eq!(skin.notes_cell_w, 130);
+        assert_eq!(skin.notes_cell_h, 130);
+        let snapshot = session.render_snapshot(1280, 720);
+        assert_eq!(snapshot.layout.resolution_x, 1280.0);
+        assert_eq!(snapshot.layout.resolution_y, 720.0);
+        let mut geometry = vec![0.0; NOTE_SPRITE_STRIDE * 64];
+        let count = session
+            .write_judge_bar_geometry(&snapshot, &mut geometry)
+            .unwrap();
+        assert!(count >= 1);
+        assert_eq!(geometry[1], snapshot.layout.judge_x);
+        assert_eq!(geometry[2], snapshot.layout.note_y);
+        assert_eq!(geometry[7], 130.0);
+        assert!(session.skin.as_ref().unwrap().hardware_gameplay_hud_sprites_supported(),
+            "legacy embedded gauge labels and absent optional Combo_Huge must not disable GPU notes");
+        let mut sprites = vec![0.0; NOTE_SPRITE_STRIDE * 2048];
+        for combo in [1, 50, 99, 100, 999, 1000] {
+            let mut sample = snapshot.clone();
+            Arc::make_mut(&mut sample.scene).combo = combo;
+            Arc::make_mut(&mut sample.scene).gauge = 100.0;
+            sample.judge_anim = Some((0, 50.0));
+            let count = session
+                .write_hardware_sprites(&sample, &mut sprites, false)
+                .unwrap_or_else(|| panic!("legacy GPU stream failed at combo={combo}"));
+            assert!(count > 0);
+            for sprite in sprites[..count * NOTE_SPRITE_STRIDE].chunks_exact(NOTE_SPRITE_STRIDE) {
+                let slot = sprite[0].round() as usize;
+                assert_ne!(
+                    slot,
+                    tja_skin::GameplaySpriteTexture::ComboHuge as usize,
+                    "the actual legacy Combo_Big fallback slot must be emitted"
+                );
+            }
+        }
+        assert_eq!(geometry[8], 130.0);
+        let mut pixels = vec![0; 640 * 360];
+        session.render(&mut pixels, 640, 360);
+        assert!(pixels.iter().any(|p| *p != 0));
+    }
+
+    #[test]
+    fn mixed_raster_and_gpu_requests_cannot_reuse_a_different_coordinate_scale() {
+        let mut session = Session::new(
+            "TITLE:Scale\nBPM:120\nCOURSE:Oni\n#START\n1111,\n1111,\n#END\n",
+            "",
+            Some(bgm()),
+            None,
+            None,
+            0.0,
+        )
+        .unwrap();
+        for (width, height) in [
+            (640, 360),
+            (1920, 1080),
+            (960, 540),
+            (1920, 1080),
+            (1440, 810),
+        ] {
+            let snapshot = session.render_snapshot(width, height);
+            let gs = width as f32 / 1920.0;
+            assert_eq!(snapshot.scale, gs);
+            assert_eq!(snapshot.layout.judge_x, 523.0 * gs);
+            assert_eq!(snapshot.layout.note_y, 286.0 * gs);
+            assert_eq!(snapshot.scene.bars[0], 523.0 * gs);
+            assert_eq!(
+                session.now_ms(),
+                0.0,
+                "rendering must not advance judgement time"
+            );
+        }
+    }
+
+    #[test]
+    fn pixel_bar_judge_fixture_has_known_motion_and_measure_visibility() {
+        let chart = include_str!("../../tja-skin/testdata/bar_judge_jpos.tja");
+        let song =
+            tja_core::parse_with(chart, tja_core::ParseOptions::new("bar_judge_jpos.tja")).unwrap();
+        let course = &song.courses[0];
+        assert_eq!(course.jpos_scrolls.len(), 2);
+        assert_eq!(course.jpos_scrolls[0].time_ms, 0.0);
+        assert_eq!(course.jpos_scrolls[1].time_ms, 16000.0);
+        assert_eq!(course.bars.len(), 6);
+        assert_eq!(course.bars[3].scroll, -1.0);
+        assert!(!course.bars[4].visible);
+        assert!(course.bars[5].visible);
+        assert_eq!(course.chart_end_time_ms, 96_000.0);
+    }
+
+    #[test]
+    fn jpos_judge_note_and_measure_origin_move_together_and_freeze_without_audio() {
+        let chart = "TITLE:Moving origin\nBPM:120\nCOURSE:Oni\n#START\n#JPOSSCROLL 2 120+60i 1\n1111,\n#JPOSSCROLL 1 -120-60i 1\n1111,\n#END\n";
+        let mut session = Session::new(chart, "", Some(bgm()), None, None, 0.0).unwrap();
+        session.report_played(48_000);
+        let now = session.now_ms();
+        for (width, height) in [(1920, 1080), (960, 540), (640, 360)] {
+            let snapshot = session.render_snapshot(width, height);
+            let gs = width as f32 / 1920.0;
+            assert_eq!(snapshot.layout.judge_x, (523.0 + 90.0) * gs);
+            assert_eq!(snapshot.layout.note_y, (286.0 + 45.0) * gs);
+            assert_eq!(snapshot.layout.judge_frame_x, (619.5 + 90.0) * gs);
+            let bar = &session.engine.course().bars[0];
+            assert_eq!(
+                snapshot.scene.bars[0],
+                bar_x(&snapshot.layout, session.engine.course(), bar, now, -1)
+            );
+            assert_eq!(session.now_ms(), now);
+        }
+        session.report_played(120_000);
+        let returning = session.render_snapshot(1920, 1080);
+        assert_eq!(returning.layout.judge_x, 613.0);
+        assert_eq!(returning.layout.note_y, 331.0);
+        session.report_played(144_000);
+        let returned = session.render_snapshot(1920, 1080);
+        assert_eq!(returned.layout.judge_x, 523.0);
+        assert_eq!(returned.layout.note_y, 286.0);
+    }
+
+    #[test]
+    fn moved_origin_bar_index_matches_full_scan_at_large_displacements() {
+        let layout = GameplayLayout::default();
+        let mut course = tja_core::TjaCourse::default();
+        for i in 0..2048 {
+            course
+                .bars
+                .push(tja_core::TjaBar::at(i as f64 * 250.0, true));
+        }
+        let index = VisibleBarIndex::new(&course.bars, &layout);
+        let mut candidates = Vec::with_capacity(course.bars.len());
+        for offset in [-4000.0, -300.0, 0.0, 400.0, 4000.0] {
+            let mut moved = layout.clone();
+            moved.judge_x += offset;
+            index.collect_candidates(
+                &course.bars,
+                &course,
+                120_000.0,
+                -1,
+                offset as f64,
+                &mut candidates,
+            );
+            let visible = |i: &usize| {
+                (-200.0..moved.resolution_x + 200.0).contains(&bar_x(
+                    &moved,
+                    &course,
+                    &course.bars[*i],
+                    120_000.0,
+                    -1,
+                ))
+            };
+            let actual: Vec<_> = candidates.iter().copied().filter(visible).collect();
+            let expected: Vec<_> = (0..course.bars.len()).filter(visible).collect();
+            assert_eq!(actual, expected, "judge offset={offset}");
+        }
+    }
+
+    #[test]
+    fn result_waits_for_opentaiko_6600ms_ending_and_uses_its_own_epoch() {
+        let mut session = Session::new(
+            "TITLE:test\nBPM:120\nCOURSE:Oni\n#START\n1,\n#END\n",
+            "",
+            None,
+            None,
+            None,
+            0.0,
+        )
+        .unwrap();
+        session.end_seen = true;
+        session.ending_duration_ms = tja_skin::ending::END_DURATION_MS;
+        session.result_wall_start = Some(Instant::now() - std::time::Duration::from_millis(6000));
+        assert!(session.ending());
+        assert!(!session.end_seen());
+        assert_eq!(session.render_snapshot(320, 180).result_elapsed_ms, 0.0);
+        session.result_wall_start = Some(Instant::now() - std::time::Duration::from_millis(7000));
+        assert!(!session.ending());
+        assert!(session.end_seen());
+        let snapshot = session.render_snapshot(320, 180);
+        assert!(snapshot.ending_elapsed_ms.is_none());
+        assert!(snapshot.result_elapsed_ms >= 400.0);
+        assert!(snapshot.result_elapsed_ms < 1000.0);
+        assert!(
+            !session.confirm_result(),
+            "first decide skips the animation"
+        );
+        let completed = session.render_snapshot(320, 180);
+        assert!(
+            completed.result_elapsed_ms
+                >= tja_skin::result::ResultTimeline::new(0.0, completed.result.gauge)
+                    .mountain_start_ms()
+        );
+        assert!(
+            session.confirm_result(),
+            "second decide can return to select"
+        );
+    }
+
+    #[test]
     fn visible_bar_index_matches_full_scan_for_scroll_modes_and_branches() {
         let layout = GameplayLayout::default();
         let mut course = tja_core::TjaCourse {
@@ -2306,7 +2771,14 @@ mod tests {
         let mut candidates = Vec::with_capacity(course.bars.len());
         for now_ms in [-500.0, 0.0, 1_000.0, 20_000.0, 400_000.0] {
             for branch in [-1, 0, 1, 2] {
-                index.collect_candidates(&course.bars, &course, now_ms, branch, &mut candidates);
+                index.collect_candidates(
+                    &course.bars,
+                    &course,
+                    now_ms,
+                    branch,
+                    0.0,
+                    &mut candidates,
+                );
                 let visible = |bar: &tja_core::model::TjaBar| {
                     bar.visible
                         && (-200.0..layout.resolution_x + 200.0)
@@ -2346,7 +2818,7 @@ mod tests {
         let index = VisibleBarIndex::new(&course.bars, &layout);
         assert!(index.indexed);
         let mut candidates = Vec::with_capacity(course.bars.len());
-        index.collect_candidates(&course.bars, &course, 20_000.0, -1, &mut candidates);
+        index.collect_candidates(&course.bars, &course, 20_000.0, -1, 0.0, &mut candidates);
         assert!(candidates.len() < 64, "{} candidate bars", candidates.len());
         assert!(
             candidates.contains(&10),
@@ -2354,7 +2826,7 @@ mod tests {
         );
         let capacity = candidates.capacity();
         for now_ms in [25_000.0, 100_000.0, 5_000_000.0] {
-            index.collect_candidates(&course.bars, &course, now_ms, -1, &mut candidates);
+            index.collect_candidates(&course.bars, &course, now_ms, -1, 0.0, &mut candidates);
             assert!(candidates.len() < 64, "{} candidate bars", candidates.len());
             assert_eq!(candidates.capacity(), capacity);
         }
@@ -2392,7 +2864,14 @@ mod tests {
         let mut candidates = Vec::with_capacity(course.bars.len());
         for now_ms in [-500.0, 0.0, 5_000.0, 80_000.0] {
             for branch in [-1, 0, 1, 2] {
-                index.collect_candidates(&course.bars, &course, now_ms, branch, &mut candidates);
+                index.collect_candidates(
+                    &course.bars,
+                    &course,
+                    now_ms,
+                    branch,
+                    0.0,
+                    &mut candidates,
+                );
                 let visible = |bar: &tja_core::model::TjaBar| {
                     bar.visible
                         && (-200.0..layout.resolution_x + 200.0)
@@ -2703,7 +3182,7 @@ mod tests {
         )
         .unwrap();
         let snapshot = session.render_snapshot(1920, 1080);
-        let mut sprites = vec![0.0; NOTE_SPRITE_STRIDE * 128];
+        let mut sprites = vec![0.0; NOTE_SPRITE_STRIDE * 2048];
         let count = session
             .write_hardware_sprites(&snapshot, &mut sprites, true)
             .expect("bundled gameplay skin supports the Notes.png sprite path");
@@ -2728,9 +3207,10 @@ mod tests {
             .take(count)
             .map(|command| command[0] as u8)
             .collect();
-        let mut command = texture_slots
-            .iter()
-            .position(|&slot| slot == tja_skin::GameplaySpriteTexture::Notes as u8)
+        let mut command = sprites
+            .chunks_exact(NOTE_SPRITE_STRIDE)
+            .take(count)
+            .position(|c| c[0] == tja_skin::GameplaySpriteTexture::Notes as u8 as f32 && c[3] > 0.0)
             .expect("normal note commands follow the bar underlay");
         for (kind, column) in standard {
             let offset = command * NOTE_SPRITE_STRIDE;
@@ -2795,7 +3275,7 @@ mod tests {
         let snapshot = session.render_snapshot(1920, 1080);
         assert!(snapshot.scene.gogo);
 
-        let mut sprites = vec![0.0; NOTE_SPRITE_STRIDE * 128];
+        let mut sprites = vec![0.0; NOTE_SPRITE_STRIDE * 2048];
         let count = session
             .write_hardware_sprites(&snapshot, &mut sprites, true)
             .expect("bundled GOGO lane has a hardware sprite command");
@@ -2822,15 +3302,16 @@ mod tests {
             .iter()
             .position(|&slot| slot == tja_skin::GameplaySpriteTexture::Bar as u8)
             .expect("measure lines follow the GOGO underlay");
-        let first_note = texture_slots
-            .iter()
-            .position(|&slot| slot == tja_skin::GameplaySpriteTexture::Notes as u8)
+        let first_note = sprites
+            .chunks_exact(NOTE_SPRITE_STRIDE)
+            .take(count)
+            .position(|c| c[0] == tja_skin::GameplaySpriteTexture::Notes as u8 as f32 && c[3] > 0.0)
             .expect("note sprites follow the measure lines");
         assert!(last_script_background < gogo);
         assert!(gogo < first_bar);
         assert!(first_note > first_bar);
 
-        let mut sprites_without_background = vec![0.0; NOTE_SPRITE_STRIDE * 128];
+        let mut sprites_without_background = vec![0.0; NOTE_SPRITE_STRIDE * 2048];
         let fallback_count = session
             .write_hardware_sprites(&snapshot, &mut sprites_without_background, false)
             .expect("note sprites stay hardware-rendered without background assets");

@@ -5,6 +5,13 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SkinFormat {
+    #[default]
+    Current,
+    OpenTaiko05,
+}
+
 #[derive(Debug, Default)]
 pub struct SkinConfig {
     values: HashMap<String, String>,
@@ -24,6 +31,13 @@ impl SkinConfig {
             return Err("SkinConfig #include depth exceeded".into());
         }
         let path = dir.join(name);
+        let root = dir.canonicalize().map_err(|e| format!("skin root: {e}"))?;
+        let resolved = path
+            .canonicalize()
+            .map_err(|e| format!("skin {}: {e}", path.display()))?;
+        if !resolved.starts_with(&root) {
+            return Err("SkinConfig include escapes skin root".into());
+        }
         let bytes = std::fs::read(&path).map_err(|e| format!("skin {}: {e}", path.display()))?;
         // Skin INIs are frequently Shift_JIS (Japanese comments/labels).
         let text = tja_core::decode(&bytes);
@@ -51,6 +65,25 @@ impl SkinConfig {
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(|s| s.as_str())
+    }
+
+    pub fn format(&self) -> SkinFormat {
+        match self.get("TjaPocket_SkinFormat") {
+            Some("opentaiko-0.5") => SkinFormat::OpenTaiko05,
+            _ => SkinFormat::Current,
+        }
+    }
+
+    /// Canonical sheets can be repacked for current OpenTaiko while the legacy
+    /// renderer keeps the original state layout and full-gauge soul blink.
+    pub fn result_asset_path(&self, dir: &Path, name: &str) -> std::path::PathBuf {
+        if self.format() == SkinFormat::OpenTaiko05 {
+            let original = dir.join("Original/Graphics/6_Result").join(name);
+            if original.is_file() {
+                return original;
+            }
+        }
+        dir.join("Graphics/6_Result").join(name)
     }
 
     /// First value of a comma list as i32 (OpenTaiko per-player columns).
@@ -152,5 +185,18 @@ mod tests {
     #[test]
     fn missing_root_reports_error() {
         assert!(SkinConfig::load(Path::new("/nonexistent-skin-dir-xyz")).is_err());
+    }
+
+    #[test]
+    fn include_cannot_read_outside_the_skin() {
+        let parent = std::env::temp_dir().join(format!("skin-containment-{}", std::process::id()));
+        let dir = parent.join("skin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(parent.join("outside.ini"), "Secret=not-a-skin\n").unwrap();
+        std::fs::write(dir.join("SkinConfig.ini"), "#include ../outside.ini\n").unwrap();
+        assert!(SkinConfig::load(&dir)
+            .unwrap_err()
+            .contains("escapes skin root"));
+        std::fs::remove_dir_all(parent).unwrap();
     }
 }

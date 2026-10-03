@@ -30,9 +30,21 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     private val transitionBitmapPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var activityDestroyed = false
+
+    // CActFIFOStart FadeOut: after decide() the scene keeps animating for
+    // 2580 ms, the curtain overlay closes over it, then the loading frame
+    // hands off to NativeGameActivity (CStage曲読み込み).
+    private var curtainActive = false
+    private var curtainStartNanos = 0L
+    private var curtainSkinDir: String? = null
+    private var curtainOverlay: Bitmap? = null
+    private var curtainOverlayPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private var pendingGameIntent: android.content.Intent? = null
+    private var pendingLoadingFrame: Bitmap? = null
     private lateinit var surface: SurfaceView
     private var requestedRefreshRateHz = 0f
     private val frameRateMeter = ChoreographerRateMeter()
+    private var debugTransitionPhase = -1
 
     // DifficultySkin stays in OpenTaiko's 1920x1080 logical space. Raster
     // density follows the display budget; native drawing stays off the UI thread.
@@ -77,9 +89,10 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         if (BuildConfig.DEBUG) {
             android.util.Log.i("TjaDifficulty", "load chart=${java.io.File(chartPath).name}")
         }
-        val skinDir = intent.getStringExtra(EXTRA_SKIN) ?: NativeSkin.ensure(this)
+        val skinDir = NativeSkin.resolve(this, intent.getStringExtra(EXTRA_SKIN))
         transitionFrame = MenuTransitionFrameStore.take()
-        transitionStartedAtNanos = transitionFrame?.startedAtNanos
+        transitionStartedAtNanos = intent.getLongExtra(EXTRA_SELECT_EPOCH, 0L).takeIf { it > 0L }
+            ?: transitionFrame?.startedAtNanos
             ?: (System.nanoTime() - DIFFICULTY_CARD_ENTRY_COMPLETE_MS.toLong() * 1_000_000L)
         // Keep the selected-song frame responsive while native PNG/TJA setup
         // runs. The difficulty JNI singleton is serialized with its matching
@@ -103,9 +116,13 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                     if (!activityDestroyed && !isFinishing && createdHandle != 0L) {
                         handle = createdHandle
                         accepted.set(true)
-                        // The reference screen's entry animation starts after
-                        // its skin is ready, not while a slow mobile decode blocks.
-                        transitionStartedAtNanos = System.nanoTime()
+                        // Keep the song-decide epoch. Resetting it here restarts
+                        // the source counters after every mobile asset decode.
+                        val selectHandle = intent.getLongExtra(EXTRA_SELECT_HANDLE, 0L)
+                        if (selectHandle != 0L) {
+                            check(NativeBridge.nativeDifficultyAttachSelect(handle, selectHandle,
+                                transitionStartedAtNanos / 1_000_000.0))
+                        }
                         startRender()
                     } else if (!activityDestroyed && createdHandle == 0L) {
                         finish()
@@ -134,7 +151,9 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             beginLoadingAnimation()
             return
         }
-        val raster = menuRenderResolution(1920, 1080)
+        val logical = IntArray(2)
+        check(NativeBridge.nativeMenuResolution(handle, true, logical))
+        val raster = menuRenderResolution(logical[0], logical[1])
         renderWidth = raster.first
         renderHeight = raster.second
         if (BuildConfig.DEBUG) {
@@ -157,6 +176,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                         renderHeight,
                         elapsedTransitionMs(frameTimeNanos),
                     )
+                    logTransitionFrame(frameTimeNanos)
                 },
                 renderBitmap = { bitmap, frameTimeNanos ->
                     NativeBridge.nativeDifficultyRenderBitmap(
@@ -165,13 +185,14 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                         renderWidth,
                         renderHeight,
                         elapsedTransitionMs(frameTimeNanos),
-                    )
+                    ).also { if (it) logTransitionFrame(frameTimeNanos) }
                 },
                 onClosed = { if (renderHandle != 0L) NativeBridge.nativeDifficultyDestroy(renderHandle) },
             )
         }
         rasterWorker?.resume()
-        Choreographer.getInstance().postFrameCallback(this)
+        // beginLoadingAnimation/onResume already own the one callback chain.
+        // Posting again here redraws each vsync twice and consumes its budget.
     }
 
     override fun doFrame(frameTimeNanos: Long) {
@@ -193,25 +214,43 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                     canvas.drawColor(android.graphics.Color.BLACK)
                     val previous = transitionFrame
                     val transitionElapsedMs = elapsedTransitionMs(frameTimeNanos)
-                    if (previous != null) {
+                    if (previous?.selectUnderlay == true) {
                         transitionBitmapPaint.alpha = 255
-                        drawFittedBitmap(canvas, previous.bitmap, previous.width, previous.height)
-                    }
-                    if (bmp != null) {
-                        val alpha = if (previous == null) 1f else {
-                            ((transitionElapsedMs - DIFFICULTY_SCENE_FADE_START_MS) /
-                                (DIFFICULTY_SCENE_FADE_COMPLETE_MS - DIFFICULTY_SCENE_FADE_START_MS))
-                                .coerceIn(0.0, 1.0)
-                                .toFloat()
-                        }
-                        transitionBitmapPaint.alpha = (alpha * 255f).toInt()
-                        drawFittedBitmap(canvas, bmp, renderWidth, renderHeight)
-                        if (previous != null && alpha >= 1f) {
+                        if (bmp != null) drawFittedBitmap(canvas, bmp, renderWidth, renderHeight)
+                        else drawFittedBitmap(canvas, previous.bitmap, previous.width, previous.height)
+                        if (bmp != null && transitionElapsedMs >= DIFFICULTY_SCENE_FADE_COMPLETE_MS) {
                             previous.bitmap.recycle()
                             transitionFrame = null
                         }
-                    } else if (previous == null) {
-                        transitionBitmapPaint.alpha = 255
+                    } else {
+                        if (previous != null) {
+                            transitionBitmapPaint.alpha = 255
+                            drawFittedBitmap(canvas, previous.bitmap, previous.width, previous.height)
+                        }
+                        if (bmp != null) {
+                            val alpha = if (previous == null) 1f else {
+                                ((transitionElapsedMs - DIFFICULTY_SCENE_FADE_START_MS) /
+                                    (DIFFICULTY_SCENE_FADE_COMPLETE_MS - DIFFICULTY_SCENE_FADE_START_MS))
+                                    .coerceIn(0.0, 1.0)
+                                    .toFloat()
+                            }
+                            transitionBitmapPaint.alpha = (alpha * 255f).toInt()
+                            drawFittedBitmap(canvas, bmp, renderWidth, renderHeight)
+                            if (previous != null && alpha >= 1f) {
+                                previous.bitmap.recycle()
+                                transitionFrame = null
+                            }
+                        } else if (previous == null) {
+                            transitionBitmapPaint.alpha = 255
+                        }
+                    }
+                    if (curtainActive) {
+                        val counterMs = (frameTimeNanos - curtainStartNanos) / 1_000_000.0
+                        if (counterMs >= FIFO_FADE_OUT_END_MS) {
+                            completeCurtainTransition()
+                        } else if (counterMs >= FIFO_FADE_OUT_START_MS) {
+                            drawCurtainOverlay(canvas, counterMs)
+                        }
                     }
                 } finally {
                     runCatching { surface.holder.unlockCanvasAndPost(canvas) }
@@ -232,6 +271,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
 
     private fun handleTouch(event: MotionEvent, clickView: android.view.View? = null): Boolean {
         if (handle == 0L) return super.onTouchEvent(event)
+        if (curtainActive) return true
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             when {
                 event.x < window.decorView.width / 3f -> moveDifficultyCursor(-1)
@@ -246,6 +286,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (handle == 0L) return super.onKeyDown(keyCode, event)
+        if (curtainActive) return true
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> {
                 moveDifficultyCursor(-1)
@@ -265,11 +306,11 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        finish()
+        NativeWindow.finishWithoutTransition(this)
     }
 
     private fun decide() {
-        val course = NativeBridge.nativeDifficultyDecide(handle)
+        val course = NativeBridge.nativeDifficultyDecide(handle, elapsedTransitionMs(System.nanoTime()))
         val chart = intent.getStringExtra(EXTRA_CHART)
         if (course < 0 || chart.isNullOrEmpty()) return
         if (BuildConfig.DEBUG) {
@@ -283,6 +324,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             )
         }
         val next = intent.apply {
+            putExtra(NativeGameActivity.EXTRA_SKIN, intent.getStringExtra(EXTRA_SKIN) ?: NativeSkin.ensure(this@NativeDifficultyActivity))
             setClass(this@NativeDifficultyActivity, NativeGameActivity::class.java)
             putExtra(NativeGameActivity.EXTRA_CHART, chart)
             putExtra(NativeGameActivity.EXTRA_COURSE, course)
@@ -294,29 +336,37 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             putExtra(NativeGameActivity.EXTRA_AUTO_PLAY, intent.getBooleanExtra(EXTRA_AUTO_PLAY, false))
             intent.getStringExtra(EXTRA_AUDIO)?.let { putExtra(NativeGameActivity.EXTRA_AUDIO, it) }
         }
-        // OpenTaiko's CStage曲読み込み: the song-loading scene holds the screen
-        // while the gameplay session prepares, then the first game frame fades in.
+        // OpenTaiko's CActFIFOStart FadeOut: the scene keeps animating for
+        // 2580 ms, the song-loading curtain closes over it (doFrame), and the
+        // finished curtain hands the static loading scene to the game stage.
         val loadingFrame = renderSongLoadingFrame()
-        if (loadingFrame != null) {
-            MenuTransitionFrameStore.publish(loadingFrame, System.nanoTime(), renderWidth, renderHeight)
-            loadingFrame.recycle()
-        } else {
+        if (loadingFrame == null) {
             MenuTransitionFrameStore.publish(
                 rasterWorker?.latestBitmap(),
                 System.nanoTime(),
                 renderWidth,
                 renderHeight,
             )
+            startActivity(next)
+            NativeWindow.suppressActivityTransition(this)
+            NativeWindow.finishWithoutTransition(this)
+            return
         }
-        startActivity(next)
-        finish()
+        curtainActive = true
+        curtainStartNanos = System.nanoTime()
+        curtainSkinDir = NativeSkin.resolve(this, intent.getStringExtra(EXTRA_SKIN))
+        curtainOverlay = runCatching {
+            Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888)
+        }.getOrNull()
+        pendingGameIntent = next
+        pendingLoadingFrame = loadingFrame
     }
 
     /** Renders the skin's 4_SongLoading scene with the chosen song's titles. */
     private fun renderSongLoadingFrame(): Bitmap? {
         val handle = handle
         if (handle == 0L || renderWidth <= 0 || renderHeight <= 0) return null
-        val skinDir = intent.getStringExtra(EXTRA_SKIN) ?: NativeSkin.ensure(this)
+        val skinDir = NativeSkin.resolve(this, intent.getStringExtra(EXTRA_SKIN))
         val meta = runCatching { NativeBridge.nativeDifficultySongMeta(handle) }.getOrNull()
             ?: return null
         val parts = meta.split('\t')
@@ -330,6 +380,36 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             NativeBridge.nativeRenderSongLoadingBitmap(skinDir, title, subtitle, bitmap, renderWidth, renderHeight)
         }.getOrDefault(false)
         return if (drawn) bitmap else bitmap.also { it.recycle() }.let { null }
+    }
+
+    /** Composites the closing CActFIFOStart curtain over the live scene. */
+    private fun drawCurtainOverlay(canvas: android.graphics.Canvas, counterMs: Double) {
+        val overlay = curtainOverlay ?: return
+        val skinDir = curtainSkinDir ?: return
+        val drawn = runCatching {
+            NativeBridge.nativeRenderFifoStartBitmap(skinDir, counterMs.toFloat(), overlay, renderWidth, renderHeight)
+        }.getOrDefault(false)
+        if (drawn) {
+            drawFittedBitmap(canvas, overlay, renderWidth, renderHeight)
+        }
+    }
+
+    /** Hands the static loading scene to NativeGameActivity (CStage曲読み込み). */
+    private fun completeCurtainTransition() {
+        curtainActive = false
+        pendingGameIntent?.let { next ->
+            pendingLoadingFrame?.let { loadingFrame ->
+                MenuTransitionFrameStore.publish(loadingFrame, System.nanoTime(), renderWidth, renderHeight)
+                loadingFrame.recycle()
+            }
+            startActivity(next)
+            NativeWindow.suppressActivityTransition(this)
+        }
+        pendingGameIntent = null
+        pendingLoadingFrame = null
+        curtainOverlay?.recycle()
+        curtainOverlay = null
+        NativeWindow.finishWithoutTransition(this)
     }
 
     private fun moveDifficultyCursor(delta: Int) {
@@ -371,6 +451,12 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         }
         transitionFrame?.bitmap?.recycle()
         transitionFrame = null
+        pendingLoadingFrame?.recycle()
+        pendingLoadingFrame = null
+        curtainOverlay?.recycle()
+        curtainOverlay = null
+        pendingGameIntent = null
+        curtainActive = false
     }
 
     private inner class SurfaceCallback : SurfaceHolder.Callback {
@@ -396,6 +482,22 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     private fun elapsedTransitionMs(frameTimeNanos: Long): Double =
         (frameTimeNanos - transitionStartedAtNanos).coerceAtLeast(0L) / 1_000_000.0
 
+    private fun logTransitionFrame(frameTimeNanos: Long) {
+        if (!BuildConfig.DEBUG) return
+        val counterMs = elapsedTransitionMs(frameTimeNanos)
+        val phase = when {
+            counterMs < 1000.0 -> 0
+            counterMs < 1255.0 -> 1
+            counterMs < 1510.0 -> 2
+            counterMs < 1935.0 -> 3
+            else -> 4
+        }
+        if (phase == debugTransitionPhase) return
+        debugTransitionPhase = phase
+        android.util.Log.i("TjaDifficultyFrame", "phase=$phase counterMs=$counterMs frameNs=$frameTimeNanos " +
+            "epochNs=$transitionStartedAtNanos raster=${renderWidth}x$renderHeight")
+    }
+
     private fun drawFittedBitmap(canvas: android.graphics.Canvas, bitmap: Bitmap, width: Int, height: Int) {
         val scale = minOf(canvas.width.toFloat() / width, canvas.height.toFloat() / height)
         val offsetX = (canvas.width - width * scale) / 2f
@@ -414,9 +516,16 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         const val EXTRA_CHART = "difficultyChart"
         const val EXTRA_AUDIO = "difficultyAudio"
         const val EXTRA_SKIN = "difficultySkin"
+        const val EXTRA_SELECT_HANDLE = "selectHandle"
+        const val EXTRA_SELECT_EPOCH = "selectEpochNanos"
         const val EXTRA_AUTO_PLAY = "difficultyAutoPlay"
         private const val DIFFICULTY_SCENE_FADE_START_MS = 1255.0
         private const val DIFFICULTY_SCENE_FADE_COMPLETE_MS = 1510.0
         private const val DIFFICULTY_CARD_ENTRY_COMPLETE_MS = 1935.0
+
+        // OpenTaiko CActFIFOStart FadeOut: the select screen holds for 2580 ms,
+        // then the curtain closes until the 3580 ms counter completes.
+        private const val FIFO_FADE_OUT_START_MS = 2580.0
+        private const val FIFO_FADE_OUT_END_MS = 3580.0
     }
 }

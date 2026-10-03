@@ -11,6 +11,7 @@ internal data class MenuTransitionFrame(
     val startedAtNanos: Long,
     val width: Int,
     val height: Int,
+    val selectUnderlay: Boolean = false,
 )
 
 /** One immutable select frame shared with the following difficulty Activity. */
@@ -18,10 +19,10 @@ internal object MenuTransitionFrameStore {
     @Volatile private var pending: MenuTransitionFrame? = null
 
     @Synchronized
-    fun publish(bitmap: Bitmap?, startedAtNanos: Long, width: Int, height: Int) {
+    fun publish(bitmap: Bitmap?, startedAtNanos: Long, width: Int, height: Int, selectUnderlay: Boolean = false) {
         val previous = pending
         pending = bitmap?.copy(Bitmap.Config.ARGB_8888, false)?.let {
-            MenuTransitionFrame(it, startedAtNanos, width, height)
+            MenuTransitionFrame(it, startedAtNanos, width, height, selectUnderlay)
         }
         previous?.bitmap?.recycle()
     }
@@ -117,6 +118,8 @@ internal class NativeMenuRasterWorker(
         var maxWorkNanos = 0L
         var windowDirectFrames = 0
         var windowFallbackFrames = 0
+        val workSamplesNanos = LongArray(RASTER_WINDOW_SIZE)
+        var previousAcquisitionCounts = Triple(0L, 0L, 0L)
         while (true) {
             var index = -1
             var requestedFrameTimeNanos = 0L
@@ -160,20 +163,29 @@ internal class NativeMenuRasterWorker(
                 if (renderedDirectly) windowDirectFrames++ else windowFallbackFrames++
                 val now = System.nanoTime()
                 if (windowStartNanos == 0L) windowStartNanos = now
+                workSamplesNanos[windowFrames] = workNanos
                 windowFrames++
                 windowWorkNanos += workNanos
                 maxWorkNanos = maxOf(maxWorkNanos, workNanos)
                 if (windowFrames >= RASTER_WINDOW_SIZE) {
                     val elapsed = (now - windowStartNanos).coerceAtLeast(1L)
                     val measuredHz = windowFrames * 1_000_000_000.0 / elapsed
+                    val sorted = workSamplesNanos.copyOf().apply { sort() }
+                    val p95WorkMs = sorted[(sorted.lastIndex * 0.95).toInt()] / 1_000_000.0
+                    val acquisitions = mailbox.frameAcquisitionCounts()
                     android.util.Log.i(
                         "TjaMenuRasterRate",
                         "screen=$screen window=$windowFrames requestedHz=${"%.2f".format(Locale.US, requestedHz)} " +
                             "measuredHz=${"%.2f".format(Locale.US, measuredHz)} " +
                             "averageWorkMs=${"%.3f".format(Locale.US, windowWorkNanos / windowFrames / 1_000_000.0)} " +
+                            "p95WorkMs=${"%.3f".format(Locale.US, p95WorkMs)} " +
                             "maximumWorkMs=${"%.3f".format(Locale.US, maxWorkNanos / 1_000_000.0)} " +
-                            "directFrames=$windowDirectFrames fallbackFrames=$windowFallbackFrames",
+                            "directFrames=$windowDirectFrames fallbackFrames=$windowFallbackFrames " +
+                            "freshAcquired=${acquisitions.first - previousAcquisitionCounts.first} " +
+                            "repeatedAcquired=${acquisitions.second - previousAcquisitionCounts.second} " +
+                            "unacquiredFrames=${acquisitions.third - previousAcquisitionCounts.third}",
                     )
+                    previousAcquisitionCounts = acquisitions
                     windowStartNanos = now
                     windowFrames = 0
                     windowWorkNanos = 0L
@@ -196,13 +208,17 @@ internal class MenuFrameMailbox(private val bufferCount: Int) {
     private var displayed = -1
     private var ready = -1
     private var rendering = -1
+    private var freshPresented = 0L
+    private var repeatedPresented = 0L
+    private var unpresentedFrames = 0L
 
     @Synchronized
     fun takeWorkSlot(): Int {
         if (rendering >= 0) return -1
-        ready = -1
         for (index in 0 until bufferCount) {
-            if (index != displayed) {
+            // A display callback may wake us before acquiring the latest frame.
+            // Keep the published slot readable until its replacement is complete.
+            if (index != displayed && index != ready) {
                 rendering = index
                 return index
             }
@@ -214,6 +230,7 @@ internal class MenuFrameMailbox(private val bufferCount: Int) {
     fun publish(index: Int) {
         if (rendering == index) {
             rendering = -1
+            if (ready >= 0) unpresentedFrames++
             ready = index
         }
     }
@@ -228,7 +245,15 @@ internal class MenuFrameMailbox(private val bufferCount: Int) {
         if (ready >= 0) {
             displayed = ready
             ready = -1
+            freshPresented++
+        } else if (displayed >= 0) {
+            repeatedPresented++
         }
         return displayed
     }
+
+    /** Real buffer handoffs; Canvas presentation/scan-out is a separate gate. */
+    @Synchronized
+    fun frameAcquisitionCounts(): Triple<Long, Long, Long> =
+        Triple(freshPresented, repeatedPresented, unpresentedFrames)
 }

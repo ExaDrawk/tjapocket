@@ -8,6 +8,8 @@ use crate::texture;
 /// The small SimpleStyle module shared by song select, difficulty, and game.
 /// Loading it separately avoids decoding every gameplay texture for menus.
 pub(crate) struct NameplateSkin {
+    legacy_sheet: Option<Texture>,
+    legacy_title: Option<Texture>,
     base: Option<Texture>,
     player: Option<Texture>,
     title_plate: Option<Texture>,
@@ -42,7 +44,16 @@ impl NameplateSkin {
                 .unwrap_or(default)
         };
         let base = dir.join("Modules/NamePlate/Textures");
+        let legacy = config.format() == crate::config::SkinFormat::OpenTaiko05;
         Self {
+            legacy_sheet: legacy
+                .then(|| texture::from_file(&dir.join("Graphics/NamePlate.png")).ok())
+                .flatten(),
+            legacy_title: legacy
+                .then(|| {
+                    texture::from_file(&dir.join("Graphics/9_NamePlateEffect/Title/0/0.png")).ok()
+                })
+                .flatten(),
             base: texture::from_file(&base.join("Base.png")).ok(),
             player: texture::from_file(&base.join("1P.png")).ok(),
             title_plate: texture::from_file(&base.join("Title/0/0.png")).ok(),
@@ -68,6 +79,68 @@ impl NameplateSkin {
         y: f32,
         font: Option<&mut GlyphFont>,
     ) {
+        if let Some(sheet) = &self.legacy_sheet {
+            // CNamePlate.tNamePlateDraw, normal 1P TitleType/DanType zero.
+            let cell = |frame: &mut Frame, source_y| {
+                sheet.blit(
+                    frame,
+                    0,
+                    source_y,
+                    220,
+                    54,
+                    x * gs,
+                    y * gs,
+                    220.0 * gs,
+                    54.0 * gs,
+                )
+            };
+            cell(frame, 3 * 54);
+            if let Some(title) = &self.legacy_title {
+                title.blit(
+                    frame,
+                    0,
+                    0,
+                    title.width,
+                    title.height,
+                    (x - 2.0) * gs,
+                    (y - 2.0) * gs,
+                    title.width as f32 * gs,
+                    title.height as f32 * gs,
+                );
+            }
+            cell(frame, 7 * 54);
+            cell(frame, 8 * 54);
+            cell(frame, 0);
+            if let Some(font) = font {
+                let title_size = 11.0 * 96.0 / 72.0 * gs;
+                font.draw_text_centered(
+                    frame,
+                    "初心者",
+                    (x + 124.0) * gs,
+                    (y + 22.0) * gs - font.line_height(title_size) / 2.0,
+                    title_size,
+                    0xFF000000,
+                );
+                let size = 12.0 * 96.0 / 72.0 * gs;
+                for (text, center_x, radius) in
+                    [("新人", x + 69.0, 2.5), ("プレイヤー1", x + 144.0, 2.0)]
+                {
+                    crate::numbers::draw_outlined_text(
+                        font,
+                        frame,
+                        text,
+                        center_x * gs,
+                        (y + 44.0) * gs - font.line_height(size) / 2.0,
+                        size,
+                        0xFFFFFFFF,
+                        0xFF000000,
+                        radius * gs,
+                    );
+                }
+            }
+            cell(frame, 4 * 54 + 3);
+            return;
+        }
         let mut blit = |texture: &Texture, x: f32, y: f32| {
             texture.blit(
                 frame,
@@ -125,5 +198,31 @@ impl NameplateSkin {
 
     pub(crate) fn position(&self) -> (f32, f32) {
         self.position
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn legacy_nameplate_uses_original_sheet_cells_instead_of_floating_text() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let config = SkinConfig::load(&root).unwrap();
+        let skin = NameplateSkin::load(&root, &config);
+        let sheet = skin.legacy_sheet.as_ref().expect("original NamePlate.png");
+        assert_eq!(sheet.width, 220);
+        assert!(sheet.height >= 12 * 54);
+        assert!(skin.legacy_title.is_some());
+        let mut pixels = vec![0; 1280 * 720];
+        skin.draw(
+            &mut Frame::new(&mut pixels, 1280, 720),
+            1.0,
+            36.0,
+            615.0,
+            None,
+        );
+        assert!(pixels.iter().filter(|pixel| **pixel != 0).count() > 5000);
+        assert_eq!(pixels[700 * 1280 + 36], 0);
     }
 }

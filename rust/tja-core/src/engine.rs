@@ -443,6 +443,45 @@ impl GameEngine {
                 .unwrap_or(false)
     }
 
+    /// CActImplLaneTaiko JPOS motion in the reference 1280x720 units.
+    /// Each active event interrupts the previous move at that event's time.
+    /// This is a pure audio-time query: pause/replay/render frequency cannot
+    /// advance or restart the judge origin.
+    pub fn judge_scroll_offset_at(&self, time_ms: f64) -> (f64, f64) {
+        if !time_ms.is_finite() {
+            return (0.0, 0.0);
+        }
+        let mut offset = (0.0, 0.0);
+        let mut previous: Option<&crate::model::JPosScroll> = None;
+        let fraction = |event: &crate::model::JPosScroll, until: f64| {
+            let duration = event.move_duration_ms.trunc();
+            if duration <= 0.0 {
+                1.0
+            } else {
+                ((until.trunc() - event.time_ms.trunc()) / duration).clamp(0.0, 1.0)
+            }
+        };
+        for event in &self.course.jpos_scrolls {
+            if event.time_ms > time_ms
+                || !self.is_branch_event_active(event.branch, event.segment_index)
+            {
+                continue;
+            }
+            if let Some(last) = previous {
+                let progress = fraction(last, event.time_ms);
+                offset.0 += last.delta_x as f64 * progress;
+                offset.1 += last.delta_y as f64 * progress;
+            }
+            previous = Some(event);
+        }
+        if let Some(last) = previous {
+            let progress = fraction(last, time_ms);
+            offset.0 += last.delta_x as f64 * progress;
+            offset.1 += last.delta_y as f64 * progress;
+        }
+        offset
+    }
+
     fn key_of(n: &TjaNote) -> u32 {
         n.id
     }
@@ -1771,6 +1810,42 @@ pub use play_result_alias::PlayResult;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn judge_scroll_follows_audio_time_interrupts_and_selected_branch() {
+        use crate::model::JPosScroll;
+        let event = |time_ms, duration, dx, dy, branch| JPosScroll {
+            time_ms,
+            move_duration_ms: duration,
+            delta_x: dx,
+            delta_y: dy,
+            direction: 1,
+            branch,
+            segment_index: -1,
+        };
+        let course = crate::model::TjaCourse {
+            jpos_scrolls: vec![
+                event(1000.0, 4000.0, 400.0, 200.0, -1),
+                event(2000.0, 1000.0, 900.0, 900.0, 1),
+                event(2000.0, 1000.0, -100.0, 50.0, -1),
+                event(3500.0, 0.0, 10.0, -20.0, -1),
+            ],
+            ..Default::default()
+        };
+        let engine = super::GameEngine::new(course, super::GameSettings::default());
+        assert_eq!(engine.judge_scroll_offset_at(999.0), (0.0, 0.0));
+        assert_eq!(engine.judge_scroll_offset_at(1500.0), (50.0, 25.0));
+        assert_eq!(engine.judge_scroll_offset_at(2000.0), (100.0, 50.0));
+        assert_eq!(engine.judge_scroll_offset_at(2500.0), (50.0, 75.0));
+        assert_eq!(engine.judge_scroll_offset_at(3000.0), (0.0, 100.0));
+        assert_eq!(engine.judge_scroll_offset_at(3500.0), (10.0, 80.0));
+        assert_eq!(engine.judge_scroll_offset_at(10000.0), (10.0, 80.0));
+        assert_eq!(
+            engine.judge_scroll_offset_at(1500.0),
+            (50.0, 25.0),
+            "rewind is deterministic"
+        );
+        assert_eq!(engine.judge_scroll_offset_at(f64::NAN), (0.0, 0.0));
+    }
     use super::*;
     use crate::model::TjaSong;
     use crate::parser::parse_with;

@@ -5,8 +5,10 @@
 mod backdrop;
 pub mod config;
 pub mod difficulty;
+pub mod ending;
 pub mod fonts;
 pub mod lua;
+mod menu_character;
 mod nameplate;
 mod numbers;
 pub mod result;
@@ -26,6 +28,7 @@ use crate::nameplate::NameplateSkin;
 pub use config::SkinConfig;
 pub use difficulty::{DifficultyBar, DifficultySkin};
 pub use fonts::SkinFonts;
+pub use menu_character::MenuCharacterCue;
 pub use result::ResultSkin;
 pub use select::{
     genre_index, BoxMotion, BoxTransition, SelectAnimation, SelectSkin, SelectionHudStats, SongBar,
@@ -398,6 +401,13 @@ impl GameSkin {
                 .dynamic_texture_index
                 .and_then(|index| self.background_sprite_assets.get(index as usize))
                 .map(|asset| &asset.texture),
+            // The FIFO curtain is drawn from song_loading::FifoStart by the
+            // session, never through GameSkin's sprite table.
+            GameplaySpriteTexture::FifoFade
+            | GameplaySpriteTexture::FifoBg
+            | GameplaySpriteTexture::FifoBgWait
+            | GameplaySpriteTexture::FifoPlate
+            | GameplaySpriteTexture::FifoChara => None,
         };
         let Some(texture) = texture else { return false };
         draw_texture_gameplay_sprite(frame, texture, command)
@@ -415,15 +425,18 @@ impl GameSkin {
         let mut commands = [None; 6];
         let (x, y) = self.gauge_pos;
         if let Some(base) = &self.gauge_base {
+            let (width, height) = if self.format == crate::config::SkinFormat::OpenTaiko05 {
+                (
+                    (self.gauge_rect.2 as usize).min(base.width),
+                    (self.gauge_rect.3 as usize).min(base.height),
+                )
+            } else {
+                (base.width, base.height)
+            };
             commands[0] = Some(static_gameplay_sprite(
                 GameplaySpriteTexture::GaugeBase,
-                (0, 0, base.width, base.height),
-                (
-                    x * gs,
-                    y * gs,
-                    base.width as f32 * gs,
-                    base.height as f32 * gs,
-                ),
+                (0, 0, width, height),
+                (x * gs, y * gs, width as f32 * gs, height as f32 * gs),
                 1.0,
             ));
         }
@@ -448,8 +461,25 @@ impl GameSkin {
                 ));
             }
         }
-        if let Some(clear) = &self.clear {
-            let (sx, sy, sw, sh) = if gauge_value >= 100.0 {
+        let embedded_clear =
+            self.format == crate::config::SkinFormat::OpenTaiko05 && self.clear.is_none();
+        if let Some(clear) = self
+            .clear
+            .as_ref()
+            .or_else(|| embedded_clear.then_some(self.gauge.as_ref()).flatten())
+        {
+            let cleared = if embedded_clear {
+                gauge_value >= 80.0
+            } else {
+                gauge_value >= 100.0
+            };
+            let (sx, sy, sw, sh) = if cleared {
+                if embedded_clear {
+                    self.clear_text_rect
+                } else {
+                    self.clear_text_clear_rect
+                }
+            } else if embedded_clear {
                 self.clear_text_clear_rect
             } else {
                 self.clear_text_rect
@@ -458,7 +488,11 @@ impl GameSkin {
                 let sw = (sw as usize).min(clear.width - sx as usize);
                 let sh = (sh as usize).min(clear.height - sy as usize);
                 commands[2] = Some(static_gameplay_sprite(
-                    GameplaySpriteTexture::GaugeClear,
+                    if embedded_clear {
+                        GameplaySpriteTexture::GaugeFill
+                    } else {
+                        GameplaySpriteTexture::GaugeClear
+                    },
                     (sx as usize, sy as usize, sw, sh),
                     (
                         self.clear_text_pos.0 * gs,
@@ -526,13 +560,17 @@ impl GameSkin {
             return None;
         }
         let source_h = cell_h.min(texture.height);
-        let centered_x = x + (cell_w as f32 - texture.width as f32) / 2.0;
+        // x/y and velocity are already raster-space values. Only texture
+        // dimensions and the skin-local cell offset need the raster scale.
+        // CStage演奏ドラム画面 uses integer division for this offset.
+        let cell_offset = (cell_w as i64 - texture.width as i64) / 2;
+        let centered_x = x + cell_offset as f32 * gs;
         Some(animated_gameplay_sprite(
             GameplaySpriteTexture::Bar,
             (0, 0, texture.width, source_h),
             (
-                centered_x * gs,
-                note_y * gs,
+                centered_x,
+                note_y,
                 texture.width as f32 * gs,
                 source_h as f32 * gs,
             ),
@@ -545,10 +583,8 @@ impl GameSkin {
     }
 
     pub fn hardware_gameplay_hud_sprites_supported(&self) -> bool {
-        self.gauge_base.is_some()
+        let common = self.gauge_base.is_some()
             && self.gauge.is_some()
-            && self.clear.is_some()
-            && self.soul.is_some()
             && self.taiko_base.is_some()
             && self.taiko_don.is_some()
             && self.taiko_ka.is_some()
@@ -556,18 +592,16 @@ impl GameSkin {
             && self.score_add.is_some()
             && self.combo.is_some()
             && self.combo_big.is_some()
-            && self.combo_midium.is_some()
-            && self.combo_huge.is_some()
-            && self.combo_text.is_some()
-            && self.combo_guides.iter().all(Option::is_some)
-            && self.combo_effect.is_some()
             && self.judge.is_some()
-            && self.mine.is_some()
-            && self.swap.is_some()
-            && self.adlib.is_some()
-            && self.kusu.is_some()
-            && self.fuse_roll.is_some()
-            && self.bar.is_some()
+            && self.bar.is_some();
+        common
+            && (self.format == crate::config::SkinFormat::OpenTaiko05
+                || (self.clear.is_some()
+                    && self.soul.is_some()
+                    && self.combo_midium.is_some()
+                    && self.combo_huge.is_some()
+                    && self.combo_text.is_some()
+                    && self.combo_effect.is_some()))
     }
 
     pub fn visit_score_sprites(
@@ -727,10 +761,10 @@ impl GameSkin {
         }
         let (texture, texture_slot, position, padding, category) = if digit_count <= 2 {
             let (texture, slot) = if digit_count == 2 && value >= 50 {
-                (
-                    self.combo_midium.as_ref().or(self.combo.as_ref()),
-                    GameplaySpriteTexture::ComboMidium,
-                )
+                self.combo_midium
+                    .as_ref()
+                    .map(|texture| (Some(texture), GameplaySpriteTexture::ComboMidium))
+                    .unwrap_or((self.combo.as_ref(), GameplaySpriteTexture::Combo))
             } else {
                 (self.combo.as_ref(), GameplaySpriteTexture::Combo)
             };
@@ -1000,6 +1034,14 @@ pub enum GameplaySpriteTexture {
     FuseRoll = 28,
     Bar = 29,
     LuaBackground = 30,
+    /// `CActFIFOStart` curtain textures (Graphics/4_SongLoading). The ids sit
+    /// above the LuaBackground dynamic range (30..30+128) so the platform
+    /// renderer never mistakes them for dynamic background slots.
+    FifoFade = 160,
+    FifoBg = 161,
+    FifoBgWait = 162,
+    FifoPlate = 163,
+    FifoChara = 164,
 }
 
 /// One nearest-neighbour sprite draw in the 1920x1080 gameplay coordinate
@@ -1317,6 +1359,7 @@ fn roll_columns(kind: NoteType) -> Option<RollColumns> {
 
 /// Gameplay sprites cut from an OpenTaiko skin directory.
 pub struct GameSkin {
+    format: crate::config::SkinFormat,
     /// Notes.png: 13 columns x N animation rows of Game_Notes_Size cells.
     pub notes: Texture,
     /// OpenTaiko's dedicated non-Notes.png sprites for mines, swap notes,
@@ -1451,17 +1494,35 @@ pub struct GameSkin {
     /// without a Rust-side filename adapter.
     background_up_script: Option<LuaScript>,
     background_down_script: Option<LuaScript>,
+    /// `CActImplMob` dancer script (`Graphics/5_Game/3_Mob/0/Script.lua`).
+    /// Skins without it — for example jpn-nijiiro's legacy frame set — keep
+    /// the actor absent exactly like OpenTaiko's `ScriptBG.Exists() == false`.
+    mob_script: Option<LuaScript>,
     background_up_commands: Vec<LuaDrawCommand>,
     background_down_commands: Vec<LuaDrawCommand>,
+    mob_commands: Vec<LuaDrawCommand>,
     background_up_script_textures: HashMap<String, Texture>,
     background_down_script_textures: HashMap<String, Texture>,
+    mob_script_textures: HashMap<String, Texture>,
     background_up_sprite_slots: HashMap<String, u16>,
     background_down_sprite_slots: HashMap<String, u16>,
+    mob_sprite_slots: HashMap<String, u16>,
     background_sprite_assets: Vec<BackgroundSpriteAsset>,
     background_up_script_last_ms: Option<f64>,
     background_down_script_last_ms: Option<f64>,
+    mob_script_last_ms: Option<f64>,
     background_sprite_stream_disabled: bool,
+    /// The mob stream degrades independently from the background stream: a
+    /// script the GPU path cannot represent keeps the CPU mob pixels while
+    /// the background sprites continue.
+    mob_sprite_stream_disabled: bool,
     background_sprite_anchors: [Option<BackgroundSpriteAnchor>; MAX_BACKGROUND_SPRITES],
+    /// `CActImplFooter` static strip drawn flush with the bottom-left corner.
+    pub footer: Option<Texture>,
+    /// `CActImplDancer` legacy frame actor; None without `2_Dancer/{1..}`.
+    dancer: Option<DancerActor>,
+    /// `CActImplCharacter` set 0 actor; None without `11_Characters/0`.
+    chara: Option<CharaActor>,
     /// Retained background pixels avoid replaying every tiled Script.lua
     /// sprite on high-refresh displays.  The cache is refreshed at the
     /// 60Hz gameplay clock while notes and judgement continue at display rate.
@@ -1484,6 +1545,7 @@ struct GameplayBackgroundCache {
     last_ms: Option<f64>,
     gauge: f32,
     is_clear: bool,
+    is_gogo: bool,
     bpm: f32,
 }
 
@@ -1491,6 +1553,58 @@ struct GameplayStaticCache {
     pixels: Vec<u32>,
     width: usize,
     height: usize,
+    last_ms: Option<f64>,
+}
+
+/// `CActImplDancer` states. OpenTaiko also has In(1)/Out(2) entrance/exit
+/// states fed by `2_Dancer/{set}/{n}_In|_Out` frame sets that no bundled skin
+/// ships, so this port switches hidden/loop directly.
+const DANCER_HIDDEN: u8 = 0;
+const DANCER_LOOP: u8 = 3;
+
+/// `CActImplDancer`: the legacy Nijiiro strip `2_Dancer/{1..}/{p}.png` read
+/// with the SkinConfig `Game_Dancer_*` keys (both bundled skins lack the
+/// OpenTaiko 0.6 `DancerConfig.txt` set format).
+struct DancerActor {
+    format: crate::config::SkinFormat,
+    /// Per-dancer frame strips, 1P order left-to-right.
+    frames: Vec<Vec<Texture>>,
+    /// `Game_Dancer_X/Y` center positions in skin-resolution coordinates.
+    x: Vec<f32>,
+    y: Vec<f32>,
+    /// `Game_Dancer_Motion` frame enumeration.
+    motion: Vec<usize>,
+    /// `Game_Dancer_Beat`: beats per full motion loop.
+    beat: f32,
+    /// `Game_Dancer_Gauge` appearance thresholds, one per dancer.
+    gauge: Vec<f32>,
+    /// Current per-dancer state (`DANCER_HIDDEN`/`DANCER_LOOP`).
+    states: Vec<u8>,
+    /// BPM-synced loop counter; OpenTaiko resets it to 0 at >= 1 before
+    /// picking the frame, so the last motion entry is never displayed.
+    counter: f32,
+    last_ms: Option<f64>,
+}
+
+/// `CActImplCharacter` set 0 (`11_Characters/0`): Normal/GoGo/Clear strips
+/// plus the legacy `Game_Chara_*` keys of its `CharaConfig.txt`.
+struct CharaActor {
+    normal: Vec<Texture>,
+    gogo: Vec<Texture>,
+    clear: Vec<Texture>,
+    motion_normal: Vec<usize>,
+    motion_gogo: Vec<usize>,
+    motion_clear: Vec<usize>,
+    beat_normal: f32,
+    beat_gogo: f32,
+    beat_clear: f32,
+    /// `Game_Chara_X/Y` (1P) in the character sheet's own resolution.
+    pos: (f32, f32),
+    /// `Chara_Resolution` (OpenTaiko default 1280x720) that `pos` refers to.
+    resolution: (f32, f32),
+    /// Shared loop counter. `ReturnDefaultAnime` re-enters with
+    /// `resetCounter: false`, so the phase carries across Normal/GoGo/Clear.
+    counter: f32,
     last_ms: Option<f64>,
 }
 
@@ -1987,6 +2101,196 @@ fn background_delta_seconds(now_ms: f64, last_ms: &mut Option<f64>) -> f32 {
     value
 }
 
+/// `0.png`, `1.png`, ... frame strip ending at the first missing file.
+fn load_numbered_frames(dir: &std::path::Path) -> Vec<Texture> {
+    let mut frames = Vec::new();
+    let mut index = 0usize;
+    while let Ok(texture) = texture::from_file(&dir.join(format!("{index}.png"))) {
+        frames.push(texture);
+        index += 1;
+    }
+    frames
+}
+
+/// Flat `key=value` ini with `;` comments (CharaConfig.txt dialect).
+fn read_kv_ini(path: &std::path::Path) -> HashMap<String, String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    let mut values = HashMap::new();
+    for line in tja_core::decode(&bytes).lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some(eq) = line.find('=') {
+            values.insert(
+                line[..eq].trim().to_string(),
+                line[eq + 1..].trim().to_string(),
+            );
+        }
+    }
+    values
+}
+
+fn parse_f32_list(raw: Option<&str>, default: &[f32]) -> Vec<f32> {
+    let values: Vec<f32> = raw
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if values.is_empty() {
+        default.to_vec()
+    } else {
+        values
+    }
+}
+
+fn parse_usize_list(raw: Option<&str>, default: &[usize]) -> Vec<usize> {
+    let values: Vec<usize> = raw
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    if values.is_empty() {
+        default.to_vec()
+    } else {
+        values
+    }
+}
+
+fn parse_f32_single(raw: Option<&str>, default: f32) -> f32 {
+    parse_f32_list(raw, &[default])
+        .first()
+        .copied()
+        .unwrap_or(default)
+}
+
+fn load_dancer_actor(dir: &std::path::Path, config: &SkinConfig) -> Option<DancerActor> {
+    let root = dir.join("Graphics/5_Game/2_Dancer");
+    let mut frames = Vec::new();
+    for set in 1usize.. {
+        let strip = load_numbered_frames(&root.join(set.to_string()));
+        if strip.is_empty() {
+            break;
+        }
+        frames.push(strip);
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    // v0.5.2.1 already uses 1280x720 coordinates. Honor the skin's own
+    // centre positions and thresholds, rather than scaled SimpleStyle defaults.
+    let get = |key: &str| config.get(key);
+    let count = frames.len();
+    let x = parse_f32_list(get("Game_Dancer_X"), &[640.0, 430.0, 856.0, 215.0, 1070.0]);
+    let y = parse_f32_list(get("Game_Dancer_Y"), &[500.0; 5]);
+    let gauge = parse_f32_list(get("Game_Dancer_Gauge"), &[0.0, 0.0, 0.0, 40.0, 80.0]);
+    // jpn-nijiiro compatibility default: its 15-frame strip loops once every
+    // 15 beats (TjaPocketCompatibility.ini Game_Dancer_Beat=15).
+    let beat = parse_f32_single(get("Game_Dancer_Beat"), 15.0);
+    Some(DancerActor {
+        format: config.format(),
+        states: vec![DANCER_HIDDEN; count],
+        x,
+        y,
+        motion: parse_usize_list(get("Game_Dancer_Motion"), &[0]),
+        beat,
+        gauge,
+        frames,
+        counter: 0.0,
+        last_ms: None,
+    })
+}
+
+fn load_chara_actor(dir: &std::path::Path) -> Option<CharaActor> {
+    let root = dir.join("Graphics/11_Characters/0");
+    let normal = load_numbered_frames(&root.join("Normal"));
+    if normal.is_empty() {
+        return None;
+    }
+    let gogo = load_numbered_frames(&root.join("GoGo"));
+    let clear = load_numbered_frames(&root.join("Clear"));
+    let config = read_kv_ini(&root.join("CharaConfig.txt"));
+    let get = |key: &str| config.get(key).map(String::as_str);
+    Some(CharaActor {
+        pos: (
+            parse_f32_list(get("Game_Chara_X"), &[0.0, 0.0])
+                .first()
+                .copied()
+                .unwrap_or(0.0),
+            parse_f32_list(get("Game_Chara_Y"), &[0.0, 537.0])
+                .first()
+                .copied()
+                .unwrap_or(0.0),
+        ),
+        resolution: {
+            let resolution = parse_f32_list(get("Chara_Resolution"), &[1280.0, 720.0]);
+            (
+                resolution.first().copied().unwrap_or(1280.0),
+                resolution.get(1).copied().unwrap_or(720.0),
+            )
+        },
+        motion_normal: parse_usize_list(
+            get("Game_Chara_Motion_Normal"),
+            &(0..normal.len()).collect::<Vec<_>>(),
+        ),
+        motion_gogo: parse_usize_list(
+            get("Game_Chara_Motion_GoGo"),
+            &(0..gogo.len()).collect::<Vec<_>>(),
+        ),
+        motion_clear: parse_usize_list(
+            get("Game_Chara_Motion_Clear"),
+            &(0..clear.len()).collect::<Vec<_>>(),
+        ),
+        beat_normal: parse_f32_single(get("Game_Chara_Beat_Normal"), 1.0),
+        beat_gogo: parse_f32_single(get("Game_Chara_Beat_GoGo"), 1.0),
+        beat_clear: parse_f32_single(get("Game_Chara_Beat_Clear"), 1.0),
+        normal,
+        gogo,
+        clear,
+        counter: 0.0,
+        last_ms: None,
+    })
+}
+
+/// `CActImplDancer` beat counter: `|BPM|/60 * dt / beat`. A non-positive beat
+/// freezes the counter instead of infinities.
+fn advance_beat_counter(counter: f32, bpm: f32, delta_seconds: f32, beat: f32) -> f32 {
+    if beat <= 0.0 {
+        return counter;
+    }
+    counter + (bpm.abs() / 60.0) * delta_seconds / beat
+}
+
+/// `CActImplDancer` frame pick: the counter wraps at 1 *before* the frame is
+/// chosen, so `floor(counter * (len - 1))` never reaches the last entry.
+fn dancer_loop_frame(counter: f32, motion_len: usize) -> usize {
+    if motion_len < 2 {
+        return 0;
+    }
+    ((counter.max(0.0) * (motion_len - 1) as f32) as usize).min(motion_len - 2)
+}
+
+/// `CActImplCharacter.getNowCharaFrameLooped`: `counter %= 1`, then
+/// `floor(counter * len)` clamped — unlike the dancer this shows the last
+/// motion entry before wrapping.
+fn chara_looped_frame(counter: f32, motion_len: usize) -> usize {
+    if motion_len == 0 {
+        return 0;
+    }
+    let counter = if counter.is_finite() {
+        counter.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    ((counter * motion_len as f32) as usize).min(motion_len - 1)
+}
+
 impl GameSkin {
     /// Load from a skin directory (SkinConfig.ini + includes + textures).
     pub fn load(dir: &std::path::Path) -> Result<GameSkin, String> {
@@ -2069,6 +2373,39 @@ impl GameSkin {
         let background_down_script =
             LuaScript::load(&dir.join("Graphics/5_Game/5_Background/Normal/Down/0/Script.lua"))
                 .ok();
+        // CActImplMob picks `3_Mob/{MobSet}/Script.lua`; presets stay ignored
+        // like every other background actor, so only the default set "0" runs.
+        let mob_script = LuaScript::load(&dir.join("Graphics/5_Game/3_Mob/0/Script.lua")).ok();
+        // CActImplFooter loads `8_Footer/{n}.png`; OpenTaiko picks randomly,
+        // this takes the first name deterministically ("0.png" in real skins).
+        let footer = {
+            let footer_dir = dir.join("Graphics/5_Game/8_Footer");
+            let first_png = std::fs::read_dir(&footer_dir).ok().and_then(|entries| {
+                let mut names: Vec<_> = entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                    })
+                    .map(|entry| entry.file_name())
+                    .collect();
+                names.sort();
+                names.first().map(|name| footer_dir.join(name))
+            });
+            first_png.and_then(|path| texture::from_file(&path).ok())
+        };
+        // CActImplDancer: legacy `2_Dancer/{1..}/{p}.png` strips with the
+        // SkinConfig `Game_Dancer_*` keys. The OpenTaiko 0.6
+        // `{set}/DancerConfig.txt` sets are absent from both bundled skins
+        // (SimpleStyle's `2_Dancer/0` only holds an EMPTY marker), which
+        // keeps the actor absent exactly like OpenTaiko's missing preset.
+        let dancer = load_dancer_actor(dir, &config);
+        // CActImplCharacter: sheet set 0 `11_Characters/0` with its
+        // `CharaConfig.txt`. SimpleStyle ships no 11_Characters and stays
+        // actor-less like OpenTaiko's `Characters_Ptn == 0` early-out.
+        let chara = load_chara_actor(dir);
         let lane_pos = (
             config_single("Game_Lane_X", 499.0),
             config_single("Game_Lane_Y", 287.0),
@@ -2145,6 +2482,7 @@ impl GameSkin {
             config_single("Game_Taiko_Combo_Text_Y", combo_pos.1),
         );
         let mut skin = GameSkin {
+            format: config.format(),
             notes,
             mine,
             swap,
@@ -2234,7 +2572,13 @@ impl GameSkin {
             ],
             result_number_interval,
             auto_icon: texture::from_file(&dir.join("Graphics/5_Game/21_ModIcons/Auto.png")).ok(),
-            auto_icon_pos: config_pair("Game_Taiko_ModIcons", (120.0, 354.0)),
+            // OpenTaiko reads Game_Taiko_ModIcons_X/Y as per-player arrays
+            // (CSkin.cs defaults 80,80 / 236,426).
+            auto_icon_pos: config_point(
+                "Game_Taiko_ModIcons_X",
+                "Game_Taiko_ModIcons_Y",
+                (120.0, 354.0),
+            ),
             score_add: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Score_1P.png")).ok(),
             score_add_pos: config_point("Game_Score_Add_X", "Game_Score_Add_Y", (20.0, 186.0)),
             course_symbols: [
@@ -2333,17 +2677,26 @@ impl GameSkin {
             score_padding: config_single("Game_Score_Padding", 32.0),
             background_up_script,
             background_down_script,
+            mob_script,
             background_up_commands: Vec::new(),
             background_down_commands: Vec::new(),
+            mob_commands: Vec::new(),
             background_up_script_textures: HashMap::new(),
             background_down_script_textures: HashMap::new(),
+            mob_script_textures: HashMap::new(),
             background_up_sprite_slots: HashMap::new(),
             background_down_sprite_slots: HashMap::new(),
+            mob_sprite_slots: HashMap::new(),
             background_sprite_assets: Vec::new(),
             background_up_script_last_ms: None,
             background_down_script_last_ms: None,
+            mob_script_last_ms: None,
             background_sprite_stream_disabled: false,
+            mob_sprite_stream_disabled: false,
             background_sprite_anchors: [None; MAX_BACKGROUND_SPRITES],
+            footer,
+            dancer,
+            chara,
             gameplay_background_cache: None,
             gameplay_background_overlay_cache: None,
             gameplay_static_cache: None,
@@ -2394,6 +2747,31 @@ impl GameSkin {
             self.background_sprite_assets.clear();
             self.background_up_sprite_slots.clear();
             self.background_down_sprite_slots.clear();
+            self.mob_sprite_stream_disabled = true;
+            return;
+        }
+        // The mob rides the same uploaded texture set as the background
+        // scripts, but a mob-specific failure must not disable the background
+        // sprite stream (and vice versa).
+        self.mob_sprite_stream_disabled = !if let Some(runtime_script) = &self.mob_script {
+            let probe_path = runtime_script.script_dir().join("Script.lua");
+            LuaScript::load(&probe_path).is_ok_and(|mut probe| {
+                prime_lua_background_assets(
+                    &mut probe,
+                    &mut self.mob_commands,
+                    &mut self.mob_script_textures,
+                    &mut self.mob_sprite_slots,
+                    skin_root,
+                    &mut self.background_sprite_assets,
+                    &mut path_slots,
+                )
+                .unwrap_or(false)
+            })
+        } else {
+            false
+        };
+        if self.mob_sprite_stream_disabled {
+            self.mob_sprite_slots.clear();
         }
     }
 
@@ -2478,6 +2856,40 @@ impl GameSkin {
             );
             self.background_sprite_stream_disabled = true;
             return false;
+        }
+
+        // CActImplMob draws above the background scripts and below the lane,
+        // so its sprites join the same background sprite stream after them. A
+        // mob the GPU path cannot represent keeps rendering in the CPU
+        // background bitmap instead of disabling the whole stream.
+        if !self.mob_sprite_stream_disabled {
+            let mob_delta = background_delta_seconds(now_ms, &mut self.mob_script_last_ms);
+            let mob_ok = if let Some(script) = self.mob_script.as_mut() {
+                write_lua_background_sprites(
+                    script,
+                    &mut self.mob_commands,
+                    &mut self.mob_script_textures,
+                    scale,
+                    &clears,
+                    &gauges,
+                    &bpms,
+                    &self.mob_sprite_slots,
+                    mob_delta,
+                    now_ms,
+                    &mut self.background_sprite_anchors,
+                    &mut emitted,
+                    &mut emit,
+                )
+                .unwrap_or(false)
+            } else {
+                true
+            };
+            if !mob_ok {
+                eprintln!(
+                    "tja-skin: mob Script.lua command set is not hardware-renderable; keeping the CPU mob renderer"
+                );
+                self.mob_sprite_stream_disabled = true;
+            }
         }
         true
     }
@@ -2592,13 +3004,14 @@ impl GameSkin {
         gauge: f32,
         is_clear: bool,
         bpm: f32,
+        is_gogo: bool,
     ) {
         let mut cache = self
             .gameplay_background_cache
             .take()
-            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, bpm));
+            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, is_gogo, bpm));
         self.draw_game_background_cached(
-            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, bpm,
+            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, is_gogo, bpm,
         );
         self.gameplay_background_cache = Some(cache);
     }
@@ -2616,18 +3029,24 @@ impl GameSkin {
         gauge: f32,
         is_clear: bool,
         bpm: f32,
+        is_gogo: bool,
     ) {
         let mut cache = self
             .gameplay_background_overlay_cache
             .take()
-            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, bpm));
+            .unwrap_or_else(|| Self::new_background_cache(gauge, is_clear, is_gogo, bpm));
         self.draw_game_background_cached(
-            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, bpm,
+            &mut cache, frame, fallback, gs, now_ms, gauge, is_clear, is_gogo, bpm,
         );
         self.gameplay_background_overlay_cache = Some(cache);
     }
 
-    fn new_background_cache(gauge: f32, is_clear: bool, bpm: f32) -> GameplayBackgroundCache {
+    fn new_background_cache(
+        gauge: f32,
+        is_clear: bool,
+        is_gogo: bool,
+        bpm: f32,
+    ) -> GameplayBackgroundCache {
         GameplayBackgroundCache {
             pixels: Vec::new(),
             width: 0,
@@ -2635,6 +3054,7 @@ impl GameSkin {
             last_ms: None,
             gauge,
             is_clear,
+            is_gogo,
             bpm,
         }
     }
@@ -2649,6 +3069,7 @@ impl GameSkin {
         now_ms: f64,
         gauge: f32,
         is_clear: bool,
+        is_gogo: bool,
         bpm: f32,
     ) {
         let dimensions_changed = cache.width != frame.width || cache.height != frame.height;
@@ -2657,6 +3078,7 @@ impl GameSkin {
             .map(|last| now_ms - last >= 16.0)
             .unwrap_or(true);
         let context_changed = cache.is_clear != is_clear
+            || cache.is_gogo != is_gogo
             || (cache.gauge - gauge).abs() > 0.01
             || (cache.bpm - bpm).abs() > 0.01;
         if dimensions_changed {
@@ -2680,9 +3102,22 @@ impl GameSkin {
             if !self.draw_script_background(&mut cached_frame, gs, now_ms, gauge, is_clear, bpm) {
                 self.draw_static_game_background(&mut cached_frame, fallback, gs, now_ms);
             }
+            // CActImplMob draws above the background and below the footer and
+            // lane; this retained background bitmap is the layer that sits
+            // directly beneath the static foreground (footer + lane).
+            self.draw_script_mob(&mut cached_frame, gs, now_ms, gauge, is_clear, bpm);
+            // CActImplDancer (roll characters < dancer < footer) and
+            // CActImplCharacter (footer < character < mob < lane) sit between
+            // the same background bitmap and the retained lane foreground,
+            // below every note. The footer itself stays in the static
+            // foreground, so both actors land below it like OpenTaiko's
+            // "below-character background elements" band.
+            self.draw_game_dancer(&mut cached_frame, gs, now_ms, gauge, bpm);
+            self.draw_game_chara(&mut cached_frame, gs, now_ms, bpm, is_clear, is_gogo);
             cache.last_ms = Some(now_ms);
             cache.gauge = gauge;
             cache.is_clear = is_clear;
+            cache.is_gogo = is_gogo;
             cache.bpm = bpm;
         }
 
@@ -2709,6 +3144,7 @@ impl GameSkin {
         gauge: f32,
         is_clear: bool,
         bpm: f32,
+        is_gogo: bool,
         title: &str,
         genre: &str,
         course_index: i32,
@@ -2736,7 +3172,16 @@ impl GameSkin {
         // visible pixel.
         if dimensions_changed || cache.last_ms.is_none() {
             let mut cached = Frame::new(&mut cache.pixels, cache.width, cache.height);
-            self.draw_game_background(&mut cached, fallback, gs, now_ms, gauge, is_clear, bpm);
+            self.draw_game_background(
+                &mut cached,
+                fallback,
+                gs,
+                now_ms,
+                gauge,
+                is_clear,
+                bpm,
+                is_gogo,
+            );
             self.draw_gameplay_static_foreground(
                 &mut cached,
                 layout,
@@ -2769,6 +3214,23 @@ impl GameSkin {
         course_index: i32,
         auto_play: bool,
     ) {
+        // CActImplFooter paints `8_Footer/{n}.png` flush with the bottom-left
+        // corner right after the background layer (CStage演奏ドラム画面
+        // "below-character background elements"), before the lane backdrop.
+        if let Some(footer) = &self.footer {
+            footer.blit(
+                frame,
+                0,
+                0,
+                footer.width,
+                footer.height,
+                0.0,
+                (self.resolution.1 - footer.height as f32) * gs,
+                footer.width as f32 * gs,
+                footer.height as f32 * gs,
+            );
+        }
+
         // OpenTaiko calls DrawBackSymbol from CActImplLaneTaiko before
         // painting the lane background. Keep the large difficulty mark in
         // this retained foreground so it stays above the animated backdrop.
@@ -2826,20 +3288,8 @@ impl GameSkin {
             );
         }
         self.draw_taiko_frame(frame, gs);
-        if !self.draw_judge_frame(frame, layout.judge_x, layout.note_y, gs) {
-            frame.fill_circle(
-                layout.judge_frame_x,
-                layout.judge_frame_y,
-                layout.note_radius + 10.0,
-                0xFF30_3030,
-            );
-            frame.fill_circle(
-                layout.judge_frame_x,
-                layout.judge_frame_y,
-                layout.note_radius - 4.0,
-                0xFF18_1818,
-            );
-        }
+        // The judge frame follows the live note origin (#JPOSSCROLL), so it
+        // belongs to the dynamic lane/sprite layer, not this retained bitmap.
 
         if let Some(background) = &self.taiko_background {
             let (x, y) = self.taiko_background_pos;
@@ -3232,11 +3682,191 @@ impl GameSkin {
         true
     }
 
+    /// Run the `CActImplMob` Script.lua (init/update/draw) above the
+    /// background layer. Skins without the script — jpn-nijiiro ships only
+    /// legacy frame PNGs — draw nothing, matching OpenTaiko's
+    /// `ScriptBG.Exists() == false` no-op.
+    fn draw_script_mob(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        now_ms: f64,
+        gauge: f32,
+        is_clear: bool,
+        bpm: f32,
+    ) {
+        let Some(script) = self.mob_script.as_mut() else {
+            return;
+        };
+        let delta = background_delta_seconds(now_ms, &mut self.mob_script_last_ms);
+        let result = draw_lua_background(
+            script,
+            &mut self.mob_commands,
+            &mut self.mob_script_textures,
+            frame,
+            gs,
+            &[is_clear],
+            &[gauge],
+            &[bpm],
+            delta,
+        );
+        if let Err(error) = result {
+            eprintln!("tja-skin gameplay mob Lua: {error}");
+            // OpenTaiko's ScriptBG.Crash disposes a failing script instead of
+            // retrying it every frame; keep the same fail-stopped behavior.
+            self.mob_script = None;
+        }
+    }
+
+    /// `CActImplDancer` above the mob and below the footer strip, drawn
+    /// center-based (`t2D中心基準描画`) at `Game_Dancer_X/Y`.
+    ///
+    /// OpenTaiko's In(1)/Out(2) entrance/exit states need
+    /// `2_Dancer/{set}/{n}_In|_Out` frame sets no bundled skin ships, so the
+    /// gauge threshold switches hidden(0) and loop(3) directly; add the
+    /// transitions together with a `DancerConfig.txt` loader when a skin
+    /// provides the assets.
+    fn draw_game_dancer(&mut self, frame: &mut Frame, gs: f32, now_ms: f64, gauge: f32, bpm: f32) {
+        let Some(dancer) = self.dancer.as_mut() else {
+            return;
+        };
+        // OpenTaiko skips the whole actor when the motion list has a single
+        // entry ((Length - 1) == 0), not only when assets are missing.
+        if dancer.motion.len() < 2 {
+            return;
+        }
+        let delta = background_delta_seconds(now_ms, &mut dancer.last_ms);
+        if delta > 0.0 {
+            dancer.counter = advance_beat_counter(dancer.counter, bpm, delta, dancer.beat);
+            if dancer.counter >= 1.0 {
+                dancer.counter = if dancer.format == crate::config::SkinFormat::OpenTaiko05 {
+                    dancer.counter.rem_euclid(1.0)
+                } else {
+                    0.0
+                };
+            }
+        }
+        let motion_index = if dancer.format == crate::config::SkinFormat::OpenTaiko05 {
+            ((dancer.counter * dancer.motion.len() as f32).floor() as usize)
+                .min(dancer.motion.len() - 1)
+        } else {
+            dancer_loop_frame(dancer.counter, dancer.motion.len())
+        };
+        let motion_frame = dancer.motion[motion_index];
+        for (index, state) in dancer.states.iter_mut().enumerate() {
+            let threshold = dancer.gauge.get(index).copied().unwrap_or(0.0);
+            if gauge >= threshold {
+                *state = DANCER_LOOP;
+            } else if *state == DANCER_LOOP {
+                *state = DANCER_HIDDEN;
+            }
+        }
+        for (index, frames) in dancer.frames.iter().enumerate() {
+            if dancer.states[index] != DANCER_LOOP {
+                continue;
+            }
+            let Some(texture) = frames.get(motion_frame) else {
+                continue;
+            };
+            let width = texture.width as f32 * gs;
+            let height = texture.height as f32 * gs;
+            let center_x = dancer.x.get(index).copied().unwrap_or(0.0) * gs;
+            let center_y = dancer.y.get(index).copied().unwrap_or(0.0) * gs;
+            texture.blit(
+                frame,
+                0,
+                0,
+                texture.width,
+                texture.height,
+                center_x - width / 2.0,
+                center_y - height / 2.0,
+                width,
+                height,
+            );
+        }
+    }
+
+    /// `CActImplCharacter` (1P, set 0): `ReturnDefaultAnime` priority GoGo >
+    /// cleared > Normal, then the shared BPM-synced loop, drawn top-left
+    /// (`t2D描画`) at `Game_Chara_X/Y` scaled into the skin resolution.
+    ///
+    /// the 10combo/Clearin/GoGoStart/Soulin one-shot transitions
+    /// need the live combo and hit events threaded through the render chain;
+    /// add them with that plumbing instead of guessing the triggers here.
+    fn draw_game_chara(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        now_ms: f64,
+        bpm: f32,
+        is_clear: bool,
+        is_gogo: bool,
+    ) {
+        let Some(chara) = self.chara.as_mut() else {
+            return;
+        };
+        let selection = if is_gogo && !chara.gogo.is_empty() {
+            0
+        } else if is_clear && !chara.clear.is_empty() {
+            1
+        } else if !chara.normal.is_empty() {
+            2
+        } else {
+            return;
+        };
+        let (motion, beat) = match selection {
+            0 => (&chara.motion_gogo, chara.beat_gogo),
+            1 => (&chara.motion_clear, chara.beat_clear),
+            _ => (&chara.motion_normal, chara.beat_normal),
+        };
+        let motion_index = chara_looped_frame(chara.counter, motion.len());
+        let motion_frame = motion.get(motion_index).copied().unwrap_or(0);
+        let delta = background_delta_seconds(now_ms, &mut chara.last_ms);
+        if delta > 0.0 {
+            chara.counter = advance_beat_counter(chara.counter, bpm, delta, beat);
+        }
+        let texture = match selection {
+            0 => chara.gogo.get(motion_frame),
+            1 => chara.clear.get(motion_frame),
+            _ => chara.normal.get(motion_frame),
+        };
+        let Some(texture) = texture else {
+            return;
+        };
+        // OpenTaiko scales positions by Skin/Chara_Resolution and the sheet
+        // itself by the Y ratio (CActImplCharacter charaScale).
+        let scale_x = self.resolution.0 / chara.resolution.0;
+        let scale_y = self.resolution.1 / chara.resolution.1;
+        let x = chara.pos.0 * scale_x * gs;
+        let y = chara.pos.1 * scale_y * gs;
+        let width = texture.width as f32 * scale_y * gs;
+        let height = texture.height as f32 * scale_y * gs;
+        texture.blit(
+            frame,
+            0,
+            0,
+            texture.width,
+            texture.height,
+            x,
+            y,
+            width,
+            height,
+        );
+    }
+
     fn draw_static_game_background(&self, frame: &mut Frame, fallback: u32, gs: f32, now_ms: f64) {
         frame.fill(fallback);
         let seconds = (now_ms.max(0.0) / 1000.0) as f32;
-        let loop_width = 492.0f32;
-        let loop_height = 231.0f32;
+        let loop_width = self
+            .background_up_1st
+            .as_ref()
+            .map(|t| t.width as f32)
+            .unwrap_or(492.0);
+        let loop_height = self
+            .background_up_1st
+            .as_ref()
+            .map(|t| t.height as f32)
+            .unwrap_or(231.0);
         let scroll_x = -(seconds * 59.0).rem_euclid(loop_width);
         let scroll_y = (seconds * 14.0).rem_euclid(loop_height);
 
@@ -3317,13 +3947,14 @@ impl GameSkin {
                 texture.width,
                 texture.height,
                 0.0,
-                540.0 * gs,
+                self.resolution.1 / 2.0 * gs,
                 texture.width as f32 * gs,
                 texture.height as f32 * gs,
             );
         }
         if let Some(texture) = &self.background_down_scroll {
-            let scroll = (seconds * 250.0).rem_euclid(1883.0);
+            let period = texture.width.max(1) as f32;
+            let scroll = (seconds * 250.0).rem_euclid(period);
             for i in 0..3 {
                 texture.blit(
                     frame,
@@ -3331,8 +3962,8 @@ impl GameSkin {
                     0,
                     texture.width,
                     texture.height,
-                    (1883.0 * i as f32 - scroll) * gs,
-                    540.0 * gs,
+                    (period * i as f32 - scroll) * gs,
+                    self.resolution.1 / 2.0 * gs,
                     texture.width as f32 * gs,
                     texture.height as f32 * gs,
                 );
@@ -3422,23 +4053,34 @@ impl GameSkin {
         scroll_field_y: f32,
         gs: f32,
     ) -> bool {
-        let cell_w = self.notes_cell_w as usize;
-        let cell_h = self.notes_cell_h as usize;
-        if cell_w == 0 || cell_h == 0 || cell_w > self.notes.width || cell_h > self.notes.height {
-            return false;
+        self.judge_frame_sprite(scroll_field_x, scroll_field_y, gs, 0.0, (0.0, 0.0))
+            .is_some_and(|command| self.draw_gameplay_sprite(frame, command))
+    }
+
+    /// Judge_Frame = Notes.png cell (0,0), at an already-scaled note origin.
+    pub fn judge_frame_sprite(
+        &self,
+        x: f32,
+        y: f32,
+        gs: f32,
+        anchor_ms: f32,
+        velocity: (f32, f32),
+    ) -> Option<GameplaySpriteDraw> {
+        let w = self.notes_cell_w as usize;
+        let h = self.notes_cell_h as usize;
+        if w == 0 || h == 0 || w > self.notes.width || h > self.notes.height {
+            return None;
         }
-        self.notes.blit(
-            frame,
-            0,
-            0,
-            cell_w,
-            cell_h,
-            scroll_field_x * gs,
-            scroll_field_y * gs,
-            cell_w as f32 * gs,
-            cell_h as f32 * gs,
-        );
-        true
+        Some(animated_gameplay_sprite(
+            GameplaySpriteTexture::Notes,
+            (0, 0, w, h),
+            (x, y, w as f32 * gs, h as f32 * gs),
+            1.0,
+            anchor_ms,
+            velocity,
+            0.0,
+            false,
+        ))
     }
 
     /// Draw a measure line at OpenTaiko's cell-centred anchor. `x` is the
@@ -4150,6 +4792,52 @@ mod tests {
 
 #[cfg(test)]
 mod local_probe {
+    #[test]
+    fn bar_and_judge_frame_use_raster_coordinates_once_at_every_density() {
+        let skin =
+            super::GameSkin::load(std::path::Path::new("../../app/src/main/assets/open-taiko"))
+                .unwrap();
+        let bar = skin.bar.as_ref().unwrap();
+        for gs in [0.25, 1.0 / 3.0, 0.5, 0.75, 1.0] {
+            let x = 523.0 * gs;
+            let y = 286.0 * gs;
+            let velocity = (-720.0 * gs, 30.0 * gs);
+            let command = skin.bar_sprite_command(x, y, gs, 1000.0, velocity).unwrap();
+            let offset = (195i64 - bar.width as i64) / 2;
+            assert_eq!(command.destination.0, x + offset as f32 * gs);
+            assert_eq!(command.destination.1, y);
+            assert_eq!(command.destination.2, bar.width as f32 * gs);
+            assert_eq!(command.velocity, velocity);
+            let judge = skin
+                .judge_frame_sprite(x, y, gs, 1000.0, (0.0, 0.0))
+                .unwrap();
+            assert_eq!(judge.destination, (x, y, 195.0 * gs, 195.0 * gs));
+            assert_eq!(judge.source, (0, 0, 195, 195));
+
+            let width = (1920.0 * gs) as usize;
+            let height = (1080.0 * gs) as usize;
+            let mut actual = vec![0; width * height];
+            let mut expected = vec![0; width * height];
+            let mut frame = super::Frame::new(&mut actual, width, height);
+            skin.draw_bar(&mut frame, x, y, gs);
+            skin.draw_judge_frame(&mut frame, x, y, gs);
+            let mut reference = super::Frame::new(&mut expected, width, height);
+            bar.blit(
+                &mut reference,
+                0,
+                0,
+                bar.width,
+                195.min(bar.height),
+                x + offset as f32 * gs,
+                y,
+                bar.width as f32 * gs,
+                195.min(bar.height) as f32 * gs,
+            );
+            skin.notes
+                .blit(&mut reference, 0, 0, 195, 195, x, y, 195.0 * gs, 195.0 * gs);
+            assert_eq!(actual, expected, "OpenTaiko origin at scale {gs}");
+        }
+    }
     use super::*;
 
     #[test]
@@ -4584,12 +5272,12 @@ mod local_probe {
             .contains(&"Graphics/5_Game/5_Background/Normal/Down/0/Down_Scroll.png"));
         assert!(background_paths.len() >= 9);
         let (width, height) = (960, 540);
-        for (now_ms, gauge, is_clear) in [
-            (0.0, 0.0, false),
-            (16.0, 30.0, false),
-            (32.0, 75.0, false),
-            (48.0, 100.0, true),
-            (500.0, 100.0, true),
+        for (now_ms, gauge, is_clear, is_gogo) in [
+            (0.0, 0.0, false, false),
+            (16.0, 30.0, false, false),
+            (32.0, 75.0, false, true),
+            (48.0, 100.0, true, false),
+            (500.0, 100.0, true, true),
         ] {
             let mut cpu_pixels = vec![0; width * height];
             cpu_skin.draw_game_background(
@@ -4600,6 +5288,7 @@ mod local_probe {
                 gauge,
                 is_clear,
                 120.0,
+                is_gogo,
             );
 
             let mut commands = Vec::with_capacity(64);
@@ -4839,5 +5528,414 @@ function draw() func:DrawGraph(0, 0, "tiles/ground.png") end
         assert_ne!(output[0].tint, 0xFFFF_FFFF);
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// CActImplMob's bundled Script.lua: the dancer appears only while the
+    /// soul gauge holds 100 and exits once it drops below.
+    #[test]
+    fn mob_script_appears_only_at_full_soul_gauge() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/open-taiko/Graphics/5_Game/3_Mob/0/Script.lua");
+        let mut script = LuaScript::load(&path).expect("bundled mob script loads");
+        let context = |script: &mut LuaScript, gauge: f32| {
+            script
+                .set_game_context(1, false, &[false], &[gauge], &[120.0])
+                .expect("game context");
+        };
+        context(&mut script, 0.0);
+        script.init().expect("init");
+        script.update(1.0 / 60.0).expect("update");
+        assert!(
+            script.draw().expect("draw").is_empty(),
+            "mob stays hidden while the gauge is below 100"
+        );
+
+        // gauge[0] == 100 triggers mobIn: the draw phase starts emitting.
+        context(&mut script, 100.0);
+        script.update(1.0 / 60.0).expect("update");
+        let commands = script.draw().expect("draw");
+        assert_eq!(
+            commands,
+            vec![LuaDrawCommand::DrawGraph {
+                x: 0.0,
+                y: -600.0,
+                filename: "Mob.png".to_string(),
+            }],
+            "mob enters from the bottom edge at full gauge"
+        );
+
+        // Advance the entrance (bpm * deltaTime / 30 > 1 at 120 BPM) into the
+        // bouncing state, then drop the gauge: the exit animation still draws
+        // before the mob disappears.
+        script.update(0.3).expect("update finishes the entrance");
+        assert!(!script.draw().expect("draw").is_empty());
+        context(&mut script, 50.0);
+        script.update(1.0 / 60.0).expect("update starts mobOut");
+        assert!(
+            !script.draw().expect("draw").is_empty(),
+            "the exit animation remains visible"
+        );
+        script.update(0.3).expect("update finishes mobOut");
+        assert!(
+            script.draw().expect("draw").is_empty(),
+            "mob is gone after the gauge drops below 100"
+        );
+    }
+
+    /// The mob rides the background sprite stream (CActImplMob draws above the
+    /// background scripts and below the lane), so its Lua draws are emitted as
+    /// sprites from the same uploaded texture set.
+    #[test]
+    fn mob_joins_the_gpu_background_sprite_stream_at_full_gauge() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/open-taiko");
+        let mut skin = GameSkin::load(&dir).expect("bundled skin loads");
+        let background_paths: Vec<_> = skin.background_sprite_asset_paths().collect();
+        assert!(background_paths.contains(&"Graphics/5_Game/3_Mob/0/Mob.png"));
+        let mob_index = background_paths
+            .iter()
+            .position(|path| *path == "Graphics/5_Game/3_Mob/0/Mob.png")
+            .unwrap();
+
+        let collect = |skin: &mut GameSkin, gauge: f32| {
+            let mut commands = Vec::new();
+            assert!(skin.write_gameplay_background_sprites(
+                0.5,
+                16.0,
+                gauge,
+                false,
+                120.0,
+                |command| {
+                    commands.push(command);
+                    true
+                },
+            ));
+            commands
+        };
+
+        let commands = collect(&mut skin, 0.0);
+        assert!(
+            commands
+                .iter()
+                .all(|command| command.dynamic_texture_index != Some(mob_index as u16)),
+            "no mob sprites while the gauge is below 100"
+        );
+
+        let commands = collect(&mut skin, 100.0);
+        let mob_sprites: Vec<_> = commands
+            .iter()
+            .filter(|command| command.dynamic_texture_index == Some(mob_index as u16))
+            .collect();
+        assert_eq!(mob_sprites.len(), 1, "one Mob.png draw at full gauge");
+        assert_eq!(mob_sprites[0].source, (0, 0, 1920, 600));
+        assert_eq!(
+            mob_sprites[0].texture,
+            GameplaySpriteTexture::LuaBackground,
+            "the mob shares the LuaBackground dynamic slot range"
+        );
+    }
+
+    /// CActImplFooter paints `8_Footer/{n}.png` flush with the bottom-left
+    /// corner at `(0, Resolution[1] - height)`.
+    #[test]
+    fn footer_draws_flush_with_the_bottom_left_corner() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/open-taiko");
+        let mut skin = GameSkin::load(&dir).expect("bundled skin loads");
+        let footer = skin.footer.clone().expect("bundled footer texture");
+        assert_eq!((footer.width, footer.height), (1920, 66));
+
+        let (width, height) = (960, 540);
+        let gs = 0.5f32;
+        let mut pixels = vec![0u32; width * height];
+        skin.draw_gameplay_static_foreground(
+            &mut Frame::new(&mut pixels, width, height),
+            &tja_render::GameplayLayout::default(),
+            gs,
+            "title",
+            "ジャンル",
+            0,
+            false,
+        );
+
+        // Recreate the exact CActImplFooter draw at (0, Resolution[1] - h).
+        let footer_top = ((skin.resolution.1 - footer.height as f32) * gs) as usize;
+        let mut expected = vec![0u32; width * height];
+        footer.blit(
+            &mut Frame::new(&mut expected, width, height),
+            0,
+            0,
+            footer.width,
+            footer.height,
+            0.0,
+            (skin.resolution.1 - footer.height as f32) * gs,
+            footer.width as f32 * gs,
+            footer.height as f32 * gs,
+        );
+        assert_eq!(
+            &pixels[footer_top * width..],
+            &expected[footer_top * width..]
+        );
+        assert!(
+            pixels[..footer_top * width].iter().any(|pixel| *pixel != 0),
+            "the retained foreground above the footer still renders actors"
+        );
+    }
+
+    /// Nijiiro ships only legacy `3_Mob/{n}.png` frames without Script.lua, so
+    /// the mob stays absent exactly like OpenTaiko, while its footer strip
+    /// loads at the 1280x720 resolution.
+    #[test]
+    fn nijiiro_skin_preserves_footer_and_adapts_legacy_mob() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let mut skin = GameSkin::load(&dir).expect("nijiiro skin loads");
+        let footer = skin.footer.as_ref().expect("nijiiro footer texture");
+        assert_eq!((footer.width, footer.height), (1280, 44));
+        assert!(skin.mob_script.is_some());
+        let mut pixels = vec![0; 1280 * 720];
+        let mut frame = Frame::new(&mut pixels, 1280, 720);
+        skin.draw_script_mob(&mut frame, 1.0, 0.0, 99.0, true, 120.0);
+        assert!(frame.pixels.iter().all(|pixel| *pixel == 0));
+        skin.draw_script_mob(&mut frame, 1.0, 0.0, 100.0, true, 120.0);
+        assert!(frame.pixels.iter().any(|pixel| *pixel != 0));
+        let dancer = skin.dancer.as_ref().unwrap();
+        assert_eq!(dancer.x, [640.0, 430.0, 856.0, 215.0, 1070.0]);
+        assert_eq!(dancer.gauge, [0.0, 0.0, 0.0, 40.0, 80.0]);
+    }
+
+    #[test]
+    fn legacy_gauge_crops_base_and_selects_one_embedded_clear_label() {
+        let skin = nijiiro_skin();
+        let below = skin.gauge_taiko_sprite_commands(79.0, false, false, 1.0);
+        let base = below[0].unwrap();
+        assert_eq!(base.source, (0, 0, 700, 44));
+        assert_eq!(base.destination.3, 44.0);
+        let dark = below[2].unwrap();
+        assert_eq!(dark.texture, GameplaySpriteTexture::GaugeFill);
+        assert_eq!(dark.source, (58, 44, 58, 24));
+        let cleared = skin.gauge_taiko_sprite_commands(80.0, false, false, 1.0)[2].unwrap();
+        assert_eq!(cleared.source, (0, 44, 58, 24));
+        assert_eq!(cleared.destination.0, 1038.0);
+        assert_eq!(cleared.destination.1, 144.0);
+    }
+
+    fn nijiiro_skin() -> GameSkin {
+        GameSkin::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../app/src/main/assets/skins/jpn-nijiiro"),
+        )
+        .expect("nijiiro skin loads")
+    }
+
+    /// CActImplDancer reads the legacy Nijiiro strip (`2_Dancer/{1..5}`: 5
+    /// dancers x 15 frames of 348x396) with the TjaPocketCompatibility.ini
+    /// `Game_Dancer_*` keys, and CActImplCharacter reads sheet set 0
+    /// (`11_Characters/0`: Normal 119 / GoGo 118 / Clear 59 frames of
+    /// 360x184) with its CharaConfig.txt values.
+    #[test]
+    fn nijiiro_dancer_and_character_actors_load_their_legacy_assets() {
+        let skin = nijiiro_skin();
+
+        let dancer = skin.dancer.as_ref().expect("nijiiro dancer actor");
+        assert_eq!(dancer.frames.len(), 5, "one strip per Game_Dancer_X entry");
+        assert!(dancer.frames.iter().all(|frames| frames.len() == 15));
+        assert_eq!(
+            (dancer.frames[0][0].width, dancer.frames[0][0].height),
+            (348, 396)
+        );
+        assert_eq!(dancer.x, vec![640.0, 430.0, 856.0, 215.0, 1070.0]);
+        assert!(dancer.y.iter().all(|y| *y == 503.0));
+        assert_eq!(dancer.gauge, vec![0.0, 0.0, 0.0, 40.0, 80.0]);
+        assert_eq!(dancer.beat, 15.0);
+        assert_eq!(dancer.motion.len(), 68, "Game_Dancer_Motion enumeration");
+        assert_eq!(dancer.states, vec![DANCER_HIDDEN; 5]);
+
+        let chara = skin.chara.as_ref().expect("nijiiro character actor");
+        assert_eq!(chara.normal.len(), 119);
+        assert_eq!(chara.gogo.len(), 118);
+        assert_eq!(chara.clear.len(), 59);
+        assert_eq!((chara.normal[0].width, chara.normal[0].height), (360, 184));
+        assert_eq!(chara.pos, (0.0, 0.0), "Game_Chara_X/Y for 1P");
+        assert_eq!(
+            chara.resolution,
+            (1280.0, 720.0),
+            "Chara_Resolution default"
+        );
+        assert_eq!(chara.motion_normal.len(), 119);
+        assert_eq!(chara.motion_gogo.len(), 118);
+        assert_eq!(chara.motion_clear.len(), 59);
+        assert_eq!(chara.beat_normal, 4.0);
+        assert_eq!(chara.beat_gogo, 4.0);
+        assert_eq!(chara.beat_clear, 2.0);
+    }
+
+    /// SimpleStyle ships `2_Dancer/0` as an EMPTY marker and no
+    /// `11_Characters`, so both actors stay absent and the gameplay pixels
+    /// match OpenTaiko's missing-preset no-op.
+    #[test]
+    fn simplestyle_keeps_the_dancer_and_character_absent() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/open-taiko");
+        let skin = GameSkin::load(&dir).expect("bundled skin loads");
+        assert!(skin.dancer.is_none(), "2_Dancer/0 is EMPTY");
+        assert!(skin.chara.is_none(), "no 11_Characters sheet set");
+    }
+
+    /// CActImplDancer reveals dancer `i` once the gauge reaches
+    /// `Game_Dancer_Gauge[i]`; the last threshold (80) exhausts the set.
+    #[test]
+    fn dancer_visibility_follows_the_gauge_thresholds() {
+        let mut skin = nijiiro_skin();
+        let (width, height) = (1280, 720);
+        let draw = |skin: &mut GameSkin, gauge: f32| {
+            let mut pixels = vec![0u32; width * height];
+            skin.draw_game_dancer(
+                &mut Frame::new(&mut pixels, width, height),
+                1.0,
+                0.0,
+                gauge,
+                120.0,
+            );
+            pixels
+        };
+        let frames: Vec<_> = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+            .into_iter()
+            .map(|gauge| draw(&mut skin, gauge))
+            .collect();
+        assert!(
+            frames[0].iter().any(|pixel| *pixel != 0),
+            "dancer 1 (threshold 0) dances at gauge 0"
+        );
+        assert!(
+            frames[0] == frames[1],
+            "the first three dancers already appear at gauge zero"
+        );
+        assert!(frames[1] != frames[2], "gauge 40 reveals dancer four");
+        assert!(frames[2] == frames[3], "no threshold at gauge 60");
+        assert!(frames[3] != frames[4], "gauge 80 reveals dancer five");
+        assert!(
+            frames[4] == frames[5],
+            "no dancer is left above the last threshold"
+        );
+    }
+
+    /// CActImplDancer: `|BPM|/60 * dt / beat` with the counter resetting at 1
+    /// before the frame pick, so the last motion entry never shows;
+    /// CActImplCharacter loops through every motion entry instead.
+    #[test]
+    fn dancer_and_character_frames_follow_the_bpm_counter() {
+        assert!((advance_beat_counter(0.0, 120.0, 1.0, 15.0) - 2.0 / 15.0).abs() < 1e-6);
+        assert_eq!(
+            dancer_loop_frame(advance_beat_counter(0.0, 120.0, 1.0, 15.0), 69),
+            9
+        );
+        assert_eq!(
+            dancer_loop_frame(advance_beat_counter(0.0, 60.0, 1.0, 15.0), 69),
+            4,
+            "half the BPM advances the strip half as fast"
+        );
+        assert_eq!(
+            dancer_loop_frame(0.999, 69),
+            67,
+            "the final entry is skipped"
+        );
+
+        assert!((advance_beat_counter(0.0, 120.0, 1.0, 4.0) - 0.5).abs() < 1e-6);
+        assert_eq!(chara_looped_frame(0.5, 119), 59);
+        assert_eq!(
+            chara_looped_frame(0.999, 119),
+            118,
+            "the loop shows the last entry"
+        );
+        assert_eq!(
+            chara_looped_frame(1.5, 119),
+            59,
+            "the counter keeps the remainder"
+        );
+
+        // Through the draw path: 100ms steps advance both actors (each step
+        // stays under the 0.1s delta cap the background clock applies).
+        let mut skin = nijiiro_skin();
+        let (width, height) = (1280, 720);
+        let mut first = vec![0u32; width * height];
+        skin.draw_game_dancer(
+            &mut Frame::new(&mut first, width, height),
+            1.0,
+            0.0,
+            100.0,
+            120.0,
+        );
+        let mut stepped = first.clone();
+        for step in 1..=20 {
+            let mut pixels = vec![0u32; width * height];
+            skin.draw_game_dancer(
+                &mut Frame::new(&mut pixels, width, height),
+                1.0,
+                step as f64 * 100.0,
+                100.0,
+                120.0,
+            );
+            stepped = pixels;
+        }
+        assert_ne!(
+            first, stepped,
+            "the dancer strip advances with the BPM clock"
+        );
+
+        let mut first = vec![0u32; 720 * 240];
+        skin.draw_game_chara(
+            &mut Frame::new(&mut first, 720, 240),
+            1.0,
+            0.0,
+            120.0,
+            false,
+            false,
+        );
+        let mut half_loop = first.clone();
+        for step in 1..=10 {
+            let mut pixels = vec![0u32; 720 * 240];
+            skin.draw_game_chara(
+                &mut Frame::new(&mut pixels, 720, 240),
+                1.0,
+                step as f64 * 100.0,
+                120.0,
+                false,
+                false,
+            );
+            half_loop = pixels;
+        }
+        assert_ne!(
+            first, half_loop,
+            "the Normal animation advances one Game_Chara_Beat_Normal/2"
+        );
+    }
+
+    /// `ReturnDefaultAnime` priority: GoGo time outranks the cleared state,
+    /// and each state swaps in its own CharaConfig motion strip.
+    #[test]
+    fn character_animation_follows_the_gogo_and_clear_state() {
+        let mut skin = nijiiro_skin();
+        let (width, height) = (720, 240);
+        let draw = |skin: &mut GameSkin, is_clear: bool, is_gogo: bool| {
+            let mut pixels = vec![0u32; width * height];
+            skin.draw_game_chara(
+                &mut Frame::new(&mut pixels, width, height),
+                1.0,
+                0.0,
+                120.0,
+                is_clear,
+                is_gogo,
+            );
+            pixels
+        };
+        let normal = draw(&mut skin, false, false);
+        let gogo = draw(&mut skin, false, true);
+        let clear = draw(&mut skin, true, false);
+        let both = draw(&mut skin, true, true);
+        assert_ne!(normal, gogo, "GoGo time swaps in the GoGo strip");
+        assert_ne!(normal, clear, "the cleared state swaps in the Clear strip");
+        assert_ne!(gogo, clear);
+        assert_eq!(gogo, both, "GoGo outranks the cleared state");
     }
 }

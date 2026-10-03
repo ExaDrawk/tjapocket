@@ -17,6 +17,7 @@ pub struct Mixer {
     bgm: DecodedAudio,
     bgm_gain: f32,
     bgm_frame: u64,
+    output_frame: u64,
     voices: Vec<SeVoice>,
     se_mixed_frames: u64,
 }
@@ -28,6 +29,7 @@ impl Mixer {
             bgm,
             bgm_gain,
             bgm_frame: 0,
+            output_frame: 0,
             // Keep hit scheduling allocation-free through the bounded voice
             // budget, including dense drum rolls.
             voices: Vec::with_capacity(32),
@@ -37,6 +39,10 @@ impl Mixer {
 
     pub fn bgm_frame(&self) -> u64 {
         self.bgm_frame
+    }
+
+    pub fn output_frame(&self) -> u64 {
+        self.output_frame
     }
 
     pub fn bgm_duration_frames(&self) -> u64 {
@@ -55,6 +61,7 @@ impl Mixer {
 
     pub fn seek_frame(&mut self, frame: u64) {
         self.bgm_frame = frame;
+        self.output_frame = frame;
         self.voices.clear();
     }
 
@@ -64,7 +71,7 @@ impl Mixer {
         self.voices.push(SeVoice {
             audio,
             gain,
-            start_frame: self.bgm_frame + offset_frames,
+            start_frame: self.output_frame + offset_frames,
         });
         // keep the voice budget bounded; oldest one-shots drop first
         if self.voices.len() > 32 {
@@ -78,7 +85,7 @@ impl Mixer {
         let channels = 2usize;
         let frame_count = out.len() / channels;
         out.fill(0.0);
-        let fill_start = self.bgm_frame; // SE offsets anchor to this fill's start
+        let fill_start = self.output_frame;
 
         // BGM (mono sources duplicate into both channels).
         let remaining = self.bgm_duration_frames().saturating_sub(self.bgm_frame) as usize;
@@ -97,6 +104,9 @@ impl Mixer {
             }
             self.bgm_frame += bgm_frames as u64;
         }
+        // The PCM timeline continues through silence after EOF. Ending SEs
+        // must progress instead of replaying their first block forever.
+        self.output_frame += frame_count as u64;
 
         // SE voices.
         for voice in &mut self.voices {
@@ -105,11 +115,12 @@ impl Mixer {
             if begin >= frame_count {
                 continue;
             }
-            let count = (frame_count - begin).min(total_frames);
+            let source_offset = fill_start.saturating_sub(voice.start_frame) as usize;
+            let count = (frame_count - begin).min(total_frames.saturating_sub(source_offset));
             self.se_mixed_frames = self.se_mixed_frames.saturating_add(count as u64);
             let src_ch = voice.audio.channels.max(1) as usize;
             for f in 0..count {
-                let base = f * src_ch;
+                let base = (source_offset + f) * src_ch;
                 let (sl, sr) = if src_ch == 1 {
                     (voice.audio.samples[base], voice.audio.samples[base])
                 } else {
@@ -120,7 +131,7 @@ impl Mixer {
             }
         }
         // Retain in place: this does not allocate on the mixer hot path.
-        let next_frame = self.bgm_frame;
+        let next_frame = self.output_frame;
         self.voices.retain(|voice| {
             let total_frames = voice.audio.samples.len() / voice.audio.channels.max(1) as usize;
             voice.start_frame.saturating_add(total_frames as u64) > next_frame
@@ -133,6 +144,32 @@ impl Mixer {
 mod tests {
     use super::*;
     use crate::wav::DecodedAudio;
+
+    #[test]
+    fn one_shots_advance_between_blocks_and_finish_after_bgm_eof() {
+        let bgm = DecodedAudio {
+            samples: vec![0.0; 2],
+            channels: 2,
+            sample_rate: 48000,
+        };
+        let mut mixer = Mixer::new(bgm, 1.0);
+        let se = DecodedAudio {
+            samples: vec![0.2, 0.4, 0.6, 0.8],
+            channels: 1,
+            sample_rate: 48000,
+        };
+        mixer.play_se(Arc::new(se), 1.0, 0);
+        let mut block = [0.0; 4];
+        mixer.fill(&mut block);
+        assert_eq!(block, [0.1, 0.1, 0.2, 0.2]);
+        mixer.fill(&mut block);
+        assert_eq!(block, [0.3, 0.3, 0.4, 0.4]);
+        mixer.fill(&mut block);
+        assert_eq!(block, [0.0; 4]);
+        assert_eq!(mixer.bgm_frame(), 1);
+        assert_eq!(mixer.output_frame(), 6);
+        assert_eq!(mixer.se_mixed_frames(), 4);
+    }
 
     #[test]
     fn bgm_advances_and_ends() {

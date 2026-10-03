@@ -6,7 +6,9 @@
 //! size so the render loop does not rasterize Japanese text every frame.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::SystemTime;
 
 use fontdue::{Font, FontSettings};
 
@@ -143,23 +145,77 @@ struct CachedGlyph {
 
 /// A TrueType font with a small raster cache for scene text.
 pub struct GlyphFont {
-    font: Font,
+    font: Arc<Font>,
     cache: HashMap<(char, u32), CachedGlyph>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct FontFileKey {
+    path: PathBuf,
+    bytes: u64,
+    modified: Option<SystemTime>,
+    managed_revision: Option<String>,
+}
+
+static FILE_FONTS: OnceLock<Mutex<HashMap<FontFileKey, Weak<Font>>>> = OnceLock::new();
+
+fn managed_font_revision(path: &Path) -> Option<String> {
+    path.ancestors().skip(1).find_map(|parent| {
+        let marker = parent.join(".tja-pocket-assets.sha256");
+        if std::fs::metadata(&marker).ok()?.len() != 64 {
+            return None;
+        }
+        std::fs::read_to_string(marker).ok().filter(|revision| {
+            revision.len() == 64 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    })
 }
 
 impl GlyphFont {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let font = Font::from_bytes(bytes, FontSettings::default())
             .map_err(|error| format!("font parse failed: {error}"))?;
-        Ok(Self {
-            font,
-            cache: HashMap::new(),
-        })
+        Ok(Self::with_shared(Arc::new(font)))
     }
 
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Self::from_bytes(&bytes)
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let metadata = std::fs::metadata(&canonical)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let key = FontFileKey {
+            managed_revision: managed_font_revision(&canonical),
+            path: canonical,
+            bytes: metadata.len(),
+            modified: metadata.modified().ok(),
+        };
+        // Stage-local glyph caches stay independent; the expensive immutable
+        // font parser is shared exactly as OpenTaiko's private font family.
+        // Hold this load-only lock through parsing to avoid duplicate parses
+        // when menu/background initialization requests the same file together.
+        let mut fonts = FILE_FONTS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(font) = fonts.get(&key).and_then(Weak::upgrade) {
+            return Ok(Self::with_shared(font));
+        }
+        if fonts.len() >= 128 {
+            fonts.retain(|_, font| font.strong_count() > 0);
+        }
+        let bytes =
+            std::fs::read(&key.path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let font = Self::from_bytes(&bytes)?;
+        fonts.insert(key, Arc::downgrade(&font.font));
+        Ok(font)
+    }
+
+    fn with_shared(font: Arc<Font>) -> Self {
+        Self {
+            font,
+            cache: HashMap::new(),
+        }
     }
 
     fn size_key(size: f32) -> u32 {
@@ -215,7 +271,7 @@ impl GlyphFont {
         let red = (color >> 16) & 0xFF;
         let green = (color >> 8) & 0xFF;
         let blue = color & 0xFF;
-        let color_alpha = ((color >> 24) & 0xFF) as f32 / 255.0;
+        let color_alpha = ((color >> 24) & 0xFF) as f32 / 255.0 * frame.draw_opacity();
 
         for ch in text.chars() {
             let key = self.ensure_glyph(ch, size);
@@ -261,6 +317,74 @@ impl GlyphFont {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_fonts_share_immutable_parse_but_keep_glyph_caches_independent() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/fonts/MPLUSRounded1c-Regular.ttf");
+        let fonts: Vec<_> = (0..3)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || GlyphFont::from_file(&path).unwrap())
+            })
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(Arc::ptr_eq(&fonts[0].font, &fonts[1].font));
+        assert!(Arc::ptr_eq(&fonts[1].font, &fonts[2].font));
+        let mut first = GlyphFont::with_shared(fonts[0].font.clone());
+        let mut pixels = [0; 256];
+        first.draw_text(
+            &mut Frame::new(&mut pixels, 16, 16),
+            "A",
+            0.0,
+            0.0,
+            12.0,
+            0xFFFFFFFF,
+        );
+        assert!(!first.cache.is_empty());
+        assert!(fonts[0].cache.is_empty());
+    }
+
+    #[test]
+    fn file_font_cache_invalidates_on_managed_revision_or_replaced_content() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("tja-font-cache-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("font.ttf");
+        let marker = root.join(".tja-pocket-assets.sha256");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../app/src/main/assets/fonts/MPLUSRounded1c-Regular.ttf"),
+        )
+        .unwrap();
+        std::fs::write(&marker, "a".repeat(64)).unwrap();
+        let first = GlyphFont::from_file(&path).unwrap();
+        let same = GlyphFont::from_file(&path).unwrap();
+        assert!(Arc::ptr_eq(&first.font, &same.font));
+        let metadata = std::fs::metadata(&path).unwrap();
+        std::fs::write(&marker, "b".repeat(64)).unwrap();
+        let updated_revision = GlyphFont::from_file(&path).unwrap();
+        assert_eq!(
+            metadata.modified().unwrap(),
+            std::fs::metadata(&path).unwrap().modified().unwrap()
+        );
+        assert!(!Arc::ptr_eq(&first.font, &updated_revision.font));
+        std::fs::write(
+            &path,
+            include_bytes!("../../../app/src/main/assets/fonts/MPLUSRounded1c-Medium.ttf"),
+        )
+        .unwrap();
+        let updated_file = GlyphFont::from_file(&path).unwrap();
+        assert!(!Arc::ptr_eq(&updated_revision.font, &updated_file.font));
+        // Only this test's two files are removed; unexpected files survive.
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn draws_ascii_titles() {

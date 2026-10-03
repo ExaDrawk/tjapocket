@@ -392,6 +392,35 @@ impl LuaScript {
         Ok(())
     }
 
+    /// EndAnimeScript passes a zero-based player to playEndAnime/update/draw.
+    /// Keep the original skin script intact instead of rewriting its API.
+    pub fn begin_end_anime(&mut self, player: usize) -> Result<(), LuaScriptError> {
+        self.lua
+            .globals()
+            .set("useExtraAnime", false)
+            .map_err(|e| LuaScriptError::Runtime(e.to_string()))?;
+        self.call_optional("playEndAnime", player)
+    }
+    pub fn skip_anime(&mut self) -> Result<(), LuaScriptError> {
+        self.call_optional("skipAnime", ())
+    }
+
+    pub fn end_frame_into(
+        &mut self,
+        delta_seconds: f32,
+        player: usize,
+        commands: &mut Vec<LuaDrawCommand>,
+    ) -> Result<(), LuaScriptError> {
+        self.lua
+            .globals()
+            .set("deltaTime", delta_seconds)
+            .map_err(|e| LuaScriptError::Runtime(e.to_string()))?;
+        self.call_optional("update", player)?;
+        self.call_optional("draw", player)?;
+        self.take_commands_into(commands);
+        Ok(())
+    }
+
     fn call_optional<A: mlua::IntoLuaMulti>(
         &self,
         name: &str,
@@ -1034,6 +1063,65 @@ mod tests {
         script.init().expect("init calls GetTextureHeight");
         script.update(1.0 / 60.0).expect("update uses bpm[0]");
         script.draw().expect("draw");
+    }
+
+    #[test]
+    fn legacy_lower_background_waits_for_clear_and_preserves_200ms_fade() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro/Graphics/5_Game/5_Background/Normal/Down/0/Script.lua");
+        let mut script = LuaScript::load(&path).unwrap();
+        script
+            .set_game_context(1, false, &[false], &[79.0], &[120.0])
+            .unwrap();
+        script.init().unwrap();
+        script.update(0.5).unwrap();
+        let before = script.draw().unwrap();
+        assert!(!before.iter().any(|command| matches!(command, LuaDrawCommand::DrawGraph { filename, .. } if filename == "Down_Scroll.png")));
+        script
+            .set_game_context(1, false, &[true], &[80.0], &[120.0])
+            .unwrap();
+        script.update(0.0).unwrap();
+        let entry = script.draw().unwrap();
+        assert!(entry.iter().any(|command| matches!(command, LuaDrawCommand::SetOpacity { opacity, filename } if *opacity == 0.0 && filename == "Down_Scroll.png")));
+        script.update(0.1).unwrap();
+        let half = script.draw().unwrap();
+        assert!(half.iter().any(|command| matches!(command, LuaDrawCommand::SetOpacity { opacity, filename } if *opacity == 127.0 && filename == "Down_Scroll.png")));
+        script.update(0.1).unwrap();
+        let end = script.draw().unwrap();
+        assert!(end.iter().any(|command| matches!(command, LuaDrawCommand::SetOpacity { opacity, filename } if *opacity == 255.0 && filename == "Down_Scroll.png")));
+        script
+            .set_game_context(1, false, &[false], &[60.0], &[120.0])
+            .unwrap();
+        script.update(0.1).unwrap();
+        assert!(script.draw().unwrap().iter().any(|command| matches!(command, LuaDrawCommand::DrawGraph { filename, .. } if filename == "Down_Scroll.png")));
+    }
+
+    #[test]
+    fn nijiiro_result_mountain_and_clouds_use_original_assets_and_skip_clock() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro/Graphics/6_Result/Script.lua");
+        let mut script = LuaScript::load(&path).unwrap();
+        script
+            .set_result_context(1, false, &[false], &[40.0])
+            .unwrap();
+        script.init().unwrap();
+        script.update(2.0).unwrap();
+        let commands = script.draw().unwrap();
+        assert!(commands.iter().any(|command| matches!(command, LuaDrawCommand::DrawGraph { filename, .. } if filename == "Background_Mountain_0.png")));
+        assert!(commands.iter().any(|command| matches!(command, LuaDrawCommand::SetOpacity { opacity, filename } if *opacity == 0.0 && filename == "Background_1.png")));
+        script
+            .set_result_context(1, false, &[true], &[100.0])
+            .unwrap();
+        script.skip_anime().unwrap();
+        script.update(0.1).unwrap();
+        let commands = script.draw().unwrap();
+        assert!(commands.iter().any(|command| matches!(command, LuaDrawCommand::SetOpacity { opacity, filename } if *opacity == 255.0 && filename == "Background_1.png")));
+        let mut textures = std::collections::HashMap::new();
+        let mut pixels = vec![0; 1280 * 720];
+        let mut frame = tja_render::Frame::new(&mut pixels, 1280, 720);
+        script
+            .draw_commands(&mut frame, &commands, 1.0, &mut textures)
+            .unwrap();
+        assert!(frame.pixels.iter().any(|pixel| *pixel != 0));
     }
 
     #[test]

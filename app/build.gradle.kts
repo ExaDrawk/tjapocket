@@ -1,4 +1,5 @@
 import java.util.Properties
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -59,9 +60,44 @@ android {
     packaging {
         resources.excludes += "META-INF/*"
     }
+    // All variants use the same staged Rust runtime. Retained, ignored debug
+    // emulator libraries must not override freshly built main JNI binaries.
+    sourceSets.getByName("debug").jniLibs.setSrcDirs(emptyList<String>())
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     testImplementation("junit:junit:4.13.2")
 }
+
+// Content, not a hand-maintained version string, retires installed skin assets.
+val managedSkinAssets = layout.buildDirectory.dir("generated/managedSkinAssets")
+val generateSkinManifests = tasks.register("generateSkinManifests") {
+    val skins = mapOf("simple-style" to "open-taiko", "jpn-nijiiro" to "skins/jpn-nijiiro")
+    skins.values.forEach { inputs.dir(layout.projectDirectory.dir("src/main/assets/$it")) }
+    outputs.dir(managedSkinAssets)
+    doLast {
+        skins.forEach { (id, directory) ->
+            val root = layout.projectDirectory.dir("src/main/assets/$directory").asFile
+            val lines = root.walkTopDown().filter { it.isFile && it.name != "TjaPocketConfig.ini" }
+                .map { file ->
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    file.inputStream().buffered().use { stream ->
+                        val buffer = ByteArray(65536)
+                        while (true) {
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            digest.update(buffer, 0, count)
+                        }
+                    }
+                    val hash = digest.digest().joinToString("") { "%02x".format(it) }
+                    "$hash\t${file.length()}\t${file.relativeTo(root).invariantSeparatorsPath}"
+                }.sorted().toList()
+            val output = managedSkinAssets.get().file("skin-manifests/$id.sha256").asFile
+            output.parentFile.mkdirs()
+            output.writeText(lines.joinToString("\n", postfix = "\n"), Charsets.UTF_8)
+        }
+    }
+}
+android.sourceSets.getByName("main").assets.srcDir(managedSkinAssets)
+tasks.named("preBuild").configure { dependsOn(generateSkinManifests) }

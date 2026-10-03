@@ -9,9 +9,7 @@ use std::path::Path;
 /// Rank thresholds from OpenTaiko `CActImplScoreRank`
 /// (`{500k, 600k, 700k, 800k, 900k, 950k, gen4 ceiling}`); the stored rank is
 /// the highest threshold index reached, or -1 below the first.
-pub const RANK_THRESHOLDS: [i64; 7] = [
-    500_000, 600_000, 700_000, 800_000, 900_000, 950_000, 1_000_000,
-];
+pub use tja_core::{score_rank, RANK_THRESHOLDS};
 
 /// OpenTaiko clear statuses (`EClearStatus`): -1 none, 0 assisted, 1 clear,
 /// 2 full combo, 3 all perfect.
@@ -34,16 +32,6 @@ pub struct ScoreStore {
     pub medals: i64,
     /// Keyed by the chart path the library scanned.
     pub songs: HashMap<String, [Option<CourseBest>; 5]>,
-}
-
-pub fn score_rank(score: i64) -> i32 {
-    let mut rank = -1;
-    for (index, threshold) in RANK_THRESHOLDS.iter().enumerate() {
-        if score >= *threshold {
-            rank = index as i32;
-        }
-    }
-    rank
 }
 
 pub fn clear_status(cleared: bool, good: i64, bad: i64) -> i32 {

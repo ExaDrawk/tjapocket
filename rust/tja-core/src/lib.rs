@@ -16,10 +16,10 @@ pub use engine::{
 };
 pub use lyrics::parse_lyric_file;
 pub use model::{
-    evaluate_dan_exam, parse_side, BoomRule, BranchPoint, CourseId, DanCounters, DanExam,
-    DanExamResult, DanExamStatus, DanExamType, DanSong, GaugeIncreaseMode, GaugeType, JPosScroll,
-    Judge, NoteType, PlayResultTja, ScrollMode, Side, TjaBar, TjaCourse, TjaLyric, TjaNote,
-    TjaRange, TjaScrollPoint, TjaSection, TjaSong,
+    evaluate_dan_exam, parse_side, score_rank, BoomRule, BranchPoint, CourseId, DanCounters,
+    DanExam, DanExamResult, DanExamStatus, DanExamType, DanSong, GaugeIncreaseMode, GaugeType,
+    JPosScroll, Judge, NoteType, PlayResultTja, ScrollMode, Side, TjaBar, TjaCourse, TjaLyric,
+    TjaNote, TjaRange, TjaScrollPoint, TjaSection, TjaSong, RANK_THRESHOLDS,
 };
 pub use parser::{decode, lyric_file_references, parse, parse_with, ParseError, ParseOptions};
 pub use replay::{ChartFingerprint, Replay, ReplayError, ReplayEvent};

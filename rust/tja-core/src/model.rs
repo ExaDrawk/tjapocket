@@ -792,6 +792,18 @@ pub struct PlayResultTja {
     pub tower_lives_max: i64,
 }
 
+/// OpenTaiko CActImplScoreRank's normal Gen4 thresholds, shared by HUD and results.
+pub const RANK_THRESHOLDS: [i64; 7] = [
+    500_000, 600_000, 700_000, 800_000, 900_000, 950_000, 1_000_000,
+];
+
+pub fn score_rank(score: i64) -> i32 {
+    RANK_THRESHOLDS
+        .iter()
+        .rposition(|threshold| score >= *threshold)
+        .map_or(-1, |index| index as i32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

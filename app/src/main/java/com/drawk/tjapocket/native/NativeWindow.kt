@@ -3,6 +3,7 @@ package com.drawk.tjapocket.native
 import android.os.Build
 import android.provider.Settings
 import android.hardware.display.DisplayManager
+import android.app.Activity
 import android.view.Display
 import android.view.Surface
 import android.view.Window
@@ -60,11 +61,14 @@ internal class ChoreographerRateMeter(private val windowSize: Int = 128) {
             reset()
             requestedHz = targetHz
         }
-        if (lastFrameNanos == 0L || frameTimeNanos <= lastFrameNanos) {
+        if (lastFrameNanos == 0L) {
             windowStartNanos = frameTimeNanos
             lastFrameNanos = frameTimeNanos
             return null
         }
+        // Repeated/backward timestamps are not newly displayed frames; do
+        // not reset the denominator and fabricate a many-thousand-Hz window.
+        if (frameTimeNanos <= lastFrameNanos) return null
 
         val intervalNanos = frameTimeNanos - lastFrameNanos
         val expectedNanos = 1_000_000_000.0 / targetHz
@@ -116,6 +120,9 @@ internal fun preferredWindowRefreshHint(refreshRateHz: Float) =
 /** Shared fullscreen policy for the Rust-rendered OpenTaiko screens. */
 internal object NativeWindow {
     fun enterFullscreen(window: Window) {
+        // These screens are one game stage split across Android Activities;
+        // WindowManager animations must not substitute for OpenTaiko's own.
+        window.setWindowAnimations(0)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -127,6 +134,17 @@ internal object NativeWindow {
             preferredDisplayModeId = refreshHint.displayModeId
             preferredRefreshRate = refreshHint.refreshRateHz
         }
+    }
+
+    @Suppress("DEPRECATION")
+    fun suppressActivityTransition(activity: Activity) {
+        activity.overridePendingTransition(0, 0)
+    }
+
+    @Suppress("DEPRECATION")
+    fun finishWithoutTransition(activity: Activity) {
+        activity.finish()
+        activity.overridePendingTransition(0, 0)
     }
 
     @Suppress("DEPRECATION")

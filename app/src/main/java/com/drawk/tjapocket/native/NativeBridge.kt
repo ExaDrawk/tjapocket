@@ -46,6 +46,8 @@ object NativeBridge {
     external fun nativeResetInputTimeline(handle: Long)
 
     external fun nativeNowMs(handle: Long): Double
+    /** Debug probe from the same snapshot/commands as CPU and GPU judge/bar rendering. */
+    external fun nativeJudgeBarGeometry(handle: Long, out: FloatArray, width: Int, height: Int): Int
 
     /** Sample rate of the decoded BGM/PCM stream used by nativeFill. */
     external fun nativeSampleRate(handle: Long): Int
@@ -135,6 +137,8 @@ object NativeBridge {
     external fun nativeResult(handle: Long, out: LongArray)
 
     external fun nativeEndSeen(handle: Long): Boolean
+    external fun nativeEnding(handle: Long): Boolean
+    external fun nativeResultConfirm(handle: Long): Boolean
 
     external fun nativeSkinError(handle: Long): String?
 
@@ -187,7 +191,11 @@ object NativeBridge {
         transitionElapsedMs: Double,
     ): Boolean
     external fun nativeDifficultyMove(handle: Long, delta: Int, transitionElapsedMs: Double)
-    external fun nativeDifficultyDecide(handle: Long): Int
+    external fun nativeDifficultyDecide(handle: Long, transitionElapsedMs: Double): Int
+    external fun nativeDifficultySetMenuLoopOffset(handle: Long, elapsedMs: Double)
+    external fun nativeSelectMenuEpochMs(handle: Long): Double
+    external fun nativeMenuResolution(handle: Long, difficulty: Boolean, out: IntArray): Boolean
+    external fun nativeDifficultyAttachSelect(handle: Long, selectHandle: Long, epochMs: Double): Boolean
     external fun nativeDifficultyDestroy(handle: Long)
 
     /** `title\tsubtitle` of the chart loaded into the difficulty session. */
@@ -201,6 +209,18 @@ object NativeBridge {
         skinDir: String,
         title: String,
         subtitle: String,
+        bitmap: android.graphics.Bitmap,
+        width: Int,
+        height: Int,
+    ): Boolean
+
+    /**
+     * Renders the OpenTaiko CActFIFOStart FadeOut curtain for `counterMs`
+     * (0..3580) into a transparent bitmap; nothing is drawn before 2580.
+     */
+    external fun nativeRenderFifoStartBitmap(
+        skinDir: String,
+        counterMs: Float,
         bitmap: android.graphics.Bitmap,
         width: Int,
         height: Int,

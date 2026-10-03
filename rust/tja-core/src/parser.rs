@@ -2030,6 +2030,7 @@ impl Parser {
         for j in jpos.iter_mut() {
             j.time_ms += shift;
         }
+        jpos.sort_by(|left, right| left.time_ms.total_cmp(&right.time_ms));
         let mut scroll_points = self.scroll_points.clone();
         for sp in scroll_points.iter_mut() {
             sp.time_ms += shift;

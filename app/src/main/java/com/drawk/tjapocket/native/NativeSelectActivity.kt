@@ -6,6 +6,8 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.Choreographer
@@ -23,9 +25,11 @@ import com.drawk.tjapocket.BuildConfig
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.concurrent.thread
+import java.util.concurrent.Executors
 
 /**
  * Rust-native song select screen (vertical slice). Lists the .tja files in
@@ -40,10 +44,15 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     private var rasterWorker: NativeMenuRasterWorker? = null
     private lateinit var surface: SurfaceView
     private var importButton: TextView? = null
+    private var skinButton: TextView? = null
     private var importing = false
+    private var loading = true
+    private var difficultyPending = false
+    private var activityResumed = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var resolvedSkinDir: String? = null
+    private var sharedImportHandled = false
     private val importCancelled = AtomicBoolean(false)
-    private var titleOverlay: android.widget.ImageView? = null
-    private var titleDismissed = false
     @Volatile private var activityDestroyed = false
     private lateinit var chartRootDirectory: File
     private var requestedRefreshRateHz = 0f
@@ -56,6 +65,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        sharedImportHandled = savedInstanceState?.getBoolean("sharedImportHandled") ?: false
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         NativeWindow.enterFullscreen(window)
         window.setFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -114,6 +124,22 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 bottomMargin = (18 * density).toInt()
             },
         )
+        val themeButton = TextView(this).apply {
+            text = "スキン"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            contentDescription = "スキンを変更"
+            setBackgroundColor(0x99000000.toInt())
+            isClickable = true
+            isFocusable = true
+            minHeight = importButtonSize
+            setOnClickListener { openSkinPicker() }
+        }
+        skinButton = themeButton
+        root.addView(themeButton, android.widget.FrameLayout.LayoutParams(
+            (80 * density).toInt(), importButtonSize, Gravity.BOTTOM or Gravity.START,
+        ).apply { marginStart = (18 * density).toInt(); bottomMargin = (18 * density).toInt() })
         setContentView(root)
 
         val defaultChartRoot = getExternalFilesDir(null) ?: filesDir
@@ -126,10 +152,51 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             defaultChartRoot
         }
         chartRootDirectory = chartRoot
-        val skinDir = intent.getStringExtra("skinDir") ?: skinDirOrDefault()
-        handle = synchronized(selectSessionLifecycleLock) {
-            NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
+        addButton.isEnabled = false
+        themeButton.isEnabled = false
+        themeButton.text = "…"
+        SELECT_EXECUTOR.execute {
+            val startedNs = System.nanoTime()
+            val result = runCatching {
+                val skinDir = if (BuildConfig.DEBUG) intent.getStringExtra("skinDir") ?: skinDirOrDefault()
+                    else skinDirOrDefault()
+                val createdHandle = synchronized(selectSessionLifecycleLock) {
+                    NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
+                }
+                if (createdHandle == 0L) throw IOException("Cannot load song library")
+                attachSave()
+                skinDir to createdHandle
+            }
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "session loadMs=${(System.nanoTime() - startedNs) / 1_000_000L}")
+            mainHandler.post {
+                loading = false
+                if (activityDestroyed || isFinishing) {
+                    result.getOrNull()?.let { (_, created) -> retireSelect(created) }
+                    return@post
+                }
+                result.onSuccess { (skinDir, created) ->
+                    resolvedSkinDir = skinDir
+                    handle = created
+                    addButton.isEnabled = true
+                    themeButton.isEnabled = true
+                    themeButton.text = "スキン"
+                    if (BuildConfig.DEBUG) android.util.Log.i("TjaSkin", "screen=select id=${NativeSkin.selectedId(this)} path=$skinDir")
+                    showScanIssues()
+                    startRender()
+                    importSharedIntent(intent)
+                }.onFailure {
+                    AlertDialog.Builder(this)
+                        .setMessage("曲一覧を開けません")
+                        .setPositiveButton("再試行") { _, _ -> recreate() }
+                        .setNegativeButton("閉じる") { _, _ -> finish() }
+                        .setNeutralButton("スキンを変更") { _, _ -> openSkinPicker() }
+                        .show()
+                }
+            }
         }
+    }
+
+    private fun attachSave() {
         // OpenTaiko's select HUD reads the save file (medals, rank table,
         // crowns, per-song high scores); the Rust store owns the same data.
         runCatching {
@@ -140,85 +207,11 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 android.util.Log.i("TjaSelect", "attachSave=$attached")
             }
         }
-        showScanIssues()
-        showTitleOverlay(skinDir)
     }
 
-    /** OpenTaiko title scene (Background.png + Entry_Bar.png); a tap enters song select. */
-    private fun showTitleOverlay(skinDir: String) {
-        val background = File(skinDir, "Graphics/1_Title/Background.png")
-        if (!background.isFile) return
-        thread(name = "tja-title-bitmap") {
-            val decoded = runCatching {
-                val base = android.graphics.BitmapFactory.decodeFile(background.absolutePath)
-                    ?: return@runCatching null
-                // OpenTaiko's CStageTitle draws Entry_Bar over the background
-                // while the entry prompt waits (Welcome band + drum hint).
-                val entryBar =
-                    android.graphics.BitmapFactory.decodeFile(File(skinDir, "Graphics/1_Title/Entry_Bar.png").absolutePath)
-                if (entryBar != null) {
-                    val composite = base.copy(android.graphics.Bitmap.Config.ARGB_8888, true)
-                    android.graphics.Canvas(composite).drawBitmap(entryBar, 0f, 0f, null)
-                    entryBar.recycle()
-                    base.recycle()
-                    composite
-                } else {
-                    base
-                }
-            }.getOrNull()
-            if (decoded == null || activityDestroyed) {
-                decoded?.recycle()
-                return@thread
-            }
-            runOnUiThread {
-                if (activityDestroyed || titleDismissed) {
-                    decoded.recycle()
-                    return@runOnUiThread
-                }
-                val overlay = android.widget.ImageView(this).apply {
-                    scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-                    setBackgroundColor(Color.BLACK)
-                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                    isClickable = true
-                    setOnTouchListener { view, event ->
-                        handleTitleTouch(event, view)
-                    }
-                }
-                overlay.setImageBitmap(decoded)
-                titleOverlay = overlay
-                addContentView(
-                    overlay,
-                    android.widget.FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                    ),
-                )
-            }
-        }
-    }
-
-    private fun handleTitleTouch(event: MotionEvent, clickView: android.view.View): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            dismissTitleOverlay()
-            clickView.performClick()
-        }
-        return true
-    }
-
-    private fun dismissTitleOverlay() {
-        if (titleDismissed) return
-        titleDismissed = true
-        val overlay = titleOverlay
-        titleOverlay = null
-        if (overlay != null) {
-            overlay.animate()
-                .alpha(0f)
-                .setDuration(300L)
-                .withEndAction {
-                    (overlay.parent as? ViewGroup)?.removeView(overlay)
-                    (overlay.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.recycle()
-                }
-                .start()
+    private fun retireSelect(created: Long) {
+        SELECT_EXECUTOR.execute {
+            synchronized(selectSessionLifecycleLock) { NativeBridge.nativeSelectDestroy(created) }
         }
     }
 
@@ -227,8 +220,10 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun startRender() {
-        if (handle == 0L || rendering || !surface.holder.surface.isValid) return
-        val raster = menuRenderResolution(1920, 1080)
+        if (handle == 0L || !activityResumed || rendering || !surface.holder.surface.isValid) return
+        val logical = IntArray(2)
+        check(NativeBridge.nativeMenuResolution(handle, false, logical))
+        val raster = menuRenderResolution(logical[0], logical[1])
         renderWidth = raster.first
         renderHeight = raster.second
         if (BuildConfig.DEBUG) {
@@ -305,7 +300,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun handleTouch(event: MotionEvent, clickView: android.view.View? = null): Boolean {
-        if (importing) return true
+        if (importing || loading || difficultyPending) return true
         if (handle == 0L) return super.onTouchEvent(event)
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             val navigation = selectTouchNavigation(window.decorView.width, event.x)
@@ -344,12 +339,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (importing) return true
-        if (!titleDismissed && titleOverlay != null) {
-            if (keyCode == KeyEvent.KEYCODE_BACK) return super.onKeyDown(keyCode, event)
-            dismissTitleOverlay()
-            return true
-        }
+        if ((importing || loading || difficultyPending) && keyCode != KeyEvent.KEYCODE_BACK) return true
         if (handle == 0L) return super.onKeyDown(keyCode, event)
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> {
@@ -366,8 +356,10 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun decide() {
+        if (difficultyPending) return
         val path = NativeBridge.nativeSelectDecide(handle)
         if (!path.isNullOrEmpty()) {
+            difficultyPending = true
             val audio = NativeBridge.nativeSelectAudio(handle)
             if (BuildConfig.DEBUG) {
                 val audioFile = audio?.takeIf { it.isNotEmpty() }?.let(::File)
@@ -378,6 +370,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 )
             }
             val next = Intent(this, NativeDifficultyActivity::class.java).apply {
+                putExtra(NativeDifficultyActivity.EXTRA_SKIN, resolvedSkinDir)
                 putExtra(NativeDifficultyActivity.EXTRA_CHART, path)
                 if (!audio.isNullOrEmpty()) putExtra(NativeDifficultyActivity.EXTRA_AUDIO, audio)
                 putExtra(
@@ -386,13 +379,12 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 )
             }
             val transitionStartNanos = System.nanoTime()
-            MenuTransitionFrameStore.publish(
-                rasterWorker?.latestBitmap(),
-                transitionStartNanos,
-                renderWidth,
-                renderHeight,
-            )
+            next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_HANDLE, handle)
+            next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_EPOCH, transitionStartNanos)
+            MenuTransitionFrameStore.publish(rasterWorker?.latestBitmap(),
+                transitionStartNanos, renderWidth, renderHeight, selectUnderlay = true)
             startActivity(next)
+            NativeWindow.suppressActivityTransition(this)
         }
     }
 
@@ -404,6 +396,21 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 if (choice == 0) openChartTreePicker() else openZipPicker()
             }
             .show()
+    }
+
+    private fun openSkinPicker() {
+        if (loading || importing) return
+        val selected = NativeSkin.selectedId(this)
+        val labels = builtinSkins.map { it.label }.toTypedArray()
+        AlertDialog.Builder(this).setTitle("スキン")
+            .setSingleChoiceItems(labels, builtinSkins.indexOfFirst { it.id == selected }) { dialog, index ->
+                val choice = builtinSkins[index]
+                dialog.dismiss()
+                if (choice.id == selected) return@setSingleChoiceItems
+                NativeSkin.select(this, choice.id)
+                intent.removeExtra("skinDir")
+                recreate()
+            }.show()
     }
 
     private fun openChartTreePicker() {
@@ -457,17 +464,88 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         startLibraryImport { copyZipArchive(archiveUri, File(chartRootDirectory, "imports")) }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        // An unfinished copy is cancelled on destruction; recreation retries it.
+        outState.putBoolean("sharedImportHandled", sharedImportHandled && !importing)
+        super.onSaveInstanceState(outState)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun importSharedIntent(source: Intent) {
+        if (sharedImportHandled) return
+        val uris = when (source.action) {
+            Intent.ACTION_VIEW -> listOfNotNull(source.data)
+            Intent.ACTION_SEND -> listOfNotNull(source.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
+            Intent.ACTION_SEND_MULTIPLE -> source.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty()
+            else -> return
+        }
+        sharedImportHandled = true
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaImport", "share action=${source.action} files=${uris.size}")
+        startLibraryImport {
+            if (uris.isEmpty() || uris.size > MAX_IMPORT_ENTRIES || uris.any { it.scheme != "content" }) {
+                throw SharedImportException("TJAまたはZIPファイルを共有してください")
+            }
+            val files = uris.map { uri -> uri to documentDisplayName(uri) }
+            if (files.size == 1 && files[0].second.endsWith(".zip", ignoreCase = true)) {
+                copyZipArchive(files[0].first, File(chartRootDirectory, "imports"))
+            } else {
+                copySharedCharts(files, File(chartRootDirectory, "imports"))
+            }
+        }
+    }
+
+    private fun documentDisplayName(uri: Uri): String = contentResolver.query(
+        uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null,
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) cursor.getString(0) else null
+    }?.takeIf { it.isNotBlank() } ?: throw IOException("Missing shared filename")
+
+    private fun copySharedCharts(files: List<Pair<Uri, String>>, importRoot: File): FolderImportResult {
+        if (files.none { it.second.endsWith(".tja", ignoreCase = true) } ||
+            files.any { it.second.endsWith(".zip", ignoreCase = true) }
+        ) throw SharedImportException("TJAと音源、またはZIPを1つ共有してください")
+        if (!importRoot.isDirectory && !importRoot.mkdirs()) throw IOException("Cannot create import folder")
+        val destination = File(importRoot, "shared-${System.nanoTime()}")
+        if (!destination.mkdir()) throw IOException("Cannot create import destination")
+        return try {
+            var bytes = 0L
+            var charts = 0
+            for ((uri, name) in files) {
+                // Keep the exact WAVE spelling. Do not silently rename audio files.
+                val target = importedFileTarget(destination, name)
+                    ?: throw SharedImportException("共有ファイル名を読み込めません")
+                if (target.exists()) throw SharedImportException("同じ名前のファイルがあります")
+                bytes += copyUriFile(uri, target, MAX_IMPORT_BYTES - bytes)
+                if (target.extension.equals("tja", ignoreCase = true)) charts++
+            }
+            FolderImportResult(destination, charts)
+        } catch (error: Exception) {
+            destination.deleteRecursively()
+            throw error
+        }
+    }
+
+    private fun copyUriFile(uri: Uri, target: File, byteLimit: Long): Long {
+        val source = contentResolver.openInputStream(uri) ?: throw IOException("Cannot read imported file")
+        return source.buffered().use { input ->
+            target.outputStream().buffered().use { output ->
+                copyImportStream(input, output, byteLimit) { importCancelled.get() }
+            }
+        }
+    }
+
     private fun startLibraryImport(copy: () -> FolderImportResult) {
-        if (importing) return
+        if (importing || loading || activityDestroyed) return
         val chartRoot = chartRootDirectory
-        val skinDir = intent.getStringExtra("skinDir") ?: skinDirOrDefault()
+        val skinDir = resolvedSkinDir ?: return
         importing = true
+        skinButton?.isEnabled = false
         importCancelled.set(false)
         importButton?.apply {
             isEnabled = false
             text = "…"
         }
-        thread(start = true, name = "tja-folder-import") {
+        SELECT_EXECUTOR.execute {
             val result = try {
                 val copied = copy()
                 try {
@@ -480,6 +558,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                         NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
                     }
                     if (newHandle == 0L) throw IOException("Unable to rescan imported charts")
+                    attachSave()
                     Result.success(ImportCompletion(copied, newHandle))
                 } catch (error: Exception) {
                     copied.directory.deleteRecursively()
@@ -488,23 +567,34 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             } catch (error: Exception) {
                 Result.failure(error)
             }
-            if (activityDestroyed) return@thread
             runOnUiThread {
                 importing = false
+                skinButton?.isEnabled = true
                 importButton?.apply {
                     isEnabled = true
                     text = "＋"
                 }
-                if (activityDestroyed) return@runOnUiThread
+                if (activityDestroyed || isFinishing) {
+                    result.getOrNull()?.let { retireSelect(it.handle) }
+                    return@runOnUiThread
+                }
                 result.onSuccess { imported ->
+                    rendering = false
+                    Choreographer.getInstance().removeFrameCallback(this)
+                    rasterWorker?.close()
+                    rasterWorker = null
                     handle = imported.handle
+                    startRender()
+                    if (BuildConfig.DEBUG) android.util.Log.i("TjaImport", "complete charts=${imported.folder.chartCount}")
                     val scanWarning = currentScanIssueMessage()
                     val message = importCompletionToastMessage(imported.folder.chartCount, scanWarning)
                     Toast.makeText(this, message, if (scanWarning == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
                 }.onFailure { error ->
+                    if (BuildConfig.DEBUG) android.util.Log.w("TjaImport", "failed type=${error.javaClass.simpleName}")
                     val message = when (error) {
                         is NoChartsImportedException -> "TJAファイルが見つかりません"
                         is ZipImportException -> error.message ?: "ZIPを展開できませんでした"
+                        is SharedImportException -> error.message ?: "共有ファイルを開けません"
                         else -> "曲を取り込めませんでした"
                     }
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show()
@@ -583,8 +673,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 if (budget.entryCount > MAX_IMPORT_ENTRIES) throw IOException("Folder contains too many files")
                 val childId = it.getString(idColumn)?.takeIf(String::isNotBlank)
                     ?: throw IOException("Selected folder contains an invalid entry")
-                val name = safeImportedFileName(it.getString(nameColumn).orEmpty())
-                val target = File(destination, name)
+                val target = importedFileTarget(destination, it.getString(nameColumn).orEmpty())
+                    ?: throw IOException("Invalid imported filename")
                 if (!target.canonicalPath.startsWith(destinationPrefix)) {
                     throw SecurityException("Invalid file path in selected folder")
                 }
@@ -597,23 +687,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 }
                 val declaredSize = if (it.isNull(sizeColumn)) -1L else it.getLong(sizeColumn)
                 if (declaredSize > MAX_IMPORT_BYTES - budget.bytesCopied) throw IOException("Selected folder is too large")
-                val input = contentResolver.openInputStream(childUri)
-                    ?: throw IOException("Cannot read a file in the selected folder")
-                var copiedBytes = 0L
-                input.buffered().use { source ->
-                    target.outputStream().buffered().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (true) {
-                            if (importCancelled.get()) throw InterruptedIOException("import cancelled")
-                            val count = source.read(buffer)
-                            if (count < 0) break
-                            copiedBytes += count
-                            budget.bytesCopied += count
-                            if (budget.bytesCopied > MAX_IMPORT_BYTES) throw IOException("Selected folder is too large")
-                            output.write(buffer, 0, count)
-                        }
-                    }
-                }
+                budget.bytesCopied += copyUriFile(childUri, target, MAX_IMPORT_BYTES - budget.bytesCopied)
                 if (target.extension.equals("tja", ignoreCase = true)) budget.chartCount++
             }
         }
@@ -647,23 +721,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         val destination = File(importRoot, "${safeImportedFileName(folderName)}-${System.currentTimeMillis()}")
         val temporaryArchive = File(cacheDir, "tjapocket-${System.nanoTime()}.zip")
         return try {
-            val source = contentResolver.openInputStream(archiveUri) ?: throw IOException("Cannot read ZIP file")
-            var archiveBytes = 0L
-            source.buffered().use { input ->
-                temporaryArchive.outputStream().buffered().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        if (importCancelled.get()) throw InterruptedIOException("import cancelled")
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        archiveBytes += count
-                        if (archiveBytes > MAX_IMPORT_ARCHIVE_BYTES) {
-                            throw ZipImportException("ZIPファイルが大きすぎます")
-                        }
-                        output.write(buffer, 0, count)
-                    }
-                }
-            }
+            copyUriFile(archiveUri, temporaryArchive, MAX_IMPORT_ARCHIVE_BYTES)
             val extractedFiles = NativeBridge.nativeExtractSongZip(
                 temporaryArchive.absolutePath,
                 destination.absolutePath,
@@ -702,16 +760,25 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onPause() {
         super.onPause()
+        activityResumed = false
         rendering = false
         Choreographer.getInstance().removeFrameCallback(this)
         rasterWorker?.pause()
     }
 
     override fun onResume() {
-        if (BuildConfig.DEBUG) {
+        difficultyPending = false
+        // Returning from a separately opened shared file must not use its session.
+        if (!loading && !importing && handle != 0L && NativeBridge.nativeSelectCursor(handle) < 0) {
+            super.onResume()
+            recreate()
+            return
+        }
+        if (BuildConfig.DEBUG && handle != 0L) {
             android.util.Log.i("TjaSelect", "hudDebug=${runCatching { NativeBridge.nativeSelectHudDebug() }.getOrNull()}")
         }
         super.onResume()
+        activityResumed = true
         requestHighRefresh(surface.holder.surface.takeIf { it.isValid })
         startRender()
     }
@@ -723,17 +790,10 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         rendering = false
         Choreographer.getInstance().removeFrameCallback(this)
         rasterWorker?.pause()
-        titleOverlay?.let { overlay ->
-            (overlay.parent as? ViewGroup)?.removeView(overlay)
-            (overlay.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.recycle()
-        }
-        titleOverlay = null
         if (handle != 0L) {
             val renderHandle = handle
             handle = 0
-            rasterWorker?.close() ?: synchronized(selectSessionLifecycleLock) {
-                NativeBridge.nativeSelectDestroy(renderHandle)
-            }
+            rasterWorker?.close() ?: retireSelect(renderHandle)
         }
     }
 
@@ -768,6 +828,9 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         private const val MAX_IMPORT_BYTES = 8L * 1024L * 1024L * 1024L
         private const val MAX_IMPORT_ARCHIVE_BYTES = 512L * 1024L * 1024L
         private val selectSessionLifecycleLock = Any()
+        private val SELECT_EXECUTOR = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "tja-select-library")
+        }
     }
 }
 
@@ -785,6 +848,7 @@ private data class FolderImportResult(val directory: File, val chartCount: Int)
 private data class ImportCompletion(val folder: FolderImportResult, val handle: Long)
 private class NoChartsImportedException : IOException()
 private class ZipImportException(message: String) : IOException(message)
+private class SharedImportException(message: String) : IOException(message)
 private class ImportCopyBudget(val destinationPath: File) {
     val visitedDocumentIds = HashSet<String>()
     var entryCount = 0
@@ -800,6 +864,35 @@ internal fun safeImportedFileName(name: String): String {
         }
     }.trim().trim('.')
     return safe.take(120).ifBlank { "untitled" }
+}
+
+/** Imported basenames are untrusted but must retain the TJA's WAVE spelling. */
+internal fun importedFileTarget(root: File, name: String): File? {
+    if (name.isBlank() || name == "." || name == ".." ||
+        name.any { it == '/' || it == '\\' || it.isISOControl() }
+    ) return null
+    val base = root.canonicalFile
+    val target = File(base, name).canonicalFile
+    return target.takeIf { it.parentFile == base }
+}
+
+internal fun copyImportStream(
+    input: InputStream,
+    output: OutputStream,
+    byteLimit: Long,
+    cancelled: () -> Boolean,
+): Long {
+    if (byteLimit < 0) throw IOException("Import byte limit exceeded")
+    val buffer = ByteArray(64 * 1024)
+    var bytes = 0L
+    while (true) {
+        if (cancelled()) throw InterruptedIOException("Import cancelled")
+        val count = input.read(buffer)
+        if (count < 0) return bytes
+        if (count > byteLimit - bytes) throw IOException("Import byte limit exceeded")
+        output.write(buffer, 0, count)
+        bytes += count
+    }
 }
 
 internal fun scanIssueToastMessage(summary: String?): String? {

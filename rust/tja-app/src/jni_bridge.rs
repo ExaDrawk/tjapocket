@@ -1,5 +1,5 @@
 //! JNI entry points for the Android shell (NativeBridge.kt). One session at
-//! a time — the slice is single-player. Handles are opaque (always 1); the
+//! a time — the slice is single-player. Selection handles are generation-checked; the
 //! Mutex is taken only from Kotlin's audio and render threads.
 
 use std::ffi::c_void;
@@ -11,7 +11,7 @@ use std::time::Instant;
 use jni::objects::{
     JByteArray, JClass, JFloatArray, JIntArray, JLongArray, JObject, JShortArray, JString,
 };
-use jni::sys::{jboolean, jdouble, jint, jlong, jobjectArray};
+use jni::sys::{jboolean, jdouble, jfloat, jint, jlong, jobjectArray};
 use jni::JNIEnv;
 use tja_input::InputKind;
 
@@ -39,9 +39,10 @@ fn argb_to_android_rgba(pixel: u32) -> u32 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn convert_argb_slice(pixels: &mut [u32]) {
+fn convert_argb_slice(pixels: &mut [u32], premultiply: bool) {
     use std::arch::aarch64::{
-        vld1q_u32, vld1q_u8, vmaxvq_u32, vqtbl1q_u8, vreinterpretq_u8_u32, vst1q_u8,
+        vandq_u32, vceqq_u32, vdupq_n_u32, vld1q_u32, vld1q_u8, vmaxvq_u32, vminvq_u32, vorrq_u32,
+        vqtbl1q_u8, vreinterpretq_u8_u32, vshrq_n_u32, vst1q_u8,
     };
 
     // A lane bitmap is CPU-written ARGB in little-endian memory ([B,G,R,A]);
@@ -53,22 +54,51 @@ fn convert_argb_slice(pixels: &mut [u32]) {
     while offset + 4 <= pixels.len() {
         let source_words = unsafe { vld1q_u32(pixels.as_ptr().add(offset)) };
         if unsafe { vmaxvq_u32(source_words) } != 0 {
-            let source = unsafe { vreinterpretq_u8_u32(source_words) };
-            let converted = unsafe { vqtbl1q_u8(source, indices) };
-            unsafe { vst1q_u8(pixels.as_mut_ptr().add(offset).cast(), converted) };
+            let alpha = unsafe { vshrq_n_u32::<24>(source_words) };
+            if !premultiply || unsafe { vminvq_u32(alpha) } == 255 {
+                let source = unsafe { vreinterpretq_u8_u32(source_words) };
+                let converted = unsafe { vqtbl1q_u8(source, indices) };
+                unsafe { vst1q_u8(pixels.as_mut_ptr().add(offset).cast(), converted) };
+                offset += 4;
+                continue;
+            }
+            let opaque = unsafe { vceqq_u32(alpha, vdupq_n_u32(255)) };
+            let binary_alpha = unsafe { vorrq_u32(opaque, vceqq_u32(alpha, vdupq_n_u32(0))) };
+            if !premultiply || unsafe { vminvq_u32(binary_alpha) } == u32::MAX {
+                let words = if premultiply {
+                    unsafe { vandq_u32(source_words, opaque) }
+                } else {
+                    source_words
+                };
+                let source = unsafe { vreinterpretq_u8_u32(words) };
+                let converted = unsafe { vqtbl1q_u8(source, indices) };
+                unsafe { vst1q_u8(pixels.as_mut_ptr().add(offset).cast(), converted) };
+            } else {
+                for pixel in &mut pixels[offset..offset + 4] {
+                    *pixel = argb_to_android_rgba(tja_render::premultiply_argb(*pixel));
+                }
+            }
         }
         offset += 4;
     }
     for pixel in &mut pixels[offset..] {
-        *pixel = argb_to_android_rgba(*pixel);
+        *pixel = argb_to_android_rgba(if premultiply {
+            tja_render::premultiply_argb(*pixel)
+        } else {
+            *pixel
+        });
     }
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 #[inline]
-fn convert_argb_slice(pixels: &mut [u32]) {
+fn convert_argb_slice(pixels: &mut [u32], premultiply: bool) {
     for pixel in pixels {
-        *pixel = argb_to_android_rgba(*pixel);
+        *pixel = argb_to_android_rgba(if premultiply {
+            tja_render::premultiply_argb(*pixel)
+        } else {
+            *pixel
+        });
     }
 }
 
@@ -478,6 +508,44 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeWriteH
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeJudgeBarGeometry(
+    env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    out: JFloatArray,
+    width: jint,
+    height: jint,
+) -> jint {
+    if width <= 0 || height <= 0 || width > 8192 || height > 8192 {
+        return -1;
+    }
+    let capacity = match env.get_array_length(&out) {
+        Ok(size) if size > 0 => (size as usize).min(4096),
+        _ => return -1,
+    };
+    let mut commands = vec![0.0; capacity];
+    let count = with_session(|session| {
+        let snapshot = session.render_snapshot(width as usize, height as usize);
+        session.write_judge_bar_geometry(&snapshot, &mut commands)
+    })
+    .flatten();
+    match count {
+        Some(count)
+            if env
+                .set_float_array_region(
+                    &out,
+                    0,
+                    &commands[..count * crate::session::NOTE_SPRITE_STRIDE],
+                )
+                .is_ok() =>
+        {
+            count as jint
+        }
+        _ => -1,
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender(
     env: JNIEnv,
     _class: JClass,
@@ -576,7 +644,7 @@ fn render_android_bitmap_with_timings(
             render(pixels, width, height);
             render_time_ns = render_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             let convert_start = Instant::now();
-            convert_argb_slice(pixels);
+            convert_argb_slice(pixels, info.flags & 3 == 0);
             convert_time_ns = convert_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         } else {
             let mut scratch = PIXEL_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,7 +655,7 @@ fn render_android_bitmap_with_timings(
             render(&mut scratch[..width * height], width, height);
             render_time_ns = render_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             let convert_start = Instant::now();
-            convert_argb_slice(&mut scratch[..width * height]);
+            convert_argb_slice(&mut scratch[..width * height], info.flags & 3 == 0);
             // Android Bitmap rows can be padded. Copy only the visible pixels
             // and leave the padding bytes untouched.
             for row in 0..height {
@@ -731,6 +799,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
     };
     let store = score_save_for(std::path::Path::new(&path));
     with_select(|session| session.attach_save(store));
+    *LAST_SAVE_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
     1
 }
 
@@ -844,7 +913,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender
                 };
                 let mut frame = tja_render::Frame::new(pixels, width, height);
                 frame.fill(0xFF00_0000);
-                let gs = (width as f32 / 1920.0).min(height as f32 / 1080.0);
+                let gs = (width as f32 / skin.resolution.0).min(height as f32 / skin.resolution.1);
                 let text = tja_skin::song_loading::SongLoadingText { title, subtitle };
                 skin.draw(&mut frame, gs, &text);
             },
@@ -854,6 +923,61 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender
     #[cfg(not(target_os = "android"))]
     {
         let _ = (env, skin_dir, title, subtitle, bitmap, width, height);
+        0
+    }
+}
+
+/// Render the `CActFIFOStart` FadeOut curtain (transparent where nothing is
+/// visible) so the difficulty screen can composite the closing curtain over
+/// its live frame, matching the original select-stage overlay. `counter_ms`
+/// is the original 0..3580 counter value.
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRenderFifoStartBitmap(
+    mut env: JNIEnv,
+    _class: JClass,
+    skin_dir: JString,
+    counter_ms: jfloat,
+    bitmap: JObject,
+    width: jint,
+    height: jint,
+) -> jboolean {
+    #[cfg(target_os = "android")]
+    {
+        let skin: String = match env.get_string(&skin_dir) {
+            Ok(s) => s.into(),
+            Err(_) => return 0,
+        };
+        let raw_env = env.get_native_interface();
+        let raw_bitmap = bitmap.as_raw();
+        let skin_path = std::path::PathBuf::from(skin);
+        return render_android_bitmap(
+            raw_env,
+            raw_bitmap,
+            width,
+            height,
+            |pixels, width, height| {
+                let mut cached = FIFO_START_SKIN.lock().unwrap_or_else(|e| e.into_inner());
+                if !matches!(cached.as_ref(), Some((path, _)) if path == &skin_path) {
+                    match tja_skin::song_loading::FifoStart::load(&skin_path) {
+                        Ok(fifo) => *cached = Some((skin_path.clone(), fifo)),
+                        Err(_) => *cached = None,
+                    }
+                }
+                let Some((_, fifo)) = cached.as_mut() else {
+                    pixels.fill(0);
+                    return;
+                };
+                let mut frame = tja_render::Frame::new(pixels, width, height);
+                frame.fill(0);
+                let gs = fifo.gs_for(width as f32, height as f32);
+                fifo.draw_fade_out(&mut frame, gs, counter_ms as f64);
+            },
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (env, skin_dir, counter_ms, bitmap, width, height);
         0
     }
 }
@@ -1276,19 +1400,61 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeEndSee
     with_session(|session| session.end_seen()).unwrap_or(false) as u8
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeEnding(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) -> jboolean {
+    with_session(|session| session.ending()).unwrap_or(false) as u8
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeResultConfirm(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+) -> jboolean {
+    let state = with_session(|session| (session.confirm_result(), session.result().gauge));
+    let Some((ready, gauge)) = state else {
+        return 0;
+    };
+    if !ready {
+        if let Some(renderer) = GAMEPLAY_RENDERER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+        {
+            renderer.skip_result_animation(gauge);
+        }
+    }
+    ready as u8
+}
+
 // ---- song select session ----
 
 use crate::difficulty_session::DifficultySession;
-use crate::select_session::{format_scan_issue_summary, SelectEntry, SelectSession};
+use crate::select_session::{
+    format_scan_issue_summary, SelectEntry, SelectSession, SelectSessionSlot,
+};
 
-static SELECT: Mutex<Option<SelectSession>> = Mutex::new(None);
+static SELECT: Mutex<SelectSessionSlot> = Mutex::new(SelectSessionSlot::new());
 static SELECT_SCAN_ISSUES: Mutex<Option<String>> = Mutex::new(None);
 
 fn with_select<R>(f: impl FnOnce(&mut SelectSession) -> R) -> Option<R> {
-    let mut guard = SELECT.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_mut().map(f)
+    let session = SELECT.lock().unwrap_or_else(|e| e.into_inner()).current()?;
+    let result = f(&mut session.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(result)
 }
 
+fn with_select_handle<R>(handle: jlong, f: impl FnOnce(&mut SelectSession) -> R) -> Option<R> {
+    let session = SELECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(handle)?;
+    let result = f(&mut session.lock().unwrap_or_else(|e| e.into_inner()));
+    Some(result)
+}
 /// Entries are "\n"-separated lines of
 /// "title<TAB>genre<TAB>level<TAB>course_index<TAB>course<TAB>chart<TAB>audio<TAB>subtitle<TAB>levels<TAB>bpm<TAB>maker".
 #[no_mangle]
@@ -1341,11 +1507,15 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         });
     }
     let path = std::path::PathBuf::from(&skin);
-    *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = Some(SelectSession::new(&path, list));
+    let session = SelectSession::new(&path, list);
+    let handle = SELECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .install(session);
     *SELECT_SCAN_ISSUES
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some("0".into());
-    1
+    handle
 }
 
 #[no_mangle]
@@ -1418,9 +1588,11 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         })
         .collect();
     let path = std::path::PathBuf::from(&skin);
-    *SELECT.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(SelectSession::new_with_boxes(&path, entries, folders));
-    1
+    let session = SelectSession::new_with_boxes(&path, entries, folders);
+    SELECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .install(session)
 }
 
 #[no_mangle]
@@ -1461,7 +1633,7 @@ fn parse_level_list(raw: &str) -> [i32; 5] {
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectRender(
     env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     pixels: JIntArray,
     width: jint,
     height: jint,
@@ -1476,7 +1648,13 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
         scratch.resize(len, 0);
     }
     let buf = &mut scratch[..len];
-    with_select(|session| session.render(buf, width as usize, height as usize, now_ms));
+    if with_select_handle(handle, |session| {
+        session.render(buf, width as usize, height as usize, now_ms)
+    })
+    .is_none()
+    {
+        buf.fill(0);
+    }
     // SAF: u32/i32 share layout; reinterpret for the JNI bulk copy.
     let as_i32 = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const i32, buf.len()) };
     let _ = env.set_int_array_region(&pixels, 0, as_i32);
@@ -1486,7 +1664,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectRenderBitmap(
     env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     bitmap: JObject,
     width: jint,
     height: jint,
@@ -1500,7 +1678,13 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
             width,
             height,
             |pixels, width, height| {
-                with_select(|session| session.render(pixels, width, height, now_ms));
+                if with_select_handle(handle, |session| {
+                    session.render(pixels, width, height, now_ms)
+                })
+                .is_none()
+                {
+                    pixels.fill(0);
+                }
             },
         );
     }
@@ -1515,28 +1699,28 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectMove(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     delta: jint,
 ) {
-    with_select(|session| session.move_cursor(delta));
+    with_select_handle(handle, |session| session.move_cursor(delta));
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectCursor(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
 ) -> jint {
-    with_select(|session| session.cursor() as jint).unwrap_or(-1)
+    with_select_handle(handle, |session| session.cursor() as jint).unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectDecide<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
-    _handle: jlong,
+    handle: jlong,
 ) -> JString<'local> {
-    let path = with_select(|session| session.decide())
+    let path = with_select_handle(handle, |session| session.decide())
         .flatten()
         .unwrap_or_default();
     match env.new_string(&path) {
@@ -1549,12 +1733,51 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectMenuEpochMs(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jdouble {
+    with_select_handle(handle, |session| session.menu_character_epoch_ms())
+        .flatten()
+        .unwrap_or(-1.0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeMenuResolution(
+    env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    difficulty: jboolean,
+    out: JIntArray,
+) -> jboolean {
+    let resolution = if difficulty != 0 {
+        with_difficulty(|session| session.resolution())
+    } else {
+        with_select_handle(handle, |session| session.resolution())
+    };
+    let Some((width, height)) = resolution else {
+        return 0;
+    };
+    if width == 0
+        || height == 0
+        || width > 4096
+        || height > 4096
+        || env.get_array_length(&out).ok() != Some(2)
+    {
+        return 0;
+    }
+    env.set_int_array_region(&out, 0, &[width as jint, height as jint])
+        .is_ok() as u8
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectAudio<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
-    _handle: jlong,
+    handle: jlong,
 ) -> JString<'local> {
-    let path = with_select(|session| session.decide_audio())
+    let path = with_select_handle(handle, |session| session.decide_audio())
         .flatten()
         .unwrap_or_default();
     match env.new_string(&path) {
@@ -1585,20 +1808,26 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectDestroy(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
 ) {
-    *SELECT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *SELECT_SCAN_ISSUES
+    let retired = SELECT
         .lock()
-        .unwrap_or_else(|error| error.into_inner()) = None;
+        .unwrap_or_else(|e| e.into_inner())
+        .retire(handle);
+    drop(retired);
 }
 
 // ---- difficulty selection session ----
 
 static DIFFICULTY: Mutex<Option<DifficultySession>> = Mutex::new(None);
+/// Last save path attached to the select session; reused when the difficulty
+/// session is created so its crown/score-rank page shows the same records.
+static LAST_SAVE_PATH: Mutex<Option<String>> = Mutex::new(None);
 static SONG_LOADING_SKIN: Mutex<
     Option<(std::path::PathBuf, tja_skin::song_loading::SongLoadingSkin)>,
 > = Mutex::new(None);
+static FIFO_START_SKIN: Mutex<Option<(std::path::PathBuf, tja_skin::song_loading::FifoStart)>> =
+    Mutex::new(None);
 static SCORE_SAVE: Mutex<
     Option<(
         std::path::PathBuf,
@@ -1696,13 +1925,21 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         .map(|course| format!("{}\t{}", course.course.index, course.level))
         .collect::<Vec<_>>()
         .join("\n");
-    let session = DifficultySession::new_with_genre(
+    let mut session = DifficultySession::new_with_genre(
         std::path::Path::new(&skin),
         song.title,
         song.subtitle,
         &entries,
         song.genre.as_deref().unwrap_or_default(),
     );
+    if let Some(save) = LAST_SAVE_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        let store = score_save_for(std::path::Path::new(&save));
+        session.attach_save(store, &chart_path);
+    }
     *DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
     1
 }
@@ -1824,10 +2061,39 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
     _env: JNIEnv,
     _class: JClass,
     _handle: jlong,
+    transition_elapsed_ms: jdouble,
 ) -> jint {
-    with_difficulty(|session| session.decide())
+    with_difficulty(|session| session.begin_decision(transition_elapsed_ms))
         .flatten()
         .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultySetMenuLoopOffset(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    elapsed_ms: jdouble,
+) {
+    with_difficulty(|session| session.set_menu_loop_offset(elapsed_ms));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyAttachSelect(
+    _env: JNIEnv,
+    _class: JClass,
+    _handle: jlong,
+    select_handle: jlong,
+    epoch_ms: jdouble,
+) -> jboolean {
+    let select = SELECT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(select_handle);
+    let Some(select) = select else {
+        return 0;
+    };
+    with_difficulty(|session| session.attach_select_stage(select, epoch_ms)).unwrap_or(false) as u8
 }
 
 #[no_mangle]
@@ -1852,7 +2118,7 @@ mod tests {
             0xAA00_00FF,
             0xFF00_0000,
         ];
-        convert_argb_slice(&mut pixels);
+        convert_argb_slice(&mut pixels, false);
         assert_eq!(
             pixels,
             [
@@ -1863,5 +2129,12 @@ mod tests {
                 0xFF00_0000
             ]
         );
+    }
+
+    #[test]
+    fn android_bitmap_conversion_premultiplies_partial_alpha_not_opaque_blocks() {
+        let mut pixels = [0xFF123456, 0x80332211, 0x0000FF00, 0xAA0000FF, 0xFF123456];
+        convert_argb_slice(&mut pixels, true);
+        assert_eq!(pixels, [0xFF563412, 0x8009111A, 0, 0xAAAA0000, 0xFF563412]);
     }
 }

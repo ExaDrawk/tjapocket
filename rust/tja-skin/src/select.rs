@@ -68,6 +68,46 @@ pub struct SongBar {
     pub bar_color: u32,
     /// `(ForeColor, BackColor)` from OpenTaiko's genre-specific text palette.
     pub text_colors: (u32, u32),
+    /// Best clear per course in OpenTaiko table form (`CSongSelectTableEntry
+    /// .ClearStatuses`, SaveFile.cs L363: `EClearStatus + 1`, so 0 = none,
+    /// 1 = assisted, 2 = clear, 3 = full combo, 4 = all perfect).
+    pub clears: [i32; 5],
+    /// Best score rank per course in OpenTaiko table form
+    /// (`CSongSelectTableEntry.ScoreRanks`, SaveFile.cs L362, so 0 = none and
+    /// 1..=7 = `score_rank + 1`).
+    pub ranks: [i32; 5],
+}
+
+/// `displayRegularCrowns` best-course pick (CActSelect曲リスト L2864-2869):
+/// the highest course with a non-zero song-select table value.
+pub fn best_table_course(values: &[i32; 5]) -> Option<usize> {
+    (0..5).rev().find(|&course| values[course] > 0)
+}
+
+/// Song-select bar crown sprite column: `(ClearStatuses[best] - 1)` of the
+/// 4-column `SongSelect_Crown.png` sheet (L2872-2875).
+pub fn crown_cell(table_value: i32) -> usize {
+    (table_value - 1).clamp(0, 3) as usize
+}
+
+/// Score rank sprite row: `(ScoreRanks[best] - 1)` of the 7-row sheet
+/// (L2878-2883; rows follow `CActImplScoreRank` tiers 500k..1M).
+pub fn score_rank_cell(table_value: i32) -> usize {
+    (table_value - 1).clamp(0, 6) as usize
+}
+
+/// Centre-bar crown scale `0.8f + BarAnimeCount / 620f` (L1458).
+pub fn center_crown_scale(bar_anime_count: f32) -> f32 {
+    0.8 + bar_anime_count / 620.0
+}
+
+/// Whole-pixel source span of one sprite sheet cell, so fractional sheet
+/// geometries (ScoreRank.png is 299px over 7 rows) keep every cell's full
+/// coverage without drifting across the sheet.
+pub fn cell_span(start: f32, len: f32, total: usize) -> (usize, usize) {
+    let first = (start.round() as usize).min(total);
+    let last = ((start + len).round() as usize).clamp(first, total);
+    (first, last - first)
 }
 
 /// OpenTaiko's current song-list movement; progress is the eased 0..1 value.
@@ -81,6 +121,52 @@ pub struct SongScroll {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SongBarOpen {
     pub counter: u16,
+}
+
+/// OpenTaiko's decide/box-open frame flash (`ctBarFlash`,
+/// `Start(0, 2700, 1)`): the upper half of Bar_Select.png fades out while the
+/// lower half blinks in 100-tick ramps (CActSelect曲リスト L1339-1372).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarFlash {
+    /// Raw `ctBarFlash.CurrentValue` (0..2700, 1ms per tick).
+    pub counter: u16,
+}
+
+impl BarFlash {
+    pub const END_VALUE: u16 = 2700;
+
+    /// `(top, bottom)` frame opacity in 0..=1 for one counter value, following
+    /// the C# branches exactly: the top half holds full until 700 and fades
+    /// over 700..800; the bottom half runs eight 100-tick ramps and stays dark.
+    pub fn frame_alphas(counter: u16) -> (f32, f32) {
+        let counter = f32::from(counter.min(Self::END_VALUE));
+        let top = (255.0 - (counter - 700.0) * 2.55).clamp(0.0, 255.0) / 255.0;
+        let bottom = if counter <= 800.0 {
+            let segment = (counter / 100.0) as u32;
+            let progress = counter - f32::from(segment as u16) * 100.0;
+            let value = if segment.is_multiple_of(2) {
+                progress * 2.55
+            } else {
+                255.0 - progress * 2.55
+            };
+            value.clamp(0.0, 255.0) / 255.0
+        } else {
+            0.0
+        };
+        (top, bottom)
+    }
+}
+
+/// OpenTaiko's `ctScoreFrameAnime` card breathing (CActSelect曲リスト
+/// L1575-1580): a `Start(0, 6000, 1)` TickLoop whose opacity hides for
+/// 0..2745, fades in over 2745..3000 and out over 5745..6000.
+pub fn score_frame_breathing(counter: u16) -> f32 {
+    let counter = f32::from(counter % 6000);
+    if counter <= 3000.0 {
+        (counter - 2745.0).max(0.0) / 255.0
+    } else {
+        (255.0 - (counter - 5745.0)).clamp(0.0, 255.0) / 255.0
+    }
 }
 
 /// OpenTaiko's folder transition counter (`ctBoxOpen`, `Start(200, 2700, 1.3)`).
@@ -98,6 +184,25 @@ pub struct BoxTransition {
 }
 
 impl BoxTransition {
+    /// ctBoxOpen starts at 200; integrate its three interval regions exactly
+    /// instead of multiplying an entire skipped frame by the current region.
+    pub fn value_at(elapsed_ms: f64) -> f64 {
+        let t = if elapsed_ms.is_finite() {
+            elapsed_ms.max(0.0)
+        } else {
+            0.0
+        };
+        let first = (1300.0 - 200.0) * 1.3;
+        let second = (1940.0 - 1300.0) * 0.65;
+        if t < first {
+            200.0 + (t / 1.3).floor()
+        } else if t < first + second {
+            1300.0 + ((t - first) / 0.65).floor()
+        } else {
+            (1940.0 + ((t - first - second) / 1.3).floor()).min(Self::END_VALUE)
+        }
+    }
+
     /// Interval OpenTaiko's draw loop applies for the current counter value.
     pub fn tick_interval_ms(value: f64) -> f64 {
         if (1300.0..1940.0).contains(&value) {
@@ -136,9 +241,24 @@ impl BoxTransition {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SelectAnimation {
+    pub omit_foreground: bool,
+    /// Song-list ctDifficultyIn; fades song actors from 1000 to 1255,
+    /// while background/header/menu actors keep their original clocks.
+    pub difficulty_counter: Option<f64>,
+    pub selected_course: Option<usize>,
+    pub menu_character: crate::MenuCharacterCue,
     pub scroll: Option<SongScroll>,
     pub center_open: Option<SongBarOpen>,
     pub box_transition: Option<BoxTransition>,
+    /// `ctBarFlash` while a decide/folder transition blinks the frame.
+    pub bar_flash: Option<BarFlash>,
+    /// `ctScoreFrameAnime` loop value (0..6000) while the centre bar is
+    /// settled; `None` keeps the plain BarAnimeCount card fade.
+    pub score_frame_anime: Option<u16>,
+}
+
+pub fn difficulty_content_opacity(counter: f64) -> f32 {
+    (255.0 - (counter - 1000.0).max(0.0)).clamp(0.0, 255.0) as f32 / 255.0
 }
 
 fn bar_open_progress(counter: u16) -> f32 {
@@ -481,6 +601,33 @@ fn open_taiko_text_genre_index(genre: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_menu_loads_only_song_select_character_and_latches_its_scene_epoch() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let mut skin = SelectSkin::load(&root).unwrap();
+        assert!(skin.menu_character.is_some());
+        assert_eq!(skin.menu_character_epoch_ms(), None);
+        let mut pixels = vec![0; 1280 * 720];
+        let mut frame = Frame::new(&mut pixels, 1280, 720);
+        skin.draw(&mut frame, 1.0, &[], 0, 8_000_000.0);
+        assert_eq!(skin.menu_character_epoch_ms(), Some(8_000_000.0));
+        skin.draw(&mut frame, 1.0, &[], 0, 8_000_022.0);
+        assert_eq!(skin.menu_character_epoch_ms(), Some(8_000_000.0));
+        assert!(frame.pixels[330 * 1280..610 * 1280]
+            .iter()
+            .any(|pixel| *pixel != 0));
+    }
+    #[test]
+    fn box_counter_crosses_interval_boundaries_without_refresh_rate_drift() {
+        use super::BoxTransition as B;
+        assert_eq!(B::value_at(0.0), 200.0);
+        assert_eq!(B::value_at(1430.0), 1300.0);
+        assert_eq!(B::value_at(1846.0), 1940.0);
+        assert_eq!(B::value_at(2834.0), 2700.0);
+        assert_eq!(B::value_at(10000.0), 2700.0);
+        assert_eq!(B::value_at(1638.0), 1620.0);
+    }
     use super::{
         animated_slot_position, bar_open_progress, genre_index, Frame, SelectSkin, SongBar,
         SongBarKind, SongScroll, CUSTOM_CHARTS_BACKGROUND_COLOR, CUSTOM_CHARTS_BAR_COLOR,
@@ -626,6 +773,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let songs = [song(), song(), song()];
         let mut stable = vec![0; 320 * 180];
@@ -654,6 +803,195 @@ mod tests {
     }
 
     #[test]
+    fn bar_flash_alphas_follow_the_opentaiko_counter_branches() {
+        use super::BarFlash;
+        // Top half: full until 700, one 100-tick fade, dark afterwards.
+        assert_eq!(BarFlash::frame_alphas(0), (1.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(700), (1.0, 1.0));
+        assert_eq!(BarFlash::frame_alphas(750).0, 0.5);
+        assert_eq!(BarFlash::frame_alphas(800), (0.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(1_500), (0.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(2_699), (0.0, 0.0));
+        // Bottom half: eight 100-tick ramps alternating up and down.
+        assert_eq!(BarFlash::frame_alphas(100), (1.0, 1.0));
+        assert_eq!(BarFlash::frame_alphas(200), (1.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(300), (1.0, 1.0));
+        assert_eq!(BarFlash::frame_alphas(400), (1.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(500), (1.0, 1.0));
+        assert_eq!(BarFlash::frame_alphas(600), (1.0, 0.0));
+        assert_eq!(BarFlash::frame_alphas(50).1, 0.5);
+        assert_eq!(BarFlash::frame_alphas(150).1, 0.5);
+        assert_eq!(BarFlash::frame_alphas(250).1, 0.5);
+    }
+
+    #[test]
+    fn score_frame_breathing_matches_the_opentaiko_6000_tick_loop() {
+        assert_eq!(super::score_frame_breathing(0), 0.0);
+        assert_eq!(super::score_frame_breathing(2_744), 0.0);
+        assert_eq!(super::score_frame_breathing(2_745), 0.0);
+        assert!((super::score_frame_breathing(2_872) - 127.0 / 255.0).abs() < 0.01);
+        assert_eq!(super::score_frame_breathing(3_000), 1.0);
+        assert_eq!(super::score_frame_breathing(5_745), 1.0);
+        assert!((super::score_frame_breathing(5_872) - 128.0 / 255.0).abs() < 0.01);
+        assert_eq!(
+            super::score_frame_breathing(6_000),
+            0.0,
+            "TickLoop wraps to 0"
+        );
+        assert_eq!(
+            super::score_frame_breathing(9_000),
+            1.0,
+            "counter keeps looping"
+        );
+    }
+
+    #[test]
+    fn bar_select_flashes_both_halves_during_ctbarflash() {
+        let mut skin = SelectSkin::empty();
+        skin.bar_center_move = (0.0, 0.0);
+        skin.background = Texture::solid(320, 180, 0xFF00_0000);
+        skin.slot_x = vec![20.0, 110.0, 200.0];
+        skin.slot_y = vec![20.0; 3];
+        skin.bar_size = (100.0, 100.0);
+        skin.bar_genres = vec![Texture::solid(2, 2, 0xFF00_00FF)];
+        // Bar_Select.png: upper half red (normal frame), lower half blue (flash).
+        skin.bar_select = Some(Texture::from_argb(
+            2,
+            2,
+            vec![0xFFFF_0000, 0xFFFF_0000, 0xFF00_00FF, 0xFF00_00FF],
+        ));
+        skin.select_pos = (110.0, 20.0);
+        skin.select_size = Some((100.0, 100.0));
+        let song = SongBar {
+            kind: SongBarKind::Song,
+            title: String::new(),
+            subtitle: String::new(),
+            genre: 0,
+            level: 1,
+            course: "NORMAL".into(),
+            course_index: 1,
+            levels: [-1, 1, -1, -1, -1],
+            bpm: 120,
+            maker: String::new(),
+            background_type: 0,
+            background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
+            bar_color: CUSTOM_CHARTS_BAR_COLOR,
+            text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
+        };
+        let songs = [song.clone(), song.clone(), song];
+        let mut render = |flash: Option<super::BarFlash>| {
+            let mut pixels = vec![0; 320 * 180];
+            let mut frame = Frame::new(&mut pixels, 320, 180);
+            skin.draw_animated(
+                &mut frame,
+                1.0,
+                &songs,
+                1,
+                1_000.0,
+                super::SelectAnimation {
+                    bar_flash: flash,
+                    ..Default::default()
+                },
+            );
+            pixels
+        };
+        // Sample clear of the neighbouring carousel bars (x 20..120, 200..300).
+        let sample = |pixels: &[u32]| pixels[25 * 320 + 150];
+        let settled = render(None);
+        assert_eq!(sample(&settled), 0xFFFF_0000, "red frame when idle");
+        assert_eq!(
+            sample(&render(Some(super::BarFlash { counter: 0 }))),
+            0xFFFF_0000
+        );
+        assert_eq!(
+            sample(&render(Some(super::BarFlash { counter: 100 }))),
+            0xFF00_00FF,
+            "the flash frame fully replaces the selection frame at the first peak"
+        );
+        assert_eq!(
+            sample(&render(Some(super::BarFlash { counter: 800 }))),
+            0xFF00_0000,
+            "both halves are dark once the blink finishes"
+        );
+        assert_eq!(
+            sample(&render(Some(super::BarFlash { counter: 50 }))),
+            0xFF7F_007F,
+            "the lower half blends over the upper at half opacity"
+        );
+    }
+
+    #[test]
+    fn difficulty_in_fades_song_actors_but_keeps_header_and_backdrop() {
+        let mut skin = SelectSkin::empty();
+        skin.background = Texture::solid(12, 8, 0xFF0000FF);
+        skin.header = Some(Texture::from_argb(
+            12,
+            8,
+            (0..96)
+                .map(|i| if i == 95 { 0xFF00FF00 } else { 0 })
+                .collect(),
+        ));
+        skin.slot_x = vec![0.0, 4.0, 8.0];
+        skin.slot_y = vec![2.0; 3];
+        skin.bar_size = (1.0, 1.0);
+        skin.bar_center_move = (0.0, 0.0);
+        skin.bar_genres = vec![Texture::solid(1, 1, 0xFFFF0000)];
+        skin.bar_select = Some(Texture::solid(1, 2, 0xFFFFFFFF));
+        skin.select_pos = (11.0, 6.0);
+        let songs = [SongBar {
+            kind: SongBarKind::Song,
+            title: String::new(),
+            subtitle: String::new(),
+            genre: 0,
+            level: 1,
+            course: "NORMAL".into(),
+            course_index: 1,
+            levels: [-1; 5],
+            bpm: 120,
+            maker: String::new(),
+            background_type: 0,
+            background_color: 0xFFFFFFFF,
+            bar_color: 0xFFFFFFFF,
+            text_colors: (0xFFFFFFFF, 0xFF000000),
+            clears: [0; 5],
+            ranks: [0; 5],
+        }];
+        for counter in [999.0, 1000.0, 1127.0, 1255.0, 3200.0] {
+            let alpha = super::difficulty_content_opacity(counter);
+            let mut pixels = [0; 96];
+            skin.draw_animated(
+                &mut Frame::new(&mut pixels, 12, 8),
+                1.0,
+                &songs,
+                0,
+                8400.0 + counter,
+                super::SelectAnimation {
+                    difficulty_counter: Some(counter),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                pixels[24],
+                tja_render::blend_colors(0xFF0000FF, 255, 0, 0, alpha)
+            );
+            assert_eq!(
+                pixels[95], 0xFF00FF00,
+                "header must not fade with song bars"
+            );
+            assert_eq!(
+                pixels[0], 0xFF0000FF,
+                "background is outside the fade scope"
+            );
+            assert_eq!(
+                pixels[83], 0xFF0000FF,
+                "selected frame must not reappear after flash ends"
+            );
+        }
+    }
+
+    #[test]
     fn genre_backdrops_load_only_current_and_transition_categories() {
         let dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
@@ -674,6 +1012,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let songs = [song(1), song(5)];
         let mut pixels = vec![0; 320 * 180];
@@ -745,6 +1085,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let mut songs = vec![make_song(""); skin.slot_y.len()];
         songs[center] = make_song(title);
@@ -810,6 +1152,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let width = 720;
         let height = 405;
@@ -856,6 +1200,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF00_0000),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let (width, height) = (12, 12);
         let mut pixels = vec![0; width * height];
@@ -969,6 +1315,8 @@ mod tests {
             background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
             bar_color: CUSTOM_CHARTS_BAR_COLOR,
             text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears: [0; 5],
+            ranks: [0; 5],
         };
         let width = 720;
         let height = 405;
@@ -994,6 +1342,149 @@ mod tests {
         ];
         assert_ne!(baseline, render(&mut skin, &selected_subtitle));
     }
+
+    #[test]
+    fn crown_cells_follow_the_opentaiko_table_values() {
+        use super::{best_table_course, center_crown_scale, crown_cell, score_rank_cell};
+        // displayRegularCrowns L2864-2869 picks the highest course recorded.
+        assert_eq!(best_table_course(&[0, 2, 4, 0, 0]), Some(2));
+        assert_eq!(best_table_course(&[1, 0, 0, 3, 0]), Some(3));
+        assert_eq!(best_table_course(&[0; 5]), None);
+        // Crown column = ClearStatuses[best] - 1 of 4 (L2875).
+        assert_eq!(crown_cell(1), 0, "assisted clear");
+        assert_eq!(crown_cell(2), 1, "clear");
+        assert_eq!(crown_cell(3), 2, "full combo");
+        assert_eq!(crown_cell(4), 3, "all perfect");
+        // Score rank row = ScoreRanks[best] - 1 of 7 (L2880-2882).
+        assert_eq!(score_rank_cell(1), 0, "500k tier");
+        assert_eq!(score_rank_cell(7), 6, "1M tier");
+        // L1458: centre scale 0.8f + BarAnimeCount / 620f.
+        assert_eq!(center_crown_scale(0.0), 0.8);
+        assert!((center_crown_scale(1.0) - 0.8 - 1.0 / 620.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cell_span_snaps_fractional_sheet_rows_without_drift() {
+        // ScoreRank.png is 299px over 7 rows (42.71px cells).
+        assert_eq!(super::cell_span(0.0, 299.0 / 7.0, 299), (0, 43));
+        assert_eq!(
+            super::cell_span(6.0 * 299.0 / 7.0, 299.0 / 7.0, 299),
+            (256, 43)
+        );
+        // Out-of-range table values collapse to empty spans inside the sheet.
+        assert_eq!(super::cell_span(9.0 * 40.0, 40.0, 299), (299, 0));
+        assert_eq!(super::cell_span(-2.0 * 40.0, 40.0, 299), (0, 0));
+    }
+
+    #[test]
+    fn bundled_nijiiro_skin_reads_the_regular_crown_offsets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let skin = SelectSkin::load(&dir).expect("bundled Nijiiro select skin");
+        // TjaPocketCompatibility.ini SongSelect_RegularCrowns_*.
+        assert_eq!(skin.regular_crowns_offset, (30.0, 30.0));
+        assert_eq!(skin.crown_mark_offset, (0.0, 0.0));
+        assert_eq!(skin.rank_mark_offset, (0.0, 30.0));
+        assert!(skin.song_select_crown.is_some());
+        assert!(skin.song_select_score_rank.is_some());
+
+        // The SimpleStyle port keeps its 1080p values in SongSelectConfig.ini
+        // (SongSelect_RegularCrowns_Offset_X=45,903) and ships the same sheets.
+        let simple =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+        let skin = SelectSkin::load(&simple).expect("bundled SimpleStyle select skin");
+        assert_eq!(skin.regular_crowns_offset, (45.0, 45.0));
+        assert_eq!(skin.crown_mark_offset, (0.0, 0.0));
+        assert_eq!(
+            skin.rank_mark_offset,
+            (0.0, 45.0),
+            "1080p-scaled rank offset"
+        );
+        assert!(skin.song_select_crown.is_some());
+        assert!(skin.song_select_score_rank.is_some());
+    }
+
+    #[test]
+    fn regular_crowns_draw_best_crown_and_rank_marks_on_the_bars() {
+        let mut skin = SelectSkin::empty();
+        skin.bar_center_move = (0.0, 0.0);
+        skin.background = Texture::solid(320, 180, 0xFF00_0000);
+        for background in &mut skin.genre_backgrounds {
+            *background = None;
+        }
+        skin.genre_background_load_attempted.fill(true);
+        skin.song_panel = None;
+        skin.header = None;
+        skin.selection_hud = super::SelectionHud::empty();
+        skin.frame_score = None;
+        skin.level_number = None;
+        skin.bar_genres = vec![Texture::solid(2, 2, 0xFF00_00FF)];
+        skin.bar_genre_overlay = None;
+        skin.bar_select = None;
+        skin.bar_size = (100.0, 100.0);
+        skin.slot_x = vec![20.0, 110.0, 200.0];
+        skin.slot_y = vec![20.0; 3];
+        // Four crown columns, seven rank rows of solid distinct pixels.
+        skin.song_select_crown = Some(Texture::from_argb(8, 2, vec![0xFF00_FF00; 16]));
+        skin.song_select_score_rank = Some(Texture::from_argb(4, 14, vec![0xFF00_FFFF; 56]));
+
+        let song = |clears: [i32; 5], ranks: [i32; 5]| SongBar {
+            kind: SongBarKind::Song,
+            title: String::new(),
+            subtitle: String::new(),
+            genre: 0,
+            level: 1,
+            course: "NORMAL".into(),
+            course_index: 1,
+            levels: [-1, 1, -1, -1, -1],
+            bpm: 120,
+            maker: String::new(),
+            background_type: 0,
+            background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
+            bar_color: CUSTOM_CHARTS_BAR_COLOR,
+            text_colors: (0xFFFF_FFFF, 0xFF20_2020),
+            clears,
+            ranks,
+        };
+        let (width, height) = (320usize, 180usize);
+        let mut render = |songs: &[SongBar]| {
+            let mut pixels = vec![0; width * height];
+            skin.draw(
+                &mut Frame::new(&mut pixels, width, height),
+                1.0,
+                songs,
+                1,
+                1_000.0,
+            );
+            pixels
+        };
+
+        // Side slot 0: mark anchor = bar (20, 20) + RegularCrowns (30, 30).
+        // Crown cell 3 (all perfect) centred at (50, 50), 0.8 scale. The
+        // settled centre bar (slot 1 at x=110) uses the BarAnimeCount==1
+        // scale from L1458.
+        let (perfect, rainbow) = ([0, 0, 0, 0, 4], [0, 0, 0, 0, 7]);
+        let cleared = [
+            song(perfect, rainbow),
+            song(perfect, rainbow),
+            song(perfect, rainbow),
+        ];
+        let pixels = render(&cleared);
+        assert_eq!(pixels[50 * width + 49], 0xFF00_FF00, "side bar crown");
+        // Rank mark rides ScoreRank_Offset[1] = (0, 30): centred at (50, 80).
+        assert_eq!(pixels[80 * width + 48], 0xFF00_FFFF, "side bar score rank");
+        assert_eq!(pixels[50 * width + 140], 0xFF00_FF00, "centre bar crown");
+
+        // A song without records draws no marks (L2871/L2878 best >= 0).
+        let unplayed = [
+            song([0; 5], [0; 5]),
+            song([0; 5], [0; 5]),
+            song([0; 5], [0; 5]),
+        ];
+        let pixels = render(&unplayed);
+        assert_ne!(pixels[50 * width + 49], 0xFF00_FF00);
+        assert_ne!(pixels[80 * width + 48], 0xFF00_FFFF);
+    }
 }
 
 /// OpenTaiko's built-in genre-to-texture mapping used by the song-select
@@ -1018,8 +1509,12 @@ pub fn genre_index(genre: &str) -> usize {
 }
 
 pub struct SelectSkin {
+    menu_character: Option<crate::menu_character::MenuCharacter>,
+    menu_epoch_ms: Option<f64>,
+    pub resolution: (f32, f32),
     pub background: Texture,
     nameplate_skin: Option<NameplateSkin>,
+    nameplate_position: (f32, f32),
     song_panel: Option<Texture>,
     header: Option<Texture>,
     selection_hud: SelectionHud,
@@ -1038,6 +1533,10 @@ pub struct SelectSkin {
     pub bar_random: Option<Texture>,
     pub bar_back: Option<Texture>,
     pub bar_genre_overlay: Option<Texture>,
+    /// `SongSelect_Crown.png`: 4 clear-state columns per bar (L2872-2875).
+    song_select_crown: Option<Texture>,
+    /// `ScoreRank.png`: 7 rank rows shared with the difficulty screen.
+    song_select_score_rank: Option<Texture>,
     /// Bar_Genre_0..N textures (948x138 strips in SimpleStyle).
     pub bar_genres: Vec<Texture>,
     /// Per-slot centre X in skin space (SongSelect_Bar_X).
@@ -1080,6 +1579,14 @@ pub struct SelectSkin {
     select_skip_fade: bool,
     shorten_frame_fade: bool,
     bar_center_move: (f32, f32),
+    /// 1P `SongSelect_RegularCrowns_Offset_X/Y` (bar top-left to mark anchor).
+    regular_crowns_offset: (f32, f32),
+    /// 1P `SongSelect_RegularCrowns_ScoreRank_Offset_X/Y[0]`, the crown mark
+    /// offset inside the anchor (CSkin.cs default 0, 0).
+    crown_mark_offset: (f32, f32),
+    /// 1P `SongSelect_RegularCrowns_ScoreRank_Offset_X/Y[1]`, the score rank
+    /// mark offset inside the anchor (CSkin.cs default 0, 30).
+    rank_mark_offset: (f32, f32),
     song_text_colors: [(u32, u32); 8],
     title_font: Option<GlyphFont>,
     bg_genre_index: Option<usize>,
@@ -1091,8 +1598,12 @@ impl SelectSkin {
     /// No-skin fallback: paints a dark background and skips bars.
     pub fn empty() -> SelectSkin {
         SelectSkin {
+            menu_character: None,
+            menu_epoch_ms: None,
+            resolution: (1920.0, 1080.0),
             background: Texture::solid(4, 4, 0xFF10_1010),
             nameplate_skin: None,
+            nameplate_position: (54.0, 922.0),
             song_panel: None,
             header: None,
             selection_hud: SelectionHud::empty(),
@@ -1108,6 +1619,8 @@ impl SelectSkin {
             bar_random: None,
             bar_back: None,
             bar_genre_overlay: None,
+            song_select_crown: None,
+            song_select_score_rank: None,
             bar_genres: Vec::new(),
             slot_x: Vec::new(),
             slot_y: Vec::new(),
@@ -1141,6 +1654,9 @@ impl SelectSkin {
             select_skip_fade: false,
             shorten_frame_fade: false,
             bar_center_move: (0.0, 62.0),
+            regular_crowns_offset: (30.0, 30.0),
+            crown_mark_offset: (0.0, 0.0),
+            rank_mark_offset: (0.0, 30.0),
             song_text_colors: OPEN_TAIKO_DEFAULT_SONG_TEXT_COLORS,
             title_font: None,
             bg_genre_index: None,
@@ -1235,6 +1751,15 @@ impl SelectSkin {
                 )
             })
         };
+        // Per-player comma columns collapse to the single-player index here;
+        // TJA Pocket renders one profile on the select screens.
+        let player_offset = |key: &str, index: usize, default: f32| -> f32 {
+            config
+                .get(key)
+                .and_then(|value| value.split(',').nth(index))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(default)
+        };
         let genre_names = [
             "JPOP",
             "Anime",
@@ -1271,9 +1796,16 @@ impl SelectSkin {
         let box_font = fonts.boxed;
 
         Ok(SelectSkin {
+            menu_character: crate::menu_character::MenuCharacter::load(dir, &config),
+            menu_epoch_ms: None,
+            resolution: config.resolution(),
             background: texture::from_file(&base.join("Background.png"))
                 .map_err(|e| e.to_string())?,
             nameplate_skin: Some(NameplateSkin::load(dir, &config)),
+            nameplate_position: (
+                player_offset("SongSelect_NamePlate_X", 0, 54.0),
+                player_offset("SongSelect_NamePlate_Y", 0, 922.0),
+            ),
             song_panel: optional(base.join("Song_Panel/Song_Panel_Song.png")),
             header: optional(base.join("Header.png")),
             selection_hud: SelectionHud::load(dir, &config),
@@ -1289,6 +1821,10 @@ impl SelectSkin {
             bar_random: optional(base.join("Bar_Genre_Random.png")),
             bar_back: optional(base.join("Bar_Genre_Back.png")),
             bar_genre_overlay: texture::from_file(&base.join("Bar_Genre_Overlay.png")).ok(),
+            // displayRegularCrowns returns early when either sheet is missing
+            // (CActSelect曲リスト L2850-2852), so both stay optional.
+            song_select_crown: optional(base.join("SongSelect_Crown.png")),
+            song_select_score_rank: optional(base.join("ScoreRank.png")),
             bar_genres,
             slot_x,
             slot_y,
@@ -1340,6 +1876,19 @@ impl SelectSkin {
                     .get("SongSelect_Bar_Center_Move")
                     .and_then(|value| value.trim().parse().ok())
                     .unwrap_or(62.0),
+            ),
+            regular_crowns_offset: (
+                player_offset("SongSelect_RegularCrowns_Offset_X", 0, 30.0),
+                player_offset("SongSelect_RegularCrowns_Offset_Y", 0, 30.0),
+            ),
+            // CSkin.cs L7946-7951: ScoreRank_Offset_X {0, 0}, _Y {0, 30}.
+            crown_mark_offset: (
+                player_offset("SongSelect_RegularCrowns_ScoreRank_Offset_X", 0, 0.0),
+                player_offset("SongSelect_RegularCrowns_ScoreRank_Offset_Y", 0, 0.0),
+            ),
+            rank_mark_offset: (
+                player_offset("SongSelect_RegularCrowns_ScoreRank_Offset_X", 1, 0.0),
+                player_offset("SongSelect_RegularCrowns_ScoreRank_Offset_Y", 1, 30.0),
             ),
             song_text_colors,
             title_font,
@@ -1402,6 +1951,12 @@ impl SelectSkin {
                 scroll,
                 center_open: None,
                 box_transition: None,
+                bar_flash: None,
+                score_frame_anime: None,
+                menu_character: crate::MenuCharacterCue::Loop,
+                omit_foreground: false,
+                difficulty_counter: None,
+                selected_course: None,
             },
         );
     }
@@ -1415,6 +1970,9 @@ impl SelectSkin {
         now_ms: f64,
         animation: SelectAnimation,
     ) {
+        let content_opacity = animation
+            .difficulty_counter
+            .map_or(1.0, difficulty_content_opacity);
         let scrolling = animation
             .scroll
             .filter(|transition| transition.progress < 1.0);
@@ -1468,7 +2026,7 @@ impl SelectSkin {
             );
             if scrolling.is_none() {
                 if let Some(panel) = &self.song_panel {
-                    panel.blit(
+                    panel.blit_with_opacity(
                         frame,
                         0,
                         0,
@@ -1478,6 +2036,7 @@ impl SelectSkin {
                         0.0,
                         frame.width as f32,
                         frame.height as f32,
+                        content_opacity,
                     );
                 }
             }
@@ -1490,190 +2049,276 @@ impl SelectSkin {
         let bar_size = self.bar_size;
         let song_count = songs.len() as i64;
 
-        for slot in 0..self.slot_x.len() {
-            let sx = self.slot_x[slot];
-            let sy = match self.slot_y.get(slot) {
-                Some(y) => *y,
-                None => continue,
-            };
-            let (sx, sy) = match scrolling {
-                Some(transition) => {
-                    match animated_slot_position(slot, transition, &self.slot_x, &self.slot_y) {
-                        Some(position) => position,
-                        None => continue,
+        frame.with_opacity(content_opacity, |frame| {
+            for slot in 0..self.slot_x.len() {
+                let sx = self.slot_x[slot];
+                let sy = match self.slot_y.get(slot) {
+                    Some(y) => *y,
+                    None => continue,
+                };
+                let (sx, sy) = match scrolling {
+                    Some(transition) => {
+                        match animated_slot_position(slot, transition, &self.slot_x, &self.slot_y) {
+                            Some(position) => position,
+                            None => continue,
+                        }
                     }
+                    None => (sx, sy),
+                };
+                let offset = slot as i64 - center_slot as i64;
+                if song_count == 0 {
+                    continue;
                 }
-                None => (sx, sy),
-            };
-            let offset = slot as i64 - center_slot as i64;
-            if song_count == 0 {
-                continue;
-            }
-            // OpenTaiko's GetFromFlattenList wraps adjacent bars at both ends.
-            let song_index = (cursor as i64 + offset).rem_euclid(song_count) as usize;
-            let song = &songs[song_index];
-            let special_texture = match song.kind {
-                SongBarKind::Random => self.bar_random.as_ref(),
-                SongBarKind::BackBox => self.bar_back.as_ref(),
-                SongBarKind::Song | SongBarKind::Box => None,
-            };
-            let genre_texture = self
-                .bar_genres
-                .get(song.genre % self.bar_genres.len().max(1));
-            let Some(tex) = special_texture.or(genre_texture) else {
-                continue;
-            };
-            let (native_w, native_h) = special_texture
-                .map(|texture| (texture.width as f32, texture.height as f32))
-                .unwrap_or(bar_size);
-            let w = native_w * gs;
-            let h = native_h * gs;
-            // SongSelect_Bar_X/Y are top-left coordinates in the reference
-            // CActSelect曲リスト, not centre anchors. The settled centre row is
-            // drawn later by draw_center_bar as OpenTaiko's DrawBarCenter
-            // nine-slice, so the carousel pass skips it.
-            let center_row = scrolling.is_none() && slot == center_slot;
-            if center_row {
-                continue;
-            }
-            // ctBoxOpen flies the inner slots toward SongSelect_Bar_Anim_X/Y
-            // while the folder list swaps underneath.
-            let (box_dx, box_dy) = if box_active {
-                self.box_slot_offset(slot, box_value)
-            } else {
-                (0.0, 0.0)
-            };
-            let bar_left = (sx - box_dx) * gs;
-            let bar_top = (sy - box_dy) * gs;
-            if special_texture.is_some() {
-                tex.blit(frame, 0, 0, tex.width, tex.height, bar_left, bar_top, w, h);
-            } else {
-                tex.blit_tinted(
-                    frame,
-                    0,
-                    0,
-                    tex.width,
-                    tex.height,
-                    bar_left,
-                    bar_top,
-                    w,
-                    h,
-                    song.bar_color,
-                );
-            }
-            if special_texture.is_none() {
-                if let Some(overlay) = &self.bar_genre_overlay {
-                    overlay.blit(
+                // OpenTaiko's GetFromFlattenList wraps adjacent bars at both ends.
+                let song_index = (cursor as i64 + offset).rem_euclid(song_count) as usize;
+                let song = &songs[song_index];
+                let special_texture = match song.kind {
+                    SongBarKind::Random => self.bar_random.as_ref(),
+                    SongBarKind::BackBox => self.bar_back.as_ref(),
+                    SongBarKind::Song | SongBarKind::Box => None,
+                };
+                let genre_texture = self
+                    .bar_genres
+                    .get(song.genre % self.bar_genres.len().max(1));
+                let Some(tex) = special_texture.or(genre_texture) else {
+                    continue;
+                };
+                let (native_w, native_h) = special_texture
+                    .map(|texture| (texture.width as f32, texture.height as f32))
+                    .unwrap_or(bar_size);
+                let w = native_w * gs;
+                let h = native_h * gs;
+                // SongSelect_Bar_X/Y are top-left coordinates in the reference
+                // CActSelect曲リスト, not centre anchors. The settled centre row is
+                // drawn later by draw_center_bar as OpenTaiko's DrawBarCenter
+                // nine-slice, so the carousel pass skips it.
+                let center_row = scrolling.is_none() && slot == center_slot;
+                if center_row {
+                    continue;
+                }
+                // ctBoxOpen flies the inner slots toward SongSelect_Bar_Anim_X/Y
+                // while the folder list swaps underneath.
+                let (box_dx, box_dy) = if box_active {
+                    self.box_slot_offset(slot, box_value)
+                } else {
+                    (0.0, 0.0)
+                };
+                let bar_left = (sx - box_dx) * gs;
+                let bar_top = (sy - box_dy) * gs;
+                if special_texture.is_some() {
+                    tex.blit(frame, 0, 0, tex.width, tex.height, bar_left, bar_top, w, h);
+                } else {
+                    tex.blit_tinted(
                         frame,
                         0,
                         0,
-                        overlay.width,
-                        overlay.height,
+                        tex.width,
+                        tex.height,
                         bar_left,
                         bar_top,
                         w,
                         h,
+                        song.bar_color,
                     );
                 }
+                if special_texture.is_none() {
+                    if let Some(overlay) = &self.bar_genre_overlay {
+                        overlay.blit(
+                            frame,
+                            0,
+                            0,
+                            overlay.width,
+                            overlay.height,
+                            bar_left,
+                            bar_top,
+                            w,
+                            h,
+                        );
+                    }
+                }
+                // displayRegularCrowns rides every unselected song bar at 0.8
+                // scale (L2803); folders and the random bar never carry marks.
+                if song.kind == SongBarKind::Song {
+                    self.draw_regular_crowns(
+                        frame,
+                        gs,
+                        song,
+                        sx - box_dx + self.regular_crowns_offset.0,
+                        sy - box_dy + self.regular_crowns_offset.1,
+                        0.8,
+                    );
+                }
+                // OpenTaiko draws side titles in the carousel pass; the settled
+                // center title/subtitle are drawn after its difficulty cards.
+                if scrolling.is_some() || slot != center_slot {
+                    self.draw_bar_title(frame, gs, song, bar_left, bar_top, 1.0);
+                }
             }
-            // OpenTaiko draws side titles in the carousel pass; the settled
-            // center title/subtitle are drawn after its difficulty cards.
-            if scrolling.is_some() || slot != center_slot {
-                self.draw_bar_title(frame, gs, song, bar_left, bar_top, 1.0);
-            }
-        }
+        });
 
         // OpenTaiko hides the selected-bar frame during movement unless the
-        // skin opts out of that fade. Bar_Select.png is drawn above the rows.
-        if scrolling.is_none() || self.select_skip_fade {
+        // skin opts out of that fade. Bar_Select.png is drawn above the rows;
+        // during ctBarFlash the upper half fades out while the lower half
+        // blinks over the same rect (the two halves are alternates).
+        if !songs.is_empty() && (scrolling.is_none() || self.select_skip_fade) {
             if let Some(select) = &self.bar_select {
                 let (dw, dh) = self
                     .select_size
                     .unwrap_or((select.width as f32, select.height as f32 / 2.0));
-                let opacity = if self.select_skip_fade {
-                    1.0
-                } else {
-                    center_progress
+                let top_opacity = match animation.bar_flash {
+                    Some(flash) => BarFlash::frame_alphas(flash.counter).0,
+                    None if animation.difficulty_counter.is_some() => 0.0,
+                    None => {
+                        if self.select_skip_fade {
+                            1.0
+                        } else {
+                            center_progress
+                        }
+                    }
                 };
-                let tint = ((opacity.clamp(0.0, 1.0) * 255.0).round() as u32) << 24 | 0x00FF_FFFF;
-                select.blit_tinted(
-                    frame,
-                    0,
-                    0,
-                    select.width,
-                    (select.height / 2).max(1),
-                    self.select_pos.0 * gs,
-                    self.select_pos.1 * gs,
-                    dw * gs,
-                    dh * gs,
-                    tint,
-                );
-            }
-        }
-
-        // Settled centre bar: OpenTaiko's DrawBarCenter nine-slice, drawn
-        // after Bar_Select and before the difficulty cards.
-        if scrolling.is_none() {
-            if let (Some(song), Some(&x), Some(&y)) = (
-                songs.get(cursor),
-                self.slot_x.get(center_slot),
-                self.slot_y.get(center_slot),
-            ) {
-                self.draw_center_bar(
-                    frame,
-                    gs,
-                    song,
-                    x,
-                    y,
-                    center_move.0,
-                    center_move.1,
-                    center_open_anime,
-                );
-            }
-        }
-
-        if scrolling.is_none() {
-            if let Some(song) = songs.get(cursor) {
-                if song.kind == SongBarKind::Song {
-                    let show_cards = center_open
-                        .is_none_or(|open| open.counter >= 100 || self.shorten_frame_fade);
-                    if show_cards {
-                        let opacity = if self.shorten_frame_fade {
-                            1.0
-                        } else {
-                            center_progress
-                        };
-                        self.draw_difficulty_cards(frame, gs, song, opacity);
-                    }
-                    self.draw_song_info(frame, gs, song);
+                if animation.bar_flash.is_some() {
+                    // The flash halves fade through the renderer's real
+                    // opacity channel (the tint path ignores tint alpha).
+                    select.blit_tinted_with_opacity(
+                        frame,
+                        0,
+                        0,
+                        select.width,
+                        (select.height / 2).max(1),
+                        self.select_pos.0 * gs,
+                        self.select_pos.1 * gs,
+                        dw * gs,
+                        dh * gs,
+                        top_opacity.clamp(0.0, 1.0),
+                        0x00FF_FFFF,
+                    );
+                } else {
+                    select.blit_tinted_with_opacity(
+                        frame,
+                        0,
+                        0,
+                        select.width,
+                        (select.height / 2).max(1),
+                        self.select_pos.0 * gs,
+                        self.select_pos.1 * gs,
+                        dw * gs,
+                        dh * gs,
+                        top_opacity.clamp(0.0, 1.0),
+                        0x00FF_FFFF,
+                    );
                 }
-                if let (Some(&x), Some(&y)) =
-                    (self.slot_x.get(center_slot), self.slot_y.get(center_slot))
-                {
-                    let ratio = match song.kind {
-                        SongBarKind::Box => 1.0,
-                        SongBarKind::BackBox => 0.0,
-                        SongBarKind::Song | SongBarKind::Random => 1.0 / 1.1,
-                    };
-                    let title_x = (x + center_move.0 * ratio) * gs;
-                    let title_y = (y - center_move.1 * ratio) * gs;
-                    let title_opacity = if box_active {
-                        selected_title_alpha / 255.0
-                    } else {
-                        1.0
-                    };
-                    self.draw_bar_title(frame, gs, song, title_x, title_y, title_opacity);
+                if let Some(flash) = animation.bar_flash {
+                    let bottom_opacity = BarFlash::frame_alphas(flash.counter).1;
+                    if bottom_opacity > 0.0 {
+                        select.blit_tinted_with_opacity(
+                            frame,
+                            0,
+                            (select.height / 2).max(1),
+                            select.width,
+                            (select.height / 2).max(1),
+                            self.select_pos.0 * gs,
+                            self.select_pos.1 * gs,
+                            dw * gs,
+                            dh * gs,
+                            bottom_opacity,
+                            0x00FF_FFFF,
+                        );
+                    }
+                }
+            }
+        }
+
+        frame.with_opacity(content_opacity, |frame| {
+            // Settled centre bar: OpenTaiko's DrawBarCenter nine-slice, drawn
+            // after Bar_Select and before the difficulty cards.
+            if scrolling.is_none() {
+                if let (Some(song), Some(&x), Some(&y)) = (
+                    songs.get(cursor),
+                    self.slot_x.get(center_slot),
+                    self.slot_y.get(center_slot),
+                ) {
+                    self.draw_center_bar(
+                        frame,
+                        gs,
+                        song,
+                        x,
+                        y,
+                        center_move.0,
+                        center_move.1,
+                        center_open_anime,
+                    );
+                    // The selected bar's marks follow the settle counter: scale
+                    // 0.8 + BarAnimeCount / 620 and the /1.1 damped centre move
+                    // (CActSelect曲リスト L1455-1458).
                     if song.kind == SongBarKind::Song {
-                        let subtitle_opacity = if self.shorten_frame_fade {
-                            1.0
-                        } else {
-                            center_progress
-                        };
-                        self.draw_bar_subtitle(frame, gs, song, title_x, title_y, subtitle_opacity);
+                        self.draw_regular_crowns(
+                            frame,
+                            gs,
+                            song,
+                            x + self.regular_crowns_offset.0 - center_move.0 / 1.1,
+                            y + self.regular_crowns_offset.1 - center_move.1 / 1.1,
+                            center_crown_scale(center_progress),
+                        );
                     }
                 }
             }
-        }
+
+            if scrolling.is_none() {
+                if let Some(song) = songs.get(cursor) {
+                    if song.kind == SongBarKind::Song {
+                        let show_cards = center_open
+                            .is_none_or(|open| open.counter >= 100 || self.shorten_frame_fade);
+                        if show_cards {
+                            let opacity = if self.shorten_frame_fade {
+                                1.0
+                            } else {
+                                center_progress
+                            };
+                            self.draw_difficulty_cards(
+                                frame,
+                                gs,
+                                song,
+                                opacity,
+                                animation.score_frame_anime,
+                            );
+                        }
+                        self.draw_song_info(frame, gs, song);
+                    }
+                    if let (Some(&x), Some(&y)) =
+                        (self.slot_x.get(center_slot), self.slot_y.get(center_slot))
+                    {
+                        let ratio = match song.kind {
+                            SongBarKind::Box => 1.0,
+                            SongBarKind::BackBox => 0.0,
+                            SongBarKind::Song | SongBarKind::Random => 1.0 / 1.1,
+                        };
+                        let title_x = (x + center_move.0 * ratio) * gs;
+                        let title_y = (y - center_move.1 * ratio) * gs;
+                        let title_opacity = if box_active {
+                            selected_title_alpha / 255.0
+                        } else {
+                            1.0
+                        };
+                        self.draw_bar_title(frame, gs, song, title_x, title_y, title_opacity);
+                        if song.kind == SongBarKind::Song {
+                            let subtitle_opacity = if self.shorten_frame_fade {
+                                1.0
+                            } else {
+                                center_progress
+                            };
+                            self.draw_bar_subtitle(
+                                frame,
+                                gs,
+                                song,
+                                title_x,
+                                title_y,
+                                subtitle_opacity,
+                            );
+                        }
+                    }
+                }
+            }
+        });
         if let Some(header) = &self.header {
             header.blit(
                 frame,
@@ -1695,10 +2340,54 @@ impl SelectSkin {
                         .or_else(|| Some((nearest_score_course(song), 0)))
                 })
         });
-        self.selection_hud.draw(frame, gs, 1, selected_score);
-        if let Some(nameplate) = self.nameplate_skin.as_mut() {
-            nameplate.draw(frame, gs, 54.0, 922.0, self.title_font.as_mut());
+        if self.menu_character.is_some() {
+            self.menu_epoch_ms.get_or_insert(now_ms);
         }
+        if animation.omit_foreground {
+            return;
+        }
+        self.draw_foreground(
+            frame,
+            gs,
+            now_ms,
+            animation.menu_character,
+            animation.selected_course.unwrap_or(1),
+            selected_score,
+        );
+    }
+
+    pub fn legacy_foreground_on_top(&self) -> bool {
+        self.menu_character.is_some()
+    }
+
+    /// v0.5.2.1 draws Donchan and the pad display after the difficulty actor.
+    pub fn draw_foreground(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        now_ms: f64,
+        cue: crate::MenuCharacterCue,
+        course: usize,
+        selected_score: Option<(usize, i32)>,
+    ) {
+        if let Some(character) = &self.menu_character {
+            let epoch = *self.menu_epoch_ms.get_or_insert(now_ms);
+            character.draw(frame, gs, (now_ms - epoch).max(0.0), cue);
+        }
+        self.selection_hud.draw(frame, gs, course, selected_score);
+        if let Some(nameplate) = self.nameplate_skin.as_mut() {
+            nameplate.draw(
+                frame,
+                gs,
+                self.nameplate_position.0,
+                self.nameplate_position.1,
+                self.title_font.as_mut(),
+            );
+        }
+    }
+
+    pub fn menu_character_epoch_ms(&self) -> Option<f64> {
+        self.menu_epoch_ms
     }
 
     fn draw_bar_title(
@@ -1933,27 +2622,45 @@ impl SelectSkin {
         }
     }
 
-    fn draw_difficulty_cards(&self, frame: &mut Frame, gs: f32, song: &SongBar, opacity: f32) {
+    /// `CActSelect曲リスト` score cards. Regular cards fade with BarAnimeCount;
+    /// the switching-Ura card (Edit slot while Omote exists) instead follows
+    /// the ctScoreFrameAnime breathing loop (L1575-1590).
+    fn draw_difficulty_cards(
+        &self,
+        frame: &mut Frame,
+        gs: f32,
+        song: &SongBar,
+        opacity: f32,
+        score_frame_anime: Option<u16>,
+    ) {
         let (Some(frame_score), Some(level_number)) = (&self.frame_score, &self.level_number)
         else {
             return;
         };
-        let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        if alpha == 0 {
-            return;
-        }
-        let tint = (alpha << 24) | 0x00FF_FFFF;
         let cell_width = (frame_score.width / 5).max(1);
         for (course, level) in song.levels.iter().enumerate() {
             if *level < 0 {
                 continue;
             }
+            // OpenTaiko keeps the Ura card at the Oni slot while Omote exists
+            // and drives its opacity from ctScoreFrameAnime instead.
+            let switching_ura = course == 4 && song.levels[3] >= 0;
+            let alpha = if switching_ura {
+                score_frame_anime.map_or(0.0, score_frame_breathing)
+            } else {
+                opacity
+            };
+            let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+            if alpha == 0 {
+                continue;
+            }
+            let tint = (alpha << 24) | 0x00FF_FFFF;
             let displaying = course.min(3);
             let Some(&x) = self.frame_score_x.get(displaying) else {
                 continue;
             };
             let y = self.frame_score_y.get(displaying).copied().unwrap_or(342.0);
-            frame_score.blit_tinted(
+            frame_score.blit_tinted_with_opacity(
                 frame,
                 course * cell_width,
                 0,
@@ -1963,7 +2670,8 @@ impl SelectSkin {
                 y * gs,
                 cell_width as f32 * gs,
                 frame_score.height as f32 * gs,
-                tint,
+                alpha as f32 / 255.0,
+                0x00FF_FFFF,
             );
             let level_x = self
                 .level_number_x
@@ -2137,6 +2845,62 @@ impl SelectSkin {
                     }
                 }
             }
+        }
+    }
+
+    /// `CActSelect曲リスト.displayRegularCrowns` (L2849-2913): the song's best
+    /// crown and score rank marks, centre-anchored at the skin-space position
+    /// `x, y` (the bar position plus `SongSelect_RegularCrowns_Offset`).
+    fn draw_regular_crowns(
+        &self,
+        frame: &mut Frame,
+        gs: f32,
+        song: &SongBar,
+        x: f32,
+        y: f32,
+        scale: f32,
+    ) {
+        let (Some(crown), Some(rank)) = (&self.song_select_crown, &self.song_select_score_rank)
+        else {
+            return;
+        };
+        // The crown mark rides `ScoreRank_Offset[0]`, the rank mark
+        // `ScoreRank_Offset[1]` (L2874, L2881), both centre-based.
+        if let Some(best) = best_table_course(&song.clears) {
+            let cell = crown_cell(song.clears[best]);
+            let cell_width = crown.width as f32 / 4.0;
+            let (sx, sw) = cell_span(cell as f32 * cell_width, cell_width, crown.width);
+            let dw = cell_width * scale * gs;
+            let dh = crown.height as f32 * scale * gs;
+            crown.blit(
+                frame,
+                sx,
+                0,
+                sw,
+                crown.height,
+                (x + self.crown_mark_offset.0) * gs - dw / 2.0,
+                (y + self.crown_mark_offset.1) * gs - dh / 2.0,
+                dw,
+                dh,
+            );
+        }
+        if let Some(best) = best_table_course(&song.ranks) {
+            let cell = score_rank_cell(song.ranks[best]);
+            let cell_height = rank.height as f32 / 7.0;
+            let (sy, sh) = cell_span(cell as f32 * cell_height, cell_height, rank.height);
+            let dw = rank.width as f32 * scale * gs;
+            let dh = cell_height * scale * gs;
+            rank.blit(
+                frame,
+                0,
+                sy,
+                rank.width,
+                sh,
+                (x + self.rank_mark_offset.0) * gs - dw / 2.0,
+                (y + self.rank_mark_offset.1) * gs - dh / 2.0,
+                dw,
+                dh,
+            );
         }
     }
 

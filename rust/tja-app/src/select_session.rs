@@ -7,6 +7,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tja_library::score_store::{HudCounts, ScoreStore};
+use tja_skin::select::BarFlash;
 use tja_skin::{
     genre_index, BoxMotion, BoxTransition, SelectAnimation, SelectSkin, SelectionHudStats, SongBar,
     SongBarKind, SongBarOpen, SongScroll, CUSTOM_CHARTS_BACKGROUND_COLOR,
@@ -15,6 +16,51 @@ use tja_skin::{
 
 /// Shared save-file store handle (JNI owns the authoritative copy).
 pub type SharedScoreStore = std::sync::Arc<std::sync::Mutex<ScoreStore>>;
+pub type SharedSelectSession = std::sync::Arc<std::sync::Mutex<SelectSession>>;
+
+/// A retired Activity must not render or destroy a newer selection session.
+#[cfg(any(target_os = "android", test))]
+pub(crate) struct SelectSessionSlot {
+    generation: i64,
+    session: Option<SharedSelectSession>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl SelectSessionSlot {
+    pub const fn new() -> Self {
+        Self {
+            generation: 0,
+            session: None,
+        }
+    }
+
+    pub fn install(&mut self, session: SelectSession) -> i64 {
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .expect("select handle exhausted");
+        self.session = Some(std::sync::Arc::new(std::sync::Mutex::new(session)));
+        self.generation
+    }
+
+    pub fn current(&self) -> Option<SharedSelectSession> {
+        self.session.clone()
+    }
+
+    pub fn get(&self, handle: i64) -> Option<SharedSelectSession> {
+        if handle != self.generation || handle == 0 {
+            return None;
+        }
+        self.session.clone()
+    }
+
+    pub fn retire(&mut self, handle: i64) -> Option<SharedSelectSession> {
+        if handle != self.generation || handle == 0 {
+            return None;
+        }
+        self.session.take()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SelectEntry {
@@ -73,6 +119,8 @@ pub struct SelectSession {
     scroll_animation: Option<ScrollAnimation>,
     center_open_animation: Option<CenterOpenAnimation>,
     box_animation: Option<BoxAnimation>,
+    bar_flash: Option<BarFlashAnimation>,
+    score_frame_anime: Option<ScoreFrameAnimation>,
     random_choice: Cell<Option<usize>>,
     save: Option<SharedScoreStore>,
     hud_counts: HudCounts,
@@ -94,6 +142,19 @@ struct BoxAnimation {
 
 struct ScrollAnimation {
     direction: i32,
+    started_at_ms: Option<f64>,
+    last_frame_ms: f64,
+}
+
+/// OpenTaiko's `ctBarFlash` (`Start(0, 2700, 1)` on decide/folder open/close).
+struct BarFlashAnimation {
+    started_at_ms: Option<f64>,
+    last_frame_ms: f64,
+}
+
+/// OpenTaiko's `ctScoreFrameAnime` (`Start(0, 6000, 1)`, TickLoop only once
+/// the centre bar settles — `BarAnimeCount == 1.0`).
+struct ScoreFrameAnimation {
     started_at_ms: Option<f64>,
     last_frame_ms: f64,
 }
@@ -159,6 +220,8 @@ impl SelectSession {
             scroll_animation: None,
             center_open_animation: Some(CenterOpenAnimation::pending()),
             box_animation: None,
+            bar_flash: None,
+            score_frame_anime: None,
             random_choice: Cell::new(None),
             save: None,
             hud_counts: HudCounts::default(),
@@ -190,11 +253,36 @@ impl SelectSession {
         }
         if self.cursor != previous {
             self.center_open_animation = Some(CenterOpenAnimation::pending());
+            // t次に移動/t前に移動 restart ctScoreFrameAnime; its TickLoop only
+            // runs again once the centre bar settles.
+            self.score_frame_anime = Some(ScoreFrameAnimation {
+                started_at_ms: None,
+                last_frame_ms: f64::NEG_INFINITY,
+            });
         }
     }
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn menu_character_epoch_ms(&self) -> Option<f64> {
+        self.skin.menu_character_epoch_ms()
+    }
+
+    /// Preserve ctBarFlash's song-decide epoch through asynchronous setup.
+    pub fn begin_difficulty(&mut self, now_ms: f64) {
+        self.bar_flash = Some(BarFlashAnimation {
+            started_at_ms: Some(now_ms),
+            last_frame_ms: now_ms,
+        });
+    }
+
+    pub fn resolution(&self) -> (usize, usize) {
+        (
+            self.skin.resolution.0 as usize,
+            self.skin.resolution.1 as usize,
+        )
     }
 
     /// Kind of the carousel node at `cursor` (tests and debug tooling).
@@ -205,10 +293,12 @@ impl SelectSession {
             .unwrap_or(tja_skin::SongBarKind::Song)
     }
 
-    /// Attach the persistent save file; the HUD immediately reflects it.
+    /// Attach the persistent save file; the HUD (including the bar crown and
+    /// score rank marks) immediately reflects it.
     pub fn attach_save(&mut self, store: SharedScoreStore) {
         self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
         self.save = Some(store);
+        self.rebuild_visible_items();
     }
 
     /// Debug visibility: cached vs live store HUD state.
@@ -227,10 +317,13 @@ impl SelectSession {
         }
     }
 
-    /// Re-read HUD aggregates after a recorded result.
+    /// Re-read HUD aggregates after a recorded result. The bar crown/score
+    /// rank marks read the same save file, so the song list rebuilds with
+    /// them (OpenTaiko refills stバー情報 from `tGetSongSelectTableEntry`).
     pub fn refresh_hud_counts(&mut self) {
         if let Some(store) = &self.save {
             self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
+            self.rebuild_visible_items();
         }
     }
 
@@ -253,12 +346,18 @@ impl SelectSession {
             return None;
         }
         match self.nodes.get(self.cursor).cloned()? {
-            SelectNode::Song(index) => self.entries.get(index).map(|entry| entry.path.clone()),
-            SelectNode::Random(candidates) => self
-                .random_choice_index(&candidates)
-                .and_then(|index| self.entries.get(index).map(|entry| entry.path.clone())),
+            SelectNode::Song(index) => {
+                self.start_bar_flash();
+                self.entries.get(index).map(|entry| entry.path.clone())
+            }
+            SelectNode::Random(candidates) => {
+                self.start_bar_flash();
+                self.random_choice_index(&candidates)
+                    .and_then(|index| self.entries.get(index).map(|entry| entry.path.clone()))
+            }
             SelectNode::Box(index) => {
                 let folder = self.folders.get(index)?.path.clone();
+                self.start_bar_flash();
                 self.box_animation = Some(BoxAnimation {
                     started_at_ms: None,
                     last_frame_ms: f64::NEG_INFINITY,
@@ -269,6 +368,7 @@ impl SelectSession {
                 None
             }
             SelectNode::BackBox => {
+                self.start_bar_flash();
                 self.box_animation = Some(BoxAnimation {
                     started_at_ms: None,
                     last_frame_ms: f64::NEG_INFINITY,
@@ -279,6 +379,15 @@ impl SelectSession {
                 None
             }
         }
+    }
+
+    /// `CStageSongSelect` starts `ctBarFlash` on every song decide and folder
+    /// open/close (`Start(0, 2700, SongSelect_Box_Opening_Interval)`).
+    fn start_bar_flash(&mut self) {
+        self.bar_flash = Some(BarFlashAnimation {
+            started_at_ms: None,
+            last_frame_ms: f64::NEG_INFINITY,
+        });
     }
 
     fn run_box_action(&mut self, action: BoxAction) {
@@ -294,6 +403,8 @@ impl SelectSession {
                 self.cursor = 0;
                 self.scroll_animation = None;
                 self.center_open_animation = Some(CenterOpenAnimation::pending());
+                // tUpdateCurSong stops ctScoreFrameAnime on the folder swap.
+                self.score_frame_anime = None;
                 self.random_choice.set(None);
                 self.rebuild_visible_items();
             }
@@ -305,6 +416,7 @@ impl SelectSession {
                     self.cursor = previous.cursor.min(self.nodes.len().saturating_sub(1));
                     self.scroll_animation = None;
                     self.center_open_animation = Some(CenterOpenAnimation::pending());
+                    self.score_frame_anime = None;
                     self.random_choice.set(None);
                 }
             }
@@ -321,13 +433,9 @@ impl SelectSession {
             } else {
                 animation.started_at_ms.unwrap_or(0.0)
             };
-            let previous_ms = animation.last_frame_ms;
             animation.last_frame_ms = now_ms;
             let started = *animation.started_at_ms.get_or_insert(now_ms);
-            let elapsed_ms = (now_ms - started.max(previous_ms)).max(0.0);
-            let interval = BoxTransition::tick_interval_ms(animation.value);
-            animation.value =
-                (animation.value + elapsed_ms / interval).min(BoxTransition::END_VALUE);
+            animation.value = BoxTransition::value_at(now_ms - started);
         }
         if self.box_animation.as_ref()?.value >= BoxTransition::SWAP_VALUE {
             let animation = self.box_animation.as_mut().unwrap();
@@ -438,6 +546,22 @@ impl SelectSession {
         let item_count = visible.len();
         self.nodes = visible.iter().map(|item| item.1.clone()).collect();
         self.songs = visible.into_iter().map(|item| item.2).collect();
+        // Stamp OpenTaiko's `tGetSongSelectTableEntry` result onto every song
+        // bar so the crown/score-rank marks come from the save file.
+        if let Some(store) = self.save.as_ref() {
+            let store = store.lock().unwrap_or_else(|e| e.into_inner());
+            for (node, song) in self.nodes.iter().zip(self.songs.iter_mut()) {
+                let SelectNode::Song(index) = node else {
+                    continue;
+                };
+                let Some(entry) = self.entries.get(*index) else {
+                    continue;
+                };
+                let (clears, ranks) = song_table_state(&store, &entry.path);
+                song.clears = clears;
+                song.ranks = ranks;
+            }
+        }
         if self.current_folder.is_some() {
             let back_count = item_count / 7 + 1;
             for page in 0..back_count {
@@ -473,13 +597,80 @@ impl SelectSession {
     }
 
     pub fn render(&mut self, pixels: &mut [u32], width: usize, height: usize, now_ms: f64) {
+        self.render_impl(pixels, width, height, now_ms, None);
+    }
+
+    /// Continue the very same song-select stage behind difficulty selection.
+    /// The background/menu epochs stay absolute; only ctDifficultyIn is relative.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_difficulty_underlay(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        height: usize,
+        now_ms: f64,
+        counter: f64,
+        cue: tja_skin::MenuCharacterCue,
+        course: usize,
+    ) {
+        self.render_impl(pixels, width, height, now_ms, Some((counter, cue, course)));
+    }
+
+    /// Legacy stage foreground runs after the difficulty actor, using the
+    /// same retained character textures and absolute loop epoch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_difficulty_foreground(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        height: usize,
+        now_ms: f64,
+        cue: tja_skin::MenuCharacterCue,
+        course: usize,
+    ) {
+        if !self.skin.legacy_foreground_on_top() {
+            return;
+        }
+        let gs =
+            (width as f32 / self.skin.resolution.0).min(height as f32 / self.skin.resolution.1);
+        let selected_score = self.selected_high_score().or(Some((course, 0)));
+        self.skin.draw_foreground(
+            &mut tja_render::Frame::new(pixels, width, height),
+            gs,
+            now_ms,
+            cue,
+            course,
+            selected_score,
+        );
+    }
+
+    fn render_impl(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        height: usize,
+        now_ms: f64,
+        difficulty: Option<(f64, tja_skin::MenuCharacterCue, usize)>,
+    ) {
         // Aspect-fit the 1920x1080 skin space into the buffer.
-        let gs = (width as f32 / 1920.0).min(height as f32 / 1080.0);
+        let gs =
+            (width as f32 / self.skin.resolution.0).min(height as f32 / self.skin.resolution.1);
         let mut frame = tja_render::Frame::new(pixels, width, height);
         frame.fill(0xFF10_1010);
         let scroll = self.scroll_animation_progress(now_ms);
         let center_open = self.center_open_progress(now_ms);
         let box_transition = self.box_animation_progress(now_ms);
+        let bar_flash = self.bar_flash_progress(now_ms);
+        let score_frame_anime = self.score_frame_progress(now_ms);
+        let menu_character = self
+            .bar_flash
+            .as_ref()
+            .and_then(|flash| flash.started_at_ms)
+            .map_or(tja_skin::MenuCharacterCue::Loop, |start| {
+                tja_skin::MenuCharacterCue::Select {
+                    elapsed_ms: (now_ms - start).max(0.0),
+                }
+            });
         self.skin.set_hud_stats(SelectionHudStats {
             score_rank_counts: self.hud_counts.score_rank_counts,
             crown_counts: self.hud_counts.crown_counts,
@@ -494,9 +685,15 @@ impl SelectSession {
             self.cursor,
             now_ms,
             SelectAnimation {
+                omit_foreground: difficulty.is_some() && self.skin.legacy_foreground_on_top(),
+                difficulty_counter: difficulty.map(|state| state.0),
+                selected_course: difficulty.map(|state| state.2),
+                menu_character: difficulty.map_or(menu_character, |state| state.1),
                 scroll,
                 center_open,
                 box_transition,
+                bar_flash,
+                score_frame_anime,
             },
         );
     }
@@ -540,6 +737,44 @@ impl SelectSession {
         }
         Some(SongBarOpen { counter })
     }
+
+    /// Advance `ctBarFlash` (0..2700, 1ms per tick); `None` once it ends, like
+    /// the C# counter's `IsEnded`.
+    fn bar_flash_progress(&mut self, now_ms: f64) -> Option<BarFlash> {
+        let animation = self.bar_flash.as_mut()?;
+        let now_ms = if now_ms.is_finite() {
+            now_ms.max(animation.last_frame_ms)
+        } else {
+            animation.started_at_ms.unwrap_or(0.0)
+        };
+        animation.last_frame_ms = now_ms;
+        let started_at_ms = *animation.started_at_ms.get_or_insert(now_ms);
+        let counter = ((now_ms - started_at_ms).max(0.0)).floor().min(2700.0) as u16;
+        if counter >= BarFlash::END_VALUE {
+            self.bar_flash = None;
+            return None;
+        }
+        Some(BarFlash { counter })
+    }
+
+    /// Advance `ctScoreFrameAnime` (0..6000 TickLoop). The C# draw loop only
+    /// ticks it while `BarAnimeCount == 1.0`, so the loop freezes whenever the
+    /// centre bar is still settling.
+    fn score_frame_progress(&mut self, now_ms: f64) -> Option<u16> {
+        if self.center_open_animation.is_some() {
+            return None;
+        }
+        let animation = self.score_frame_anime.as_mut()?;
+        let now_ms = if now_ms.is_finite() {
+            now_ms.max(animation.last_frame_ms)
+        } else {
+            animation.started_at_ms.unwrap_or(0.0)
+        };
+        animation.last_frame_ms = now_ms;
+        let started_at_ms = *animation.started_at_ms.get_or_insert(now_ms);
+        let elapsed_ms = (now_ms - started_at_ms).max(0.0);
+        Some((elapsed_ms.floor() as i64).rem_euclid(6000) as u16)
+    }
 }
 
 fn nearest_box_index(mut directory: &Path, folders: &HashMap<PathBuf, usize>) -> Option<usize> {
@@ -567,7 +802,26 @@ fn song_bar(entry: &SelectEntry, background_type: usize, text_colors: (u32, u32)
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
         bar_color: CUSTOM_CHARTS_BAR_COLOR,
         text_colors,
+        clears: [0; 5],
+        ranks: [0; 5],
     }
+}
+
+/// OpenTaiko `CSongSelectTableEntry` for one chart path: per-course best
+/// clear and rank in table form (SaveFile.cs L362-363 store `EClearStatus + 1`
+/// and `ScoreRank + 1`; 0 = no record on that course).
+fn song_table_state(store: &ScoreStore, path: &str) -> ([i32; 5], [i32; 5]) {
+    let mut clears = [0i32; 5];
+    let mut ranks = [0i32; 5];
+    if let Some(slots) = store.songs.get(path) {
+        for (course, best) in slots.iter().enumerate() {
+            if let Some(best) = best {
+                clears[course] = best.clear + 1;
+                ranks[course] = best.rank + 1;
+            }
+        }
+    }
+    (clears, ranks)
 }
 
 fn box_bar(
@@ -590,6 +844,8 @@ fn box_bar(
         background_color: folder.background_color,
         bar_color: folder.bar_color,
         text_colors,
+        clears: [0; 5],
+        ranks: [0; 5],
     }
 }
 
@@ -609,6 +865,8 @@ fn back_box_bar() -> SongBar {
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
         bar_color: CUSTOM_CHARTS_BAR_COLOR,
         text_colors: (0xFFFF_FFFF, 0xFF00_0000),
+        clears: [0; 5],
+        ranks: [0; 5],
     }
 }
 
@@ -628,15 +886,33 @@ fn random_bar() -> SongBar {
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
         bar_color: CUSTOM_CHARTS_BAR_COLOR,
         text_colors: (0xFFFF_FFFF, 0xFF00_0000),
+        clears: [0; 5],
+        ranks: [0; 5],
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn menu_raster_resolution_is_the_authored_skin_canvas_not_a_fixed_1080p_value() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let legacy = SelectSession::new(
+            &root.join("../../app/src/main/assets/skins/jpn-nijiiro"),
+            Vec::new(),
+        );
+        assert_eq!(legacy.resolution(), (1280, 720));
+        let simple = SelectSession::new(
+            &root.join("../../app/src/main/assets/open-taiko"),
+            Vec::new(),
+        );
+        assert_eq!(simple.resolution(), (1920, 1080));
+    }
     use super::{
-        format_scan_issue_summary, SelectEntry, SelectSession, CUSTOM_CHARTS_BACKGROUND_TYPE,
+        format_scan_issue_summary, song_table_state, SelectEntry, SelectSession, SelectSessionSlot,
+        SharedScoreStore, CUSTOM_CHARTS_BACKGROUND_TYPE,
     };
     use std::path::Path;
+    use tja_library::score_store::ScoreStore;
     use tja_skin::{BoxTransition, SongBarKind};
 
     fn entry(chart: &str, audio: &str) -> SelectEntry {
@@ -930,6 +1206,178 @@ mod tests {
     }
 
     #[test]
+    fn decide_starts_and_completes_ctbarflash() {
+        let mut session = SelectSession::new(
+            Path::new("__missing_select_skin__"),
+            vec![entry("first", "first")],
+        );
+        assert_eq!(
+            session.bar_flash_progress(1_000.0),
+            None,
+            "idle before decide"
+        );
+        assert_eq!(session.decide().as_deref(), Some("/songs/first.tja"));
+        assert_eq!(
+            session.bar_flash_progress(1_000.0),
+            Some(tja_skin::select::BarFlash { counter: 0 }),
+            "the first frame only starts the counter"
+        );
+        assert_eq!(
+            session
+                .bar_flash_progress(1_100.0)
+                .map(|flash| flash.counter),
+            Some(100)
+        );
+        assert_eq!(
+            session
+                .bar_flash_progress(1_050.0)
+                .map(|flash| flash.counter),
+            Some(100),
+            "backward frame times cannot rewind the flash"
+        );
+        assert_eq!(
+            session.bar_flash_progress(3_700.0),
+            None,
+            "IsEnded at 2700 returns to the plain frame"
+        );
+
+        session.move_cursor(1);
+        assert_eq!(
+            session.bar_flash_progress(4_000.0),
+            None,
+            "cursor moves do not restart the flash"
+        );
+    }
+
+    #[test]
+    fn box_decide_flashes_the_selection_frame_too() {
+        let outer = std::path::PathBuf::from("/songs/box");
+        let folders = vec![tja_library::BoxRecord {
+            path: outer.clone(),
+            title: "Folder".into(),
+            genre: "Anime".into(),
+            background_type: None,
+            background_color: 0xFFFF_FFFF,
+            bar_color: 0xFFFF_FFFF,
+        }];
+        let mut session = SelectSession::new_with_boxes(
+            Path::new("__missing_select_skin__"),
+            vec![entry_at(
+                "/songs/box/inside.tja",
+                "Inside",
+                "/songs/box/inside.wav",
+            )],
+            folders,
+        );
+        while session.songs[session.cursor()].kind != SongBarKind::Box {
+            session.move_cursor(1);
+            finish_scroll(&mut session, 0.0);
+        }
+        assert_eq!(session.decide(), None);
+        assert_eq!(
+            session.bar_flash_progress(1_000.0),
+            Some(tja_skin::select::BarFlash { counter: 0 }),
+            "folder open starts ctBarFlash"
+        );
+    }
+
+    #[test]
+    fn song_bars_carry_the_save_file_crown_and_rank_table() {
+        use std::sync::{Arc, Mutex};
+        let store: SharedScoreStore = Arc::new(Mutex::new(ScoreStore::default()));
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_result("/songs/first.tja", 3, 10, 1_000_000, 999, 0, 0, true, false);
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_result("/songs/second.tja", 0, 3, 400_000, 30, 0, 5, true, false);
+
+        let mut session = SelectSession::new(
+            Path::new("__missing_select_skin__"),
+            vec![entry("first", "first"), entry("second", "second")],
+        );
+        assert_eq!(session.songs[0].clears, [0; 5], "no save attached yet");
+        session.attach_save(Arc::clone(&store));
+        // SaveFile.cs L362-363: table value = EClearStatus + 1 / rank + 1.
+        assert_eq!(session.songs[0].clears, [0, 0, 0, 4, 0], "all perfect");
+        assert_eq!(session.songs[0].ranks, [0, 0, 0, 7, 0], "1M rank tier");
+        assert_eq!(
+            session.songs[1].clears,
+            [2, 0, 0, 0, 0],
+            "cleared with misses"
+        );
+        assert_eq!(session.songs[1].ranks, [0, 0, 0, 0, 0], "below 500k");
+
+        // A result recorded after attaching refreshes the bar marks too.
+        store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_result("/songs/second.tja", 0, 3, 700_000, 80, 0, 0, true, false);
+        session.refresh_hud_counts();
+        assert_eq!(
+            session.songs[1].clears,
+            [4, 0, 0, 0, 0],
+            "all perfect on refresh"
+        );
+        assert_eq!(
+            session.songs[1].ranks,
+            [3, 0, 0, 0, 0],
+            "700k tier on refresh"
+        );
+    }
+
+    #[test]
+    fn song_table_state_maps_the_store_records_to_table_values() {
+        let mut store = ScoreStore::default();
+        store.record_result("/a.tja", 2, 5, 800_000, 50, 0, 0, true, false);
+        store.record_result("/missing-path.tja", 1, 5, 600_000, 20, 5, 0, true, false);
+        let (clears, ranks) = song_table_state(&store, "/a.tja");
+        assert_eq!(clears, [0, 0, 4, 0, 0], "no-miss clear records all perfect");
+        assert_eq!(ranks, [0, 0, 4, 0, 0], "800k is the 4th tier");
+        assert_eq!(song_table_state(&store, "/none.tja"), ([0; 5], [0; 5]));
+    }
+
+    #[test]
+    fn score_frame_breathing_only_ticks_after_the_centre_bar_settles() {
+        let mut session = SelectSession::new(
+            Path::new("__missing_select_skin__"),
+            vec![entry("first", "first"), entry("second", "second")],
+        );
+        assert_eq!(
+            session.score_frame_progress(1_000.0),
+            None,
+            "OpenTaiko's fresh ctScoreFrameAnime never ticks before the first move"
+        );
+        session.move_cursor(1);
+        assert_eq!(
+            session.score_frame_progress(1_000.0),
+            None,
+            "TickLoop waits for BarAnimeCount == 1.0"
+        );
+        finish_scroll(&mut session, 1_000.0);
+        let mut now_ms = 1_000.0;
+        while session.center_open_progress(now_ms).is_some() {
+            now_ms += 16.0;
+        }
+        assert_eq!(session.score_frame_progress(2_000.0), Some(0));
+        assert_eq!(session.score_frame_progress(2_000.0 + 2_745.0), Some(2_745));
+        assert_eq!(
+            session.score_frame_progress(2_000.0 + 6_000.0),
+            Some(0),
+            "the 6000-tick loop wraps"
+        );
+        session.move_cursor(1);
+        finish_scroll(&mut session, 9_000.0);
+        assert_eq!(
+            session.score_frame_progress(9_000.0),
+            None,
+            "moving restarts ctScoreFrameAnime from zero"
+        );
+    }
+
+    #[test]
     fn scan_issue_summary_shows_safe_names_and_caps_the_example_list() {
         let failures: Vec<_> = (0..12)
             .map(|index| tja_library::ScanFailure {
@@ -947,5 +1395,34 @@ mod tests {
         assert_eq!(lines.len(), 11, "at most ten diagnostics are returned");
         assert_eq!(lines[1], "bad-0.tja\tbad chart");
         assert_eq!(lines[10], "bad-9.tja\tinvalid chart");
+    }
+
+    #[test]
+    fn stale_select_handles_cannot_read_or_retire_replacement() {
+        let mut slot = SelectSessionSlot::new();
+        let make = || SelectSession::new(Path::new("__missing_select_skin__"), Vec::new());
+        let first = slot.install(make());
+        let retained = slot
+            .get(first)
+            .expect("difficulty retains its own generation");
+        let second = slot.install(make());
+        assert!(second > first);
+        assert!(slot.get(0).is_none());
+        assert!(slot.get(first).is_none());
+        assert!(slot.retire(first).is_none());
+        assert!(slot.get(second).is_some());
+        assert!(slot.retire(second).is_some());
+        assert!(slot.get(second).is_none());
+        assert!(slot.retire(second).is_none());
+        let third = slot.install(make());
+        assert!(third > second);
+        assert!(slot.get(second).is_none());
+        assert!(slot.current().is_some());
+        assert_eq!(
+            retained.lock().unwrap().cursor(),
+            0,
+            "retained actor remains alive after the Activity is replaced"
+        );
+        assert!(!std::sync::Arc::ptr_eq(&retained, &slot.current().unwrap()));
     }
 }

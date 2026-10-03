@@ -14,7 +14,7 @@ individual skin assets. It is an audit record, not a redistribution grant.
 | Noto Sans JP Medium/Regular | `app/src/main/assets/fonts/ja` | exact Japanese OpenTaiko language fallback font files; the source OFL 1.1 license is included as `app/src/main/assets/fonts/ja/LICENSE.txt` | bundled under its included OFL terms; other OpenTaiko assets retain their separate audit gates |
 | Supplied TJA/audio ZIP contents | `rust/difftest/fixtures` and local Downloads | local parser/audio/device fixtures | not a redistribution source; keep out of release artifacts unless permission is documented |
 
-The current fixture inventory is 249 PNG files, 3 OGG files, 2 WAV files and 3
+The current fixture inventory (2026-09-30) is 1,335 PNG files, 7 OGG files, 2 WAV files and 32
 Lua scripts, plus the M PLUS Rounded 1c and Noto Sans JP font files. This count was taken
 from the checked-out development asset tree; it is not a statement about
 ownership.
@@ -37,3 +37,11 @@ font-license terms, which do not clear the individual SimpleStyle images,
 sounds or supplied song packages. Those assets have not been certified for
 redistribution, so the Android APK remains a development artifact rather than
 a release-license conclusion.
+
+## Four-screen port asset inventory (2026-09-30)
+
+The pinned SimpleStyle reference contains 1,313 PNG files across song selection, loading/transitions, gameplay and results. All reference files in those four directories are available locally with matching SHA-256; 896 missing files were copied without replacing preexisting assets. Machine inventory: "docs/verification/opentaiko-four-screen-assets-v151.json". Asset availability does not prove that every actor, game mode or animation is implemented. Redistribution permission remains an independent, unverified gate; no public distribution was performed.
+
+## Nijiiro private fixture (2026-09-30)
+
+The user's specified local package had an empty System folder and a README pointing to OpenTaiko1.zip on MediaFire. The Nijiiro Style v0.5.1 original 3,085 files are retained under assets/skins/jpn-nijiiro; the original INI is preserved before explicit compatibility defaults. Provided DF-MaruGothic-Pro-5.otf and FOT-大江戸勘亭流 Std E.otf are copied as skin-local private fixtures, not globally installed. Their commercial font redistribution rights and the skin's redistribution rights are unverified; APK builds and installation here are local verification, not public distribution. See verification/jpn-nijiiro-source-inventory.json and verification/v153-packaged-skins.json. Existing SimpleStyle remains separate.

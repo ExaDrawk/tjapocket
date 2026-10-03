@@ -38,3 +38,9 @@ rust/target/
 
 # Rust-built JNI libraries (copied by scripts/build-rust-android.sh)
 app/src/main/jniLibs/
+
+
+
+
+
+docs/verification/*/

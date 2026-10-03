@@ -10,6 +10,7 @@ import com.drawk.tjapocket.native.ChoreographerRateMeter
 import com.drawk.tjapocket.native.pauseReleaseShouldActivate
 import com.drawk.tjapocket.native.extrapolateSpriteCoordinate
 import com.drawk.tjapocket.native.migrateTouchDrumRatio
+import com.drawk.tjapocket.native.migrateTouchDrumPresentation
 import com.drawk.tjapocket.native.FittedRasterViewport
 import com.drawk.tjapocket.native.RetiredFrameIndices
 import com.drawk.tjapocket.native.firstAvailableRenderBuffer
@@ -33,7 +34,16 @@ import com.drawk.tjapocket.native.renderResolutionForRefreshRate
 import com.drawk.tjapocket.native.menuRenderResolution
 import com.drawk.tjapocket.native.selectTouchNavigation
 import com.drawk.tjapocket.native.MenuFrameMailbox
+import com.drawk.tjapocket.native.validStoredSkinId
+import com.drawk.tjapocket.native.installedSkinForPath
+import com.drawk.tjapocket.native.builtinSkins
+import com.drawk.tjapocket.native.installManagedSkinAssets
+import com.drawk.tjapocket.native.parseSkinManifest
+import com.drawk.tjapocket.native.skinAssetDigest
+import com.drawk.tjapocket.native.foregroundRasterNeedsFrame
 import com.drawk.tjapocket.native.safeImportedFileName
+import com.drawk.tjapocket.native.importedFileTarget
+import com.drawk.tjapocket.native.copyImportStream
 import com.drawk.tjapocket.native.importCompletionToastMessage
 import com.drawk.tjapocket.native.scanIssueToastMessage
 import org.junit.Assert.assertEquals
@@ -46,6 +56,116 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class GameInputTest {
+    @Test fun managedSkinUpdateUsesContentNotTheOldVersionAndPreservesCustomFiles() {
+        val root = java.nio.file.Files.createTempDirectory("skin-managed").toFile()
+        val out = java.io.File(root, "skin")
+        val data = "Resolution=1280,720\n".toByteArray()
+        val manifest = "${skinAssetDigest(data)}\t${data.size}\tSkinConfig.ini\n".toByteArray()
+        fun install() = installManagedSkinAssets(out, manifest) { dir ->
+            dir.mkdirs(); java.io.File(dir, "SkinConfig.ini").writeBytes(data)
+        }
+        try {
+            out.mkdirs()
+            java.io.File(out, ".tja-pocket-skin-version").writeText("nijiiro-1280-compat-v1")
+            java.io.File(out, "SkinConfig.ini").writeText("stale")
+            java.io.File(out, "TjaPocketConfig.ini").writeText("touch_drum_radius=123")
+            java.io.File(out, "custom.txt").writeText("keep")
+            install()
+            assertEquals(String(data), java.io.File(out, "SkinConfig.ini").readText())
+            assertEquals("touch_drum_radius=123", java.io.File(out, "TjaPocketConfig.ini").readText())
+            assertEquals("keep", java.io.File(out, "custom.txt").readText())
+            installManagedSkinAssets(out, manifest) { throw AssertionError("Already current skin recopied") }
+            java.io.File(out, "SkinConfig.ini").writeText("broken")
+            install()
+            assertEquals(String(data), java.io.File(out, "SkinConfig.ini").readText())
+            val changed = "Resolution=1920,1080\n".toByteArray()
+            val next = "${skinAssetDigest(changed)}\t${changed.size}\tSkinConfig.ini\n".toByteArray()
+            try {
+                installManagedSkinAssets(out, next) { it.mkdirs() } // incomplete extraction
+                throw AssertionError("Incomplete extraction accepted")
+            } catch (_: IllegalStateException) { }
+            assertEquals(String(data), java.io.File(out, "SkinConfig.ini").readText())
+            assertFalse(java.io.File(root, "skin_extracting").exists())
+            assertFalse(java.io.File(root, "skin_previous").exists())
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun managedSkinRecoversInterruptedRenameAndRejectsTraversal() {
+        val root = java.nio.file.Files.createTempDirectory("skin-recover").toFile()
+        val out = java.io.File(root, "skin")
+        val backup = java.io.File(root, "skin_previous")
+        val data = "test".toByteArray()
+        val manifest = "${skinAssetDigest(data)}\t4\tSkinConfig.ini\n".toByteArray()
+        try {
+            backup.mkdirs()
+            java.io.File(backup, "TjaPocketConfig.ini").writeText("custom")
+            installManagedSkinAssets(out, manifest) { it.mkdirs(); java.io.File(it, "SkinConfig.ini").writeBytes(data) }
+            assertEquals("custom", java.io.File(out, "TjaPocketConfig.ini").readText())
+            for (path in listOf("../escape", "/absolute", "C:/outside", "a\\b", "a/../b")) {
+                try { parseSkinManifest("${skinAssetDigest(data)}\t4\t$path\n"); throw AssertionError(path) }
+                catch (_: IllegalArgumentException) { }
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun nijiiroTouchDrawAndInputUseTheSameFittedViewport() {
+        val viewport = FittedRasterViewport()
+        viewport.update(2400, 1080, 1280, 720)
+        assertEquals(1.5f, viewport.scale, 0f)
+        assertEquals(240f, viewport.offsetX, 0f)
+        assertEquals(0f, viewport.offsetY, 0f)
+        val centerX = viewport.offsetX + 640f * viewport.scale
+        val centerY = viewport.offsetY + 686.6667f * viewport.scale
+        val logical = gameLogicalPoint(centerX, centerY, 2400, 1080, 1280f, 720f)!!
+        assertEquals(1200f, centerX, 0.01f)
+        assertEquals(1030f, centerY, 0.01f)
+        assertEquals(640f, logical.first, 0.01f)
+        assertEquals(686.6667f, logical.second, 0.01f)
+        assertEquals(1, nativeTouchKind(logical.first, logical.second, 640f, 686.6667f, 289.6667f, 0.95f))
+    }
+    @Test fun skinSelectionKeepsSeparateStableDirectoriesAndRejectsForeignPaths() {
+        assertEquals("simple-style", validStoredSkinId(null))
+        assertEquals("simple-style", validStoredSkinId("../secret"))
+        assertEquals("jpn-nijiiro", validStoredSkinId("jpn-nijiiro"))
+        assertEquals(2, builtinSkins.map { it.directory }.distinct().size)
+        val root = java.io.File(System.getProperty("java.io.tmpdir"), "tja-skin-test").canonicalFile
+        assertEquals("simple-style", installedSkinForPath(root, java.io.File(root, "skin").path)?.id)
+        assertEquals("jpn-nijiiro", installedSkinForPath(root, java.io.File(root, "skins/jpn-nijiiro").path)?.id)
+        assertNull(installedSkinForPath(root, java.io.File(root, "skins/jpn-nijiiro-evil").path))
+        assertNull(installedSkinForPath(root, java.io.File(root, "../outside").path))
+    }
+    @Test fun endingFramesAreNotMistakenForAnAlreadyPublishedStaticScene() {
+        assertTrue(foregroundRasterNeedsFrame(false, false, false))
+        assertFalse(foregroundRasterNeedsFrame(false, false, true))
+        assertTrue(foregroundRasterNeedsFrame(false, true, true))
+        assertTrue(foregroundRasterNeedsFrame(true, false, true))
+    }
+    @Test fun sharedNamesPreserveWaveSpellingButRejectPaths() {
+        val root = java.io.File(System.getProperty("java.io.tmpdir"), "tja-share-test")
+        val name = "曲♪ [mix]!.ogg"
+        assertEquals(name, importedFileTarget(root, name)?.name)
+        for (invalid in listOf("", ".", "..", "../escape.tja", "sub/song.tja", "sub\\song.tja", "/song.tja", "a\u0000.tja", "a\n.tja")) {
+            assertNull(invalid, importedFileTarget(root, invalid))
+        }
+    }
+
+    @Test fun allImportStreamsEnforceActualBytesAndCancellation() {
+        val bytes = ByteArray(70_000) { (it % 251).toByte() }
+        val output = java.io.ByteArrayOutputStream()
+        assertEquals(70_000L, copyImportStream(bytes.inputStream(), output, 70_000L) { false })
+        assertTrue(bytes.contentEquals(output.toByteArray()))
+        try {
+            copyImportStream(bytes.inputStream(), java.io.ByteArrayOutputStream(), 69_999L) { false }
+            org.junit.Assert.fail("An understated provider size must not bypass the byte limit")
+        } catch (_: java.io.IOException) { }
+        val cancelledOutput = java.io.ByteArrayOutputStream()
+        try {
+            copyImportStream(bytes.inputStream(), cancelledOutput, 70_000L) { true }
+            org.junit.Assert.fail("Cancelled imports must stop")
+        } catch (_: java.io.InterruptedIOException) { }
+        assertEquals(0, cancelledOutput.size())
+        assertEquals(0L, copyImportStream(byteArrayOf().inputStream(), cancelledOutput, 0L) { false })
+    }
     @Test fun debugSpriteKindCounterCountsBoundedTextureSlots() {
         val stride = 16
         val commands = FloatArray(stride * 5)
@@ -171,6 +291,21 @@ class GameInputTest {
             assertEquals(0, window!!.jankFrames)
             assertEquals(0, window!!.missedVsyncs)
         }
+    }
+
+    @Test fun duplicateCallbacksDoNotFabricateDisplayedFramesOrResetTheRateWindow() {
+        val meter = ChoreographerRateMeter()
+        val interval = 8_333_333L
+        var window: com.drawk.tjapocket.native.ScreenFrameWindow? = null
+        for (frame in 0L..128L) {
+            val time = 1_000_000_000L + frame * interval
+            meter.record(time, 120f, 500_000L)?.let { window = it }
+            assertNull(meter.record(time, 120f, 500_000L))
+            assertNull(meter.record(time - 1L, 120f, 500_000L))
+        }
+        assertNotNull(window)
+        assertEquals(120f, window!!.measuredHz, 0.01f)
+        assertEquals(0, window!!.missedVsyncs)
     }
 
     @Test fun fittedTouchCoordinatesInvertTheGameplayCanvasScale() {
@@ -302,6 +437,21 @@ class GameInputTest {
         assertEquals(3, nativeTouchKind(1919f, 0f, 960f, 1030f, 434.5f, 0.95f))
     }
 
+    @Test fun menuAcquisitionCountersSeparateFreshRepeatedAndDroppedFrames() {
+        val mailbox = MenuFrameMailbox(3)
+        assertEquals(-1, mailbox.acquireLatest())
+        val first = mailbox.takeWorkSlot()
+        mailbox.publish(first)
+        assertEquals(first, mailbox.acquireLatest())
+        assertEquals(first, mailbox.acquireLatest())
+        val second = mailbox.takeWorkSlot()
+        mailbox.publish(second)
+        val third = mailbox.takeWorkSlot()
+        mailbox.publish(third)
+        assertEquals(third, mailbox.acquireLatest())
+        assertEquals(Triple(2L, 1L, 1L), mailbox.frameAcquisitionCounts())
+    }
+
     @Test fun touchOverlayMigrationUpdatesOnlyTheBundledDefaultRatio() {
         val previousDefault = "[TjaPocket]\ntouch_drum_opacity=1.0\ntouch_drum_inner_ratio=0.97235\n"
         assertEquals(
@@ -317,6 +467,17 @@ class GameInputTest {
             "[TjaPocket]\ntouch_drum_inner_ratio=0.8\n",
             migrateTouchDrumRatio("[TjaPocket]\ntouch_drum_inner_ratio=0.8\n", "0.97235", "0.95"),
         )
+    }
+
+    @Test fun touchDrumPresentationMigrationOnlyChangesLegacyDefaults() {
+        assertEquals(
+            "[TjaPocket]\r\ntouch_drum_radius=434.5\r\ntouch_drum_opacity=0.22\r\n",
+            migrateTouchDrumPresentation(
+                "[TjaPocket]\r\ntouch_drum_radius=434.5\r\ntouch_drum_opacity=1.0\r\n",
+            ),
+        )
+        val custom = "touch_drum_radius=312\ntouch_drum_opacity=0.4\n"
+        assertEquals(custom, migrateTouchDrumPresentation(custom))
     }
 
     @Test fun framePacingReportsOutlierFramesAndApproximateMissedVsyncs() {
@@ -371,18 +532,20 @@ class GameInputTest {
         }
     }
 
-    @Test fun highRefreshModesKeepLogicalSizeAndReduceRasterResolutionBeforeDeadlines() {
-        assertEquals(1440 to 810, renderResolutionForRefreshRate(1920, 1080, 60f))
-        assertEquals(960 to 540, renderResolutionForRefreshRate(1920, 1080, 90f))
-        assertEquals(960 to 540, renderResolutionForRefreshRate(1920, 1080, 120f))
-        assertEquals(720 to 405, renderResolutionForRefreshRate(1920, 1080, 144f))
-        assertEquals(640 to 360, resultRenderResolution(1920, 1080))
+    @Test fun highRefreshModesPreserveAuthoredPixelsWithoutDroppingNoteCadence() {
+        for (rate in listOf(60f, 90f, 120f, 144f)) {
+            assertEquals(1920 to 1080, renderResolutionForRefreshRate(1920, 1080, rate))
+            assertEquals(1280 to 720, renderResolutionForRefreshRate(1280, 720, rate))
+        }
+        assertEquals(1920 to 1080, resultRenderResolution(1920, 1080))
+        assertEquals(1 to 1, resultRenderResolution(0, 0))
         assertEquals(1920 to 1080, renderResolutionForRefreshRate(1920, 1080, Float.NaN))
         assertEquals(1920 to 1080, renderResolutionForRefreshRate(1920, 1080, 0f))
     }
 
     @Test fun selectAndDifficultyRastersKeepAuthoredSkinResolution() {
         assertEquals(1920 to 1080, menuRenderResolution(1920, 1080))
+        assertEquals(1280 to 720, menuRenderResolution(1280, 720))
     }
 
     @Test fun selectTouchUsesHorizontalPreviousCenterDecideAndNextZones() {
@@ -407,7 +570,7 @@ class GameInputTest {
         assertTrue(second != first)
         mailbox.publish(second)
         val third = mailbox.takeWorkSlot()
-        assertEquals(second, third)
+        assertTrue(third != first && third != second)
         mailbox.publish(third)
         assertEquals(third, mailbox.acquireLatest())
 
@@ -415,6 +578,17 @@ class GameInputTest {
         assertTrue(canceled != third)
         mailbox.cancelWork(canceled)
         assertEquals(third, mailbox.acquireLatest())
+    }
+
+    @Test fun startingAnotherRasterCannotEraseTheFirstPublishedMenuFrame() {
+        val mailbox = MenuFrameMailbox(3)
+        val ready = mailbox.takeWorkSlot()
+        mailbox.publish(ready)
+        val rendering = mailbox.takeWorkSlot()
+        assertTrue(rendering != ready)
+        assertEquals(ready, mailbox.acquireLatest())
+        mailbox.publish(rendering)
+        assertEquals(rendering, mailbox.acquireLatest())
     }
 
     @Test fun importedFolderNamesCannotEscapeTheirDestination() {

@@ -188,6 +188,9 @@ pub struct Frame<'a> {
     /// while storing only the visible band.
     pub origin_x: f32,
     pub origin_y: f32,
+    /// Per-actor texture/text opacity. This is applied by each primitive,
+    /// rather than fading an already flattened opaque screenshot.
+    draw_opacity: f32,
 }
 
 impl<'a> Frame<'a> {
@@ -208,7 +211,24 @@ impl<'a> Frame<'a> {
             height,
             origin_x,
             origin_y,
+            draw_opacity: 1.0,
         }
+    }
+
+    pub fn draw_opacity(&self) -> f32 {
+        self.draw_opacity
+    }
+
+    pub fn with_opacity<R>(&mut self, opacity: f32, draw: impl FnOnce(&mut Frame) -> R) -> R {
+        let previous = self.draw_opacity;
+        self.draw_opacity *= if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let result = draw(self);
+        self.draw_opacity = previous;
+        result
     }
 
     pub fn fill(&mut self, color: u32) {
@@ -219,7 +239,18 @@ impl<'a> Frame<'a> {
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return;
         }
-        self.pixels[y as usize * self.width + x as usize] = color;
+        let pixel = &mut self.pixels[y as usize * self.width + x as usize];
+        *pixel = if self.draw_opacity == 1.0 {
+            color
+        } else {
+            blend_colors(
+                *pixel,
+                red(color),
+                green(color),
+                blue(color),
+                (color >> 24) as f32 / 255.0 * self.draw_opacity,
+            )
+        };
     }
 
     pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: u32) {
@@ -233,7 +264,15 @@ impl<'a> Frame<'a> {
         let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
         for yy in y0..y1 {
             let row_start = yy * self.width;
-            self.pixels[row_start + x0..row_start + x1].fill(color);
+            let row = &mut self.pixels[row_start + x0..row_start + x1];
+            if self.draw_opacity == 1.0 {
+                row.fill(color);
+            } else {
+                let alpha = (color >> 24) as f32 / 255.0 * self.draw_opacity;
+                for pixel in row {
+                    *pixel = blend_colors(*pixel, red(color), green(color), blue(color), alpha);
+                }
+            }
         }
     }
 
@@ -246,7 +285,7 @@ impl<'a> Frame<'a> {
         let cy = cy - self.origin_y;
         let y0 = (cy - radius).floor().max(0.0) as i32;
         let y1 = ((cy + radius).ceil() as i32).min(self.height as i32 - 1);
-        let alpha = ((color >> 24) & 0xFF) as f32 / 255.0;
+        let alpha = ((color >> 24) & 0xFF) as f32 / 255.0 * self.draw_opacity;
         let (nr, ng, nb) = (red(color), green(color), blue(color));
         let radius_squared = radius * radius;
         for yy in y0..=y1 {
@@ -325,6 +364,13 @@ struct AlphaSpan {
     start: usize,
     end: usize,
     opaque: bool,
+}
+
+/// Tint alpha is intentionally independent of sprite opacity in OpenTaiko.
+/// White RGB is the identity operation and must not disable the copy/span
+/// fast paths on large genre and difficulty backgrounds.
+fn non_identity_tint(tint: Option<u32>) -> Option<u32> {
+    tint.filter(|color| color & 0x00FF_FFFF != 0x00FF_FFFF)
 }
 
 impl Texture {
@@ -615,7 +661,8 @@ impl Texture {
         {
             return;
         }
-        let opacity = opacity.clamp(0.0, 1.0);
+        let opacity = opacity.clamp(0.0, 1.0) * frame.draw_opacity();
+        let tint = non_identity_tint(tint);
         if opacity == 0.0 {
             return;
         }
@@ -712,7 +759,8 @@ impl Texture {
         {
             return;
         }
-        let opacity = opacity.clamp(0.0, 1.0);
+        let opacity = opacity.clamp(0.0, 1.0) * frame.draw_opacity();
+        let tint = non_identity_tint(tint);
         if opacity == 0.0 {
             return;
         }
@@ -953,10 +1001,30 @@ impl Texture {
         tint: Option<u32>,
         blend_mode: BlendMode,
     ) {
-        if dw <= 0.0 || dh <= 0.0 || sw == 0 || sh == 0 {
+        if !dx.is_finite()
+            || !dy.is_finite()
+            || !dw.is_finite()
+            || !dh.is_finite()
+            || !opacity.is_finite()
+            || dw <= 0.0
+            || dh <= 0.0
+            || sw == 0
+            || sh == 0
+            || sx >= self.width
+            || sy >= self.height
+        {
             return;
         }
-        let opacity = opacity.clamp(0.0, 1.0);
+        // Legacy soul sheets deliberately address transparent texture padding.
+        // Clip source storage while preserving the original sampling ratio.
+        let clipped_sw = sw.min(self.width - sx);
+        let clipped_sh = sh.min(self.height - sy);
+        let dw = dw * (clipped_sw as f32 / sw as f32);
+        let dh = dh * (clipped_sh as f32 / sh as f32);
+        let sw = clipped_sw;
+        let sh = clipped_sh;
+        let opacity = opacity.clamp(0.0, 1.0) * frame.draw_opacity();
+        let tint = non_identity_tint(tint);
         if opacity == 0.0 {
             return;
         }
@@ -1175,10 +1243,47 @@ pub fn blend_colors(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
 }
 
 fn blend(dst: u32, r: u32, g: u32, b: u32, alpha: f32) -> u32 {
+    if alpha <= 0.0 {
+        return dst;
+    }
+    if dst >> 24 != 255 {
+        // Retained foreground layers start transparent. Forcing alpha=255
+        // here turns antialiased text/effect edges into opaque black halos.
+        let alpha = alpha.clamp(0.0, 1.0);
+        let retained = (dst >> 24) as f32 / 255.0 * (1.0 - alpha);
+        let out_alpha = alpha + retained;
+        if out_alpha <= 0.0 {
+            return 0;
+        }
+        let channel = |old: u32, new: u32| {
+            ((old as f32 * retained + new as f32 * alpha) / out_alpha)
+                .round()
+                .clamp(0.0, 255.0) as u32
+        };
+        return ((out_alpha * 255.0).round() as u32) << 24
+            | channel(red(dst), r) << 16
+            | channel(green(dst), g) << 8
+            | channel(blue(dst), b);
+    }
     let dr = (red(dst) as f32 * (1.0 - alpha) + r as f32 * alpha) as u32;
     let dg = (green(dst) as f32 * (1.0 - alpha) + g as f32 * alpha) as u32;
     let db = (blue(dst) as f32 * (1.0 - alpha) + b as f32 * alpha) as u32;
     0xFF00_0000 | (dr.min(255) << 16) | (dg.min(255) << 8) | db.min(255)
+}
+
+/// Android's locked RGBA_8888 Bitmap storage uses premultiplied channels.
+/// CPU Frame and Java setPixels input stay straight-alpha ARGB.
+#[inline]
+pub fn premultiply_argb(pixel: u32) -> u32 {
+    let alpha = pixel >> 24;
+    if alpha == 255 {
+        return pixel;
+    }
+    if alpha == 0 {
+        return 0;
+    }
+    let channel = |value: u32| (value * alpha + 127) / 255;
+    alpha << 24 | channel(red(pixel)) << 16 | channel(green(pixel)) << 8 | channel(blue(pixel))
 }
 
 pub fn blend_colors_with_mode(
@@ -1673,7 +1778,185 @@ pub fn show_roll_body(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn png_padding_and_partial_source_rectangles_never_escape_storage() {
+        let texture = Texture::solid(8, 4, 0xFFFF0000);
+        for scale in [0.5, 1.0, 1.5] {
+            let mut pixels = vec![0; 32 * 16];
+            let mut frame = Frame::new(&mut pixels, 32, 16);
+            texture.blit(&mut frame, 8, 0, 1, 4, 0.0, 0.0, scale, 4.0 * scale);
+            assert!(frame.pixels.iter().all(|pixel| *pixel == 0));
+            texture.blit(
+                &mut frame,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                usize::MAX,
+                0.0,
+                0.0,
+                4.0,
+                4.0,
+            );
+            texture.blit(&mut frame, 6, 0, 4, 4, 0.0, 0.0, 4.0 * scale, 4.0 * scale);
+            assert_eq!(frame.pixels[0], 0xFFFF0000);
+            assert_eq!(frame.pixels[(2.0 * scale).ceil() as usize], 0);
+        }
+    }
     use super::*;
+
+    #[test]
+    fn retained_layers_preserve_alpha_without_black_edges() {
+        let red_half = blend_colors(0, 255, 0, 0, 0.5);
+        assert_eq!(red_half, 0x80FF0000);
+        let stacked = blend_colors(red_half, 0, 255, 0, 0.5);
+        assert!((stacked >> 24) >= 191 && (stacked >> 24) <= 192);
+        assert_eq!(premultiply_argb(0x80332211), 0x801A1109);
+        assert_eq!(premultiply_argb(0xAA0000FF), 0xAA0000AA);
+        assert_eq!(premultiply_argb(0x0000FFFF), 0);
+        assert_eq!(premultiply_argb(0xFF123456), 0xFF123456);
+        assert_eq!(
+            blend_colors(0xFF0000FF, 255, 0, 0, 0.5),
+            0xFF7F007F,
+            "opaque composition retains its existing pixel contract"
+        );
+    }
+
+    #[test]
+    fn identity_white_tint_matches_untinted_copy_spans_and_rotated_blits() {
+        let texture = Texture::from_argb(
+            3,
+            2,
+            vec![
+                0xFF123456, 0x80765432, 0, 0xFFFFFFFF, 0xFF334455, 0x20445566,
+            ],
+        );
+        assert_eq!(non_identity_tint(Some(0xFFFFFFFF)), None);
+        assert_eq!(non_identity_tint(Some(0x00FFFFFF)), None);
+        assert_eq!(non_identity_tint(Some(0xFF808080)), Some(0xFF808080));
+        for white in [0xFFFFFFFF, 0x00FFFFFF] {
+            for opacity in [0.5, 1.0] {
+                for scale in [1.0, 1.5] {
+                    let mut plain = [0xFF102030; 80];
+                    let mut tinted = plain;
+                    texture.blit_with_opacity(
+                        &mut Frame::new(&mut plain, 10, 8),
+                        0,
+                        0,
+                        3,
+                        2,
+                        0.0,
+                        0.0,
+                        3.0 * scale,
+                        2.0 * scale,
+                        opacity,
+                    );
+                    texture.blit_tinted_with_opacity(
+                        &mut Frame::new(&mut tinted, 10, 8),
+                        0,
+                        0,
+                        3,
+                        2,
+                        0.0,
+                        0.0,
+                        3.0 * scale,
+                        2.0 * scale,
+                        opacity,
+                        white,
+                    );
+                    assert_eq!(plain, tinted);
+                }
+                for angle in [0.0, 27.0] {
+                    for flip in [false, true] {
+                        let mut plain = [0xFF102030; 80];
+                        let mut tinted = plain;
+                        texture.blit_rotated_with_opacity_and_tint_flip(
+                            &mut Frame::new(&mut plain, 10, 8),
+                            0,
+                            0,
+                            3,
+                            2,
+                            5.0,
+                            4.0,
+                            3.0,
+                            2.0,
+                            angle,
+                            opacity,
+                            None,
+                            flip,
+                        );
+                        texture.blit_rotated_with_opacity_and_tint_flip(
+                            &mut Frame::new(&mut tinted, 10, 8),
+                            0,
+                            0,
+                            3,
+                            2,
+                            5.0,
+                            4.0,
+                            3.0,
+                            2.0,
+                            angle,
+                            opacity,
+                            Some(white),
+                            flip,
+                        );
+                        assert_eq!(plain, tinted);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_actor_opacity_composites_each_overlapping_texture_and_restores_state() {
+        let red_texture = Texture::solid(1, 1, 0xFFFF0000);
+        let green_texture = Texture::solid(1, 1, 0xFF00FF00);
+        let mut pixels = [0xFF0000FF; 2];
+        let mut frame = Frame::new(&mut pixels, 2, 1);
+        frame.with_opacity(0.5, |frame| {
+            red_texture.blit(frame, 0, 0, 1, 1, 0.0, 0.0, 1.0, 1.0);
+            green_texture.blit(frame, 0, 0, 1, 1, 0.0, 0.0, 1.0, 1.0);
+            frame.with_opacity(0.5, |frame| {
+                red_texture.blit(frame, 0, 0, 1, 1, 1.0, 0.0, 1.0, 1.0);
+            });
+            assert_eq!(frame.draw_opacity(), 0.5);
+        });
+        assert_eq!(frame.draw_opacity(), 1.0);
+        let red_over_blue = blend_colors(0xFF0000FF, 255, 0, 0, 0.5);
+        assert_eq!(pixels[0], blend_colors(red_over_blue, 0, 255, 0, 0.5));
+        assert_eq!(pixels[1], blend_colors(0xFF0000FF, 255, 0, 0, 0.25));
+    }
+
+    #[test]
+    fn scoped_opacity_matches_explicit_rotated_and_axis_aligned_sprite_opacity() {
+        let texture = Texture::from_argb(2, 2, vec![0x80FF0000, 0xFF00FF00, 0xFFFFFFFF, 0]);
+        for angle in [0.0, 27.0] {
+            for flip_x in [false, true] {
+                let mut scoped = [0xFF102030; 64];
+                let mut explicit = scoped;
+                Frame::new(&mut scoped, 8, 8).with_opacity(0.5, |frame| {
+                    texture.blit_rotated_with_opacity_and_tint_flip(
+                        frame, 0, 0, 2, 2, 4.0, 4.0, 4.0, 4.0, angle, 0.8, None, flip_x,
+                    );
+                });
+                texture.blit_rotated_with_opacity_and_tint_flip(
+                    &mut Frame::new(&mut explicit, 8, 8),
+                    0,
+                    0,
+                    2,
+                    2,
+                    4.0,
+                    4.0,
+                    4.0,
+                    4.0,
+                    angle,
+                    0.4,
+                    None,
+                    flip_x,
+                );
+                assert_eq!(scoped, explicit, "angle={angle}, flip={flip_x}");
+            }
+        }
+    }
     use tja_core::NoteType;
 
     #[allow(clippy::too_many_arguments)]
