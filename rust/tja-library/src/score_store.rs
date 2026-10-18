@@ -3,13 +3,14 @@
 //! in Saves.db3; TJA Pocket uses a small line format so no new dependency is
 //! pulled into the runtime.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Rank thresholds from OpenTaiko `CActImplScoreRank`
 /// (`{500k, 600k, 700k, 800k, 900k, 950k, gen4 ceiling}`); the stored rank is
 /// the highest threshold index reached, or -1 below the first.
-pub use tja_core::{score_rank, RANK_THRESHOLDS};
+pub use tja_core::{score_rank, score_rank_with_ceiling, RANK_THRESHOLDS};
 
 /// OpenTaiko clear statuses (`EClearStatus`): -1 none, 0 assisted, 1 clear,
 /// 2 full combo, 3 all perfect.
@@ -25,6 +26,29 @@ pub struct CourseBest {
     pub rank: i32,
     pub clear: i32,
     pub play_count: i32,
+    pub last_played_ms: u64,
+    /// None for old saves whose top rank was calculated at a fixed million.
+    pub rank_ceiling: Option<i64>,
+}
+
+impl CourseBest {
+    fn reconcile_rank(&mut self, ceiling: i64) {
+        if self.rank_ceiling.is_none() && ceiling >= 1_000_000 {
+            self.rank = score_rank_with_ceiling(self.score, ceiling);
+            self.rank_ceiling = Some(ceiling);
+        }
+    }
+
+    fn merge(mut self, mut other: Self) -> Self {
+        if let Some(ceiling) = other.rank_ceiling { self.reconcile_rank(ceiling); }
+        if let Some(ceiling) = self.rank_ceiling { other.reconcile_rank(ceiling); }
+        let rank_ceiling = if other.rank > self.rank { other.rank_ceiling } else { self.rank_ceiling };
+        Self {
+            score: self.score.max(other.score), rank: self.rank.max(other.rank),
+            clear: self.clear.max(other.clear), play_count: self.play_count.saturating_add(other.play_count),
+            last_played_ms: self.last_played_ms.max(other.last_played_ms), rank_ceiling,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -32,13 +56,25 @@ pub struct ScoreStore {
     pub medals: i64,
     /// Keyed by the chart path the library scanned.
     pub songs: HashMap<String, [Option<CourseBest>; 5]>,
+    pub favorites: HashSet<String>,
 }
 
-pub fn clear_status(cleared: bool, good: i64, bad: i64) -> i32 {
+/// Android exposes the same primary storage through several path aliases.
+/// Keep missing/removed chart records resolvable without filesystem access.
+fn chart_identity(path: &str) -> String {
+    for alias in ["/sdcard/", "/storage/self/primary/", "/mnt/sdcard/"] {
+        if let Some(relative) = path.strip_prefix(alias) {
+            return format!("/storage/emulated/0/{relative}");
+        }
+    }
+    path.to_string()
+}
+
+pub fn clear_status(cleared: bool, good: i64, bad: i64, mine: i64) -> i32 {
     if !cleared {
         return CLEAR_ASSISTED;
     }
-    if bad > 0 {
+    if bad > 0 || mine > 0 {
         CLEAR_CLEARED
     } else if good > 0 {
         CLEAR_FULL_COMBO
@@ -59,6 +95,7 @@ pub fn earned_medals(
     bad: i64,
     cleared: bool,
     auto_play: bool,
+    rank_ceiling: i64,
 ) -> i64 {
     if auto_play {
         return 0;
@@ -69,7 +106,9 @@ pub fn earned_medals(
     let diff = course as f64;
     let stars = level.clamp(0, 13) as f64;
     let diff_modifier = (2.0 + diff * 0.25).clamp(2.0, 3.0);
-    let star_rate = stars.min(10.0) / 2.0;
+    // CStage結果 uses integer Math.Min(10, stars) / 2 before assigning
+    // to float; odd star counts must not earn an extra half-star bonus.
+    let star_rate = (stars.min(10.0) / 2.0).floor();
     let red_star_rate = (stars - 10.0).max(0.0) * 4.0;
 
     let clear_modifier = if !cleared {
@@ -84,7 +123,7 @@ pub fn earned_medals(
 
     // srModifiers = {0,0,0,0,1,1,2,3} indexed by the rank threshold tier.
     let sr_modifiers = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 3.0];
-    let tier = (score_rank(score) + 1).clamp(0, 7) as usize;
+    let tier = (score_rank_with_ceiling(score, rank_ceiling) + 1).clamp(0, 7) as usize;
     let score_rank_modifier = sr_modifiers[tier] * diff_modifier;
 
     if clear_modifier < 0.0 {
@@ -106,7 +145,7 @@ pub fn earned_medals(
 /// Aggregate HUD counters: per rank bucket, per crown bucket and the wallet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HudCounts {
-    /// Index 0 = below the first rank threshold, 1..=7 = rank tier + 1.
+    /// Index 0..=6 = the 500k..1M rank tiers; unranked scores are excluded.
     pub score_rank_counts: [i32; 7],
     /// Index 0 = assisted, 1 = clear, 2 = full combo, 3 = all perfect.
     pub crown_counts: [i32; 4],
@@ -123,9 +162,12 @@ impl ScoreStore {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("medals=") {
                 store.medals = rest.trim().parse().unwrap_or(0);
+            } else if let Some(rest) = line.strip_prefix("favorite\t") {
+                store.favorites.insert(chart_identity(rest.trim()));
             } else if let Some(rest) = line.strip_prefix("song\t") {
-                current = Some(rest.trim().to_string());
-                store.songs.entry(rest.trim().to_string()).or_default();
+                let key = chart_identity(rest.trim());
+                store.songs.entry(key.clone()).or_default();
+                current = Some(key);
             } else if let Some(rest) = line.strip_prefix("course\t") {
                 if let Some(key) = &current {
                     let parts: Vec<&str> = rest.split('\t').collect();
@@ -134,7 +176,7 @@ impl ScoreStore {
                         if course < 5 {
                             let songs = store.songs.get_mut(key);
                             if let Some(slots) = songs {
-                                slots[course] = Some(CourseBest {
+                                let loaded = CourseBest {
                                     score: parts[1].parse().unwrap_or(0),
                                     rank: parts[2].parse().unwrap_or(-1),
                                     clear: parts[3].parse().unwrap_or(-1),
@@ -142,6 +184,16 @@ impl ScoreStore {
                                         .get(4)
                                         .and_then(|v| v.parse().ok())
                                         .unwrap_or(1),
+                                    last_played_ms: parts
+                                        .get(5)
+                                        .and_then(|v| v.parse().ok())
+                                        .unwrap_or(0),
+                                    rank_ceiling: parts.get(6).and_then(|value| value.parse().ok())
+                                        .filter(|ceiling| *ceiling >= 1_000_000),
+                                };
+                                slots[course] = Some(match slots[course] {
+                                    Some(previous) => previous.merge(loaded),
+                                    None => loaded,
                                 });
                             }
                         }
@@ -155,6 +207,11 @@ impl ScoreStore {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut text = String::new();
         text.push_str(&format!("medals={}\n", self.medals));
+        let mut favorites: Vec<&String> = self.favorites.iter().collect();
+        favorites.sort();
+        for path in favorites {
+            text.push_str(&format!("favorite\t{path}\n"));
+        }
         let mut keys: Vec<&String> = self.songs.keys().collect();
         keys.sort();
         for key in keys {
@@ -163,8 +220,14 @@ impl ScoreStore {
                 for (course, best) in slots.iter().enumerate() {
                     if let Some(best) = best {
                         text.push_str(&format!(
-                            "course\t{}\t{}\t{}\t{}\t{}\n",
-                            course, best.score, best.rank, best.clear, best.play_count
+                            "course\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                            course,
+                            best.score,
+                            best.rank,
+                            best.clear,
+                            best.play_count,
+                            best.last_played_ms,
+                            best.rank_ceiling.map(|ceiling| ceiling.to_string()).unwrap_or_default()
                         ));
                     }
                 }
@@ -187,11 +250,17 @@ impl ScoreStore {
         perfect: i64,
         good: i64,
         bad: i64,
+        mine: i64,
         cleared: bool,
         auto_play: bool,
+        rank_ceiling: i64,
     ) -> i64 {
-        let rank = score_rank(score);
-        let clear = clear_status(cleared, good, bad);
+        if auto_play {
+            return 0;
+        }
+        let rank_ceiling = rank_ceiling.max(1_000_000);
+        let rank = score_rank_with_ceiling(score, rank_ceiling);
+        let clear = clear_status(cleared, good, bad, mine);
         let medals = earned_medals(
             course as i32,
             level,
@@ -201,39 +270,45 @@ impl ScoreStore {
             bad,
             cleared,
             auto_play,
+            rank_ceiling,
         );
         self.medals += medals;
-        let slots = self.songs.entry(chart_key.to_string()).or_default();
+        let last_played_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let slots = self.songs.entry(chart_identity(chart_key)).or_default();
         let slot = &mut slots[course.min(4)];
-        match slot {
-            Some(best) => {
-                best.score = best.score.max(score);
-                best.rank = best.rank.max(rank);
-                best.clear = best.clear.max(clear);
-                best.play_count += 1;
-            }
-            None => {
-                *slot = Some(CourseBest {
-                    score,
-                    rank,
-                    clear,
-                    play_count: 1,
-                });
-            }
-        }
+        let played = CourseBest { score, rank, clear, play_count: 1, last_played_ms, rank_ceiling: Some(rank_ceiling) };
+        *slot = Some(slot.map_or(played, |previous| previous.merge(played)));
         medals
     }
 
-    pub fn hud_counts(&self) -> HudCounts {
+    /// Repair legacy ranks using already-indexed chart metadata, without I/O.
+    /// Unavailable charts stay unverified until they become available again.
+    pub fn reconcile_rank_ceilings(&mut self, chart_key: &str, ceilings: &[i64;5]) {
+        if let Some(slots) = self.songs.get_mut(&chart_identity(chart_key)) {
+            for (slot, &ceiling) in slots.iter_mut().zip(ceilings) {
+                if let Some(best) = slot { best.reconcile_rank(ceiling); }
+            }
+        }
+    }
+
+    /// OpenTaiko score pads: 0..=4 select a course, 5 combines Oni and Ura.
+    pub fn hud_counts(&self, table: usize) -> HudCounts {
         let mut counts = HudCounts {
             medals: self.medals,
             ..HudCounts::default()
         };
         for slots in self.songs.values() {
-            for best in slots.iter().flatten() {
-                let rank_bucket = (best.rank + 1).clamp(0, 7) as usize;
-                if rank_bucket < 7 {
-                    counts.score_rank_counts[rank_bucket] += 1;
+            for (course, best) in slots.iter().enumerate() {
+                if !(course == table.min(5) || (table >= 5 && course >= 3)) {
+                    continue;
+                }
+                let Some(best) = best else { continue };
+                if (0..7).contains(&best.rank) {
+                    counts.score_rank_counts[best.rank as usize] += 1;
                 }
                 let clear_bucket = (best.clear).clamp(CLEAR_ASSISTED, CLEAR_PERFECT) as usize;
                 counts.crown_counts[clear_bucket] += 1;
@@ -242,8 +317,12 @@ impl ScoreStore {
         counts
     }
 
+    pub fn course_bests(&self, chart_key: &str) -> Option<&[Option<CourseBest>; 5]> {
+        self.songs.get(&chart_identity(chart_key))
+    }
+
     pub fn high_score(&self, chart_key: &str) -> Option<(usize, i64)> {
-        let slots = self.songs.get(chart_key)?;
+        let slots = self.course_bests(chart_key)?;
         // OpenTaiko anchors the select high score on the course closest to
         // Normal that has a record.
         let mut best: Option<(usize, i64)> = None;
@@ -264,11 +343,80 @@ impl ScoreStore {
         }
         best
     }
+
+    pub fn is_favorite(&self, chart_key: &str) -> bool {
+        self.favorites.contains(&chart_identity(chart_key))
+    }
+
+    pub fn toggle_favorite(&mut self, chart_key: &str) -> bool {
+        let key = chart_identity(chart_key);
+        if self.favorites.remove(&key) {
+            false
+        } else {
+            self.favorites.insert(key);
+            true
+        }
+    }
+
+    pub fn recent_paths(&self) -> Vec<String> {
+        let mut recent = self
+            .songs
+            .iter()
+            .filter_map(|(path, courses)| {
+                courses
+                    .iter()
+                    .flatten()
+                    .map(|best| best.last_played_ms)
+                    .max()
+                    .filter(|played_at| *played_at > 0)
+                    .map(|played_at| (played_at, path.clone()))
+            })
+            .collect::<Vec<_>>();
+        recent.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        recent.into_iter().map(|(_, path)| path).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chart_ceiling_controls_saved_rank_medals_and_autoplay_guard() {
+        let mut store=ScoreStore::default();
+        assert_eq!(store.record_result("chart.tja",3,10,1_000_000,100,0,0,0,true,false,1_000_020),31);
+        assert_eq!(store.course_bests("chart.tja").unwrap()[3].unwrap().rank,5);
+        assert_eq!(store.record_result("chart.tja",3,10,1_000_020,100,0,0,0,true,false,1_000_020),34);
+        let best=store.course_bests("chart.tja").unwrap()[3].unwrap();
+        assert_eq!(best.rank,6);
+        assert_eq!(best.rank_ceiling,Some(1_000_020));
+        let medals=store.medals;
+        assert_eq!(store.record_result("chart.tja",3,10,2_000_000,100,0,0,0,true,true,1_000_020),0);
+        assert_eq!(store.medals,medals);
+        assert_eq!(store.course_bests("chart.tja").unwrap()[3],Some(best));
+    }
+
+    #[test]
+    fn legacy_rank_reconciliation_preserves_scores_clears_counts_and_survives_round_trip() {
+        let path=std::env::temp_dir().join(format!("tja-rank-ceiling-{}.dat",std::process::id()));
+        std::fs::write(&path,"medals=123\nsong\t/sdcard/chart.tja\ncourse\t3\t1000000\t6\t2\t7\t42\n").unwrap();
+        let mut store=ScoreStore::load(&path);
+        let old=store.course_bests("/storage/emulated/0/chart.tja").unwrap()[3].unwrap();
+        assert_eq!(old.rank_ceiling,None);
+        store.reconcile_rank_ceilings("/sdcard/chart.tja",&[0,0,0,1_000_020,0]);
+        let best=store.course_bests("/sdcard/chart.tja").unwrap()[3].unwrap();
+        assert_eq!(best.rank,5);
+        assert_eq!((best.score,best.clear,best.play_count,best.last_played_ms),(old.score,old.clear,old.play_count,old.last_played_ms));
+        assert_eq!(store.medals,123);
+        store.save(&path).unwrap();
+        let loaded=ScoreStore::load(&path);
+        assert_eq!(loaded.course_bests("/sdcard/chart.tja").unwrap()[3],Some(best));
+        assert_eq!(loaded.hud_counts(5).score_rank_counts,[0,0,0,0,0,1,0]);
+        // A later chart revision must not retroactively demote verified plays.
+        store.reconcile_rank_ceilings("/sdcard/chart.tja",&[0,0,0,2_000_000,0]);
+        assert_eq!(store.course_bests("/sdcard/chart.tja").unwrap()[3],Some(best));
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn rank_thresholds_follow_the_opentaiko_tiers() {
@@ -282,23 +430,47 @@ mod tests {
 
     #[test]
     fn clear_status_matches_the_full_combo_ladder() {
-        assert_eq!(clear_status(false, 0, 10), CLEAR_ASSISTED);
-        assert_eq!(clear_status(true, 3, 1), CLEAR_CLEARED);
-        assert_eq!(clear_status(true, 3, 0), CLEAR_FULL_COMBO);
-        assert_eq!(clear_status(true, 0, 0), CLEAR_PERFECT);
+        assert_eq!(clear_status(false, 0, 10, 0), CLEAR_ASSISTED);
+        assert_eq!(clear_status(true, 3, 1, 0), CLEAR_CLEARED);
+        assert_eq!(clear_status(true, 3, 0, 0), CLEAR_FULL_COMBO);
+        assert_eq!(clear_status(true, 0, 0, 0), CLEAR_PERFECT);
+        assert_eq!(clear_status(true, 0, 0, 1), CLEAR_CLEARED);
+        assert_eq!(clear_status(true, 3, 0, 1), CLEAR_CLEARED);
     }
 
     #[test]
     fn medal_formula_matches_the_result_stage_constants() {
         // Autoplay earns nothing, failed plays floor at 5.
-        assert_eq!(earned_medals(3, 10, 900_000, 100, 0, 5, false, true), 0);
-        assert_eq!(earned_medals(3, 10, 400_000, 100, 0, 5, false, false), 5);
+        assert_eq!(earned_medals(3, 10, 900_000, 100, 0, 5, false, true, 1_000_000), 0);
+        assert_eq!(earned_medals(3, 10, 400_000, 100, 0, 5, false, false, 1_000_000), 5);
         // Oni Lv10 all-perfect 1M: diffModifier=2.75 so
         // (int)(5 + (int)(2.75*5*1.0) + 3*2.75 + 3*2.75) = (int)34.5 = 34.
-        assert_eq!(earned_medals(3, 10, 1_000_000, 100, 0, 0, true, false), 34);
+        assert_eq!(earned_medals(3, 10, 1_000_000, 100, 0, 0, true, false, 1_000_000), 34);
         // Cleared with misses at 500k-600k: acc=(100*40/(100*50))^3=0.512,
         // 5 + (int)(2.75*5*0.512) + 0 + 0 = 12.
-        assert_eq!(earned_medals(3, 10, 550_000, 40, 0, 10, true, false), 12);
+        assert_eq!(earned_medals(3, 10, 550_000, 40, 0, 10, true, false, 1_000_000), 12);
+        assert_eq!(earned_medals(0, 3, 1_000_000, 100, 0, 0, true, false, 1_000_000), 19);
+        assert_eq!(earned_medals(3, 5, 1_000_000, 100, 0, 0, true, false, 1_000_000), 26);
+    }
+
+    #[test]
+    fn hud_counts_keep_all_seven_rank_tiers_and_separate_course_pads() {
+        let mut store = ScoreStore::default();
+        for course in 0..5 {
+            for (tier, score) in [499_999, 500_000, 600_000, 700_000, 800_000, 900_000, 950_000, 1_000_000]
+                .into_iter().enumerate()
+            {
+                store.record_result(&format!("/songs/{course}-{tier}.tja"), course, 5,
+                    score, 100, 0, 0, 0, true, false, 1_000_000);
+            }
+        }
+        for course in 0..5 {
+            let counts = store.hud_counts(course);
+            assert_eq!(counts.score_rank_counts, [1; 7], "course {course}");
+            assert_eq!(counts.crown_counts, [0, 0, 0, 8], "course {course}");
+        }
+        assert_eq!(store.hud_counts(5).score_rank_counts, [2; 7]);
+        assert_eq!(store.hud_counts(5).crown_counts, [0, 0, 0, 16]);
     }
 
     #[test]
@@ -306,7 +478,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tja-score-store-{}.txt", std::process::id()));
         let mut store = ScoreStore::default();
         assert_eq!(
-            store.record_result("/songs/mada.tja", 3, 10, 1_202_820, 999, 0, 0, true, false),
+            store.record_result("/songs/mada.tja", 3, 10, 1_202_820, 999, 0, 0, 0, true, false, 1_000_000),
             34
         );
         store.record_result(
@@ -317,38 +489,62 @@ mod tests {
             10,
             0,
             50,
+            0,
             false,
-            false,
-        );
-        store.record_result("/songs/visual.tja", 2, 5, 700_000, 60, 30, 0, true, false);
+            false, 1_000_000);
+        store.record_result("/songs/visual.tja", 2, 5, 700_000, 60, 30, 0, 0, true, false, 1_000_000);
         store.save(&path).expect("save");
         let loaded = ScoreStore::load(&path);
         assert_eq!(loaded.medals, store.medals);
-        let counts = loaded.hud_counts();
+        let counts = loaded.hud_counts(5);
         // Hard (diff 2, Lv5) full combo at 700k: sr tier 3 -> modifier 0, so
-        // (int)(5 + (int)(2.5*2.5*acc) + 2*2.5 + 0) = 13 with acc=0.8333^3.
-        let visual_medals = 13_i64;
+        // C# integer Lv5/2 is 2: (int)(5 + (int)(2.5*2*acc) + 2*2.5) = 12.
+        let visual_medals = 12_i64;
         assert_eq!(counts.medals, 34 + 5 + visual_medals);
-        // rank buckets: mada rank 6 -> bucket 7 clips out of the 7-slot row,
-        // hypernova below 500k -> bucket 0, visual 700k -> rank 2 -> bucket 3.
+        // The combined Oni/Ura board includes the 1M rank and excludes
+        // Normal/Hard records, which have their own score pads.
         let mut expected_ranks = [0i32; 7];
-        expected_ranks[0] += 1;
-        expected_ranks[3] += 1;
+        expected_ranks[6] = 1;
         assert_eq!(counts.score_rank_counts, expected_ranks);
-        // crowns: hypernova assisted, visual full combo, mada all perfect.
-        let expected_crowns = [1, 0, 1, 1];
+        let expected_crowns = [0, 0, 0, 1];
         assert_eq!(counts.crown_counts, expected_crowns);
+        assert_eq!(loaded.hud_counts(1).score_rank_counts, [0; 7]);
+        assert_eq!(loaded.hud_counts(1).crown_counts, [1, 0, 0, 0]);
+        assert_eq!(loaded.hud_counts(2).score_rank_counts, [0, 0, 1, 0, 0, 0, 0]);
         assert_eq!(loaded.high_score("/songs/mada.tja"), Some((3, 1_202_820)));
         assert_eq!(loaded.high_score("/songs/missing.tja"), None);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
+    fn autoplay_does_not_update_records_or_create_an_unplayed_course() {
+        let mut store = ScoreStore::default();
+        store.record_result("/songs/a.tja", 3, 6, 1440, 1, 0, 452, 0, false, false, 1_000_000);
+        let songs = store.songs.clone();
+        let medals = store.medals;
+        assert_eq!(store.record_result("/songs/a.tja", 3, 6, 1_004_560, 453, 0, 0, 0, true, true, 1_000_000), 0);
+        assert_eq!(store.record_result("/songs/new.tja", 4, 8, 1_200_000, 999, 0, 0, 0, true, true, 1_000_000), 0);
+        assert_eq!(store.songs, songs);
+        assert_eq!(store.medals, medals);
+    }
+
+    #[test]
+    fn mine_hit_cannot_save_a_full_combo_or_perfect_crown() {
+        let mut store = ScoreStore::default();
+        store.record_result("/songs/mines.tja", 3, 6, 1_000_000, 100, 0, 0, 1, true, false, 1_000_000);
+        let best = store.songs["/songs/mines.tja"][3].unwrap();
+        assert_eq!(best.clear, CLEAR_CLEARED);
+        assert_eq!(best.rank, 6);
+        store.record_result("/songs/mines.tja", 3, 6, 1_000_000, 100, 0, 0, 0, true, false, 1_000_000);
+        assert_eq!(store.songs["/songs/mines.tja"][3].unwrap().clear, CLEAR_PERFECT);
+    }
+
+    #[test]
     fn best_records_keep_the_higher_score_rank_and_clear() {
         let mut store = ScoreStore::default();
-        store.record_result("/songs/a.tja", 3, 10, 600_000, 50, 5, 5, true, false);
-        store.record_result("/songs/a.tja", 3, 10, 400_000, 10, 0, 90, false, false);
-        store.record_result("/songs/a.tja", 3, 10, 950_000, 90, 10, 0, true, false);
+        store.record_result("/songs/a.tja", 3, 10, 600_000, 50, 5, 5, 0, true, false, 1_000_000);
+        store.record_result("/songs/a.tja", 3, 10, 400_000, 10, 0, 90, 0, false, false, 1_000_000);
+        store.record_result("/songs/a.tja", 3, 10, 950_000, 90, 10, 0, 0, true, false, 1_000_000);
         let best = &store.songs["/songs/a.tja"][3].unwrap();
         assert_eq!(best.score, 950_000);
         assert_eq!(best.rank, 5);

@@ -9,7 +9,7 @@ pub mod ini;
 pub use font::{decimal_digits, draw_decimal, draw_text};
 use ini::Ini;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tja_core::{ScrollMode, TjaBar, TjaCourse, TjaNote};
 
 /// OpenTaiko's gameplay layout in the 1920x1080 skin space. Every field is a
@@ -47,9 +47,13 @@ pub struct GameplayLayout {
     /// Combo counter position in skin space (above the judge circle).
     pub combo_x: f32,
     pub combo_y: f32,
+    /// OpenTaiko Config.ini MinComboDrums; only the display is gated.
+    pub min_displayed_combo: u32,
     /// OpenTaiko displays ADLIB sprites only when the selected puchichara
     /// enables its ShowAdlib effect. TJA Pocket exposes that skin overlay.
     pub show_adlib: bool,
+    /// OpenTaiko stealth: 0 visible, 1 SENotes only, 2 fully hidden.
+    pub stealth: u8,
     /// OpenTaiko Config.ini `BigNotesJudge`; disabled by default.
     pub judge_big_notes: bool,
     /// OpenTaiko Config.ini `BigNotesWaitTime`, constrained to 1..100 ms.
@@ -82,7 +86,9 @@ impl Default for GameplayLayout {
             drum_flash_frames: 6,
             combo_x: 546.0,
             combo_y: 150.0,
+            min_displayed_combo: 10,
             show_adlib: false,
+            stealth: 0,
             judge_big_notes: false,
             big_note_wait_ms: 50.0,
         }
@@ -90,6 +96,10 @@ impl Default for GameplayLayout {
 }
 
 impl GameplayLayout {
+    pub fn displayed_combo(&self, actual_combo: u32) -> u32 {
+        if actual_combo >= self.min_displayed_combo { actual_combo } else { 0 }
+    }
+
     /// Uniform scale for aspect-fit blitting into a differently sized buffer
     /// (PLAN #4: aspect fit, never stretch).
     pub fn scaled(&self, factor: f32) -> GameplayLayout {
@@ -120,7 +130,16 @@ impl GameplayLayout {
 
     pub fn from_ini_with_overlay(text: &str, overlay: Option<&str>) -> GameplayLayout {
         let ini = Ini::with_overlay(text, overlay);
-        let d = GameplayLayout::default();
+        GameplayLayout::from_ini_values(&ini, GameplayLayout::default())
+    }
+
+    /// Parse a layout using skin-derived defaults, while keeping explicit
+    /// Gameplay/TjaPocket keys at higher priority.
+    pub fn from_ini_with_defaults(text: &str, defaults: GameplayLayout) -> GameplayLayout {
+        GameplayLayout::from_ini_values(&Ini::parse(text), defaults)
+    }
+
+    fn from_ini_values(ini: &Ini, d: GameplayLayout) -> GameplayLayout {
         GameplayLayout {
             resolution_x: ini.f32("Gameplay", "resolution_x", d.resolution_x),
             resolution_y: ini.f32("Gameplay", "resolution_y", d.resolution_y),
@@ -158,10 +177,16 @@ impl GameplayLayout {
                 as u32,
             combo_x: ini.f32("Gameplay", "combo_x", d.combo_x),
             combo_y: ini.f32("Gameplay", "combo_y", d.combo_y),
+            min_displayed_combo: ini.get("TjaPocket", "min_displayed_combo")
+                .or_else(|| ini.get("System", "MinComboDrums"))
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| (1..=99_999).contains(value))
+                .unwrap_or(d.min_displayed_combo),
             show_adlib: ini
                 .get("TjaPocket", "show_adlib")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
                 .unwrap_or(d.show_adlib),
+            stealth: d.stealth,
             judge_big_notes: ini
                 .get("TjaPocket", "judge_big_notes")
                 .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
@@ -349,6 +374,8 @@ pub struct TextureStorage {
     alpha_row_offsets: Vec<usize>,
     alpha_spans: Vec<AlphaSpan>,
     alpha_spans_indexed: bool,
+    fullscreen_three_to_two: OnceLock<Box<[u32]>>,
+    tiled_three_to_two: OnceLock<Option<Box<[u32]>>>,
 }
 
 impl Deref for Texture {
@@ -371,6 +398,43 @@ struct AlphaSpan {
 /// fast paths on large genre and difficulty backgrounds.
 fn non_identity_tint(tint: Option<u32>) -> Option<u32> {
     tint.filter(|color| color & 0x00FF_FFFF != 0x00FF_FFFF)
+}
+
+#[inline]
+fn copy_three_to_two(source: &[u32], destination: &mut [u32], pairs: usize, odd_adjust: bool) {
+    debug_assert!(pairs <= source.len() / 3);
+    debug_assert!(pairs <= destination.len() / 2);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{uint32x4x2_t, vld3q_u32, vst2q_u32};
+
+        let vector_pairs = pairs / 4 * 4;
+        let mut pair = 0;
+        // SAFETY: each vector load reads 12 words and the interleaved store
+        // writes 8; the slice-length assertions above bound both operations.
+        unsafe {
+            while pair < vector_pairs {
+                let triplets = vld3q_u32(source.as_ptr().add(pair * 3));
+                let second = if odd_adjust { triplets.2 } else { triplets.1 };
+                vst2q_u32(
+                    destination.as_mut_ptr().add(pair * 2),
+                    uint32x4x2_t(triplets.0, second),
+                );
+                pair += 4;
+            }
+        }
+        for pair in vector_pairs..pairs {
+            destination[pair * 2] = source[pair * 3];
+            destination[pair * 2 + 1] = source[pair * 3 + 1 + usize::from(odd_adjust)];
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    for pair in 0..pairs {
+        destination[pair * 2] = source[pair * 3];
+        destination[pair * 2 + 1] = source[pair * 3 + 1 + usize::from(odd_adjust)];
+    }
 }
 
 impl Texture {
@@ -456,6 +520,8 @@ impl Texture {
             alpha_row_offsets,
             alpha_spans,
             alpha_spans_indexed,
+            fullscreen_three_to_two: OnceLock::new(),
+            tiled_three_to_two: OnceLock::new(),
         }))
     }
 
@@ -469,6 +535,118 @@ impl Texture {
     #[doc(hidden)]
     pub fn shared_storage(&self) -> Arc<TextureStorage> {
         Arc::clone(&self.0)
+    }
+
+    /// Draws an opaque 3:2 texture tiled horizontally at a source-pixel offset.
+    /// Returns false when this exact nearest-neighbour path does not apply.
+    #[doc(hidden)]
+    pub fn blit_tiled_three_to_two(
+        &self,
+        frame: &mut Frame,
+        scroll: f32,
+        second_tile_x: f32,
+    ) -> bool {
+        if !self.opaque
+            || self.width % 3 != 0
+            || self.height % 3 != 0
+            || self.width / 3 * 2 != frame.width
+            || self.height / 3 * 2 != frame.height
+            || frame.draw_opacity() != 1.0
+            || !scroll.is_finite()
+            || scroll < 0.0
+            || scroll >= self.width as f32
+            || !second_tile_x.is_finite()
+        {
+            return false;
+        }
+
+        let Some(pixel_count) = frame.width.checked_mul(frame.height) else {
+            return false;
+        };
+        // Keep the six-phase cache at 720p or below; larger frames
+        // use the existing resampler to bound each texture's extra memory.
+        if pixel_count > 1280 * 720 || frame.pixels.len() < pixel_count {
+            return false;
+        }
+
+        let cache = self.0.tiled_three_to_two.get_or_init(|| {
+            let Some(cache_len) = pixel_count.checked_mul(6) else {
+                return None;
+            };
+            let mut cache = Vec::new();
+            cache.try_reserve_exact(cache_len).ok()?;
+            cache.resize(cache_len, 0);
+
+            for variant in 0..6 {
+                let source_x_offset = variant / 2;
+                let odd_phase = variant % 2;
+                let variant_start = variant * pixel_count;
+                for y in 0..frame.height {
+                    let source_y = y / 2 * 3 + y % 2;
+                    let source_row_start = source_y * self.width;
+                    let target_row_start = variant_start + y * frame.width;
+                    for x in 0..frame.width {
+                        let source_x = x / 2 * 3
+                            + x % 2
+                            + source_x_offset
+                            + usize::from(x % 2 == 1) * odd_phase;
+                        let source_x = if source_x >= self.width {
+                            source_x - self.width
+                        } else {
+                            source_x
+                        };
+                        cache[target_row_start + x] = self.pixels[source_row_start + source_x];
+                    }
+                }
+            }
+            Some(cache.into_boxed_slice())
+        });
+        let Some(cache) = cache.as_deref() else {
+            return false;
+        };
+
+        let whole_scroll = scroll.floor() as usize;
+        let variant = whole_scroll % 3 * 2 + usize::from(scroll.fract() >= 0.5);
+        let variant_start = variant * pixel_count;
+        let shift = (whole_scroll / 3 * 2) % frame.width;
+        for y in 0..frame.height {
+            let row_start = variant_start + y * frame.width;
+            let source_row = &cache[row_start..row_start + frame.width];
+            let target_start = y * frame.width;
+            let target_row = &mut frame.pixels[target_start..target_start + frame.width];
+            let first_len = frame.width - shift;
+            target_row[..first_len].copy_from_slice(&source_row[shift..]);
+            if shift != 0 {
+                target_row[first_len..].copy_from_slice(&source_row[..shift]);
+            }
+            if second_tile_x >= 0.0 && second_tile_x < frame.width as f32 {
+                let second_start = second_tile_x as usize;
+                let second_row_start = y * frame.width;
+                let second_row = &cache[second_row_start..second_row_start + frame.width];
+                target_row[second_start..]
+                    .copy_from_slice(&second_row[..frame.width - second_start]);
+            }
+        }
+        true
+    }
+
+    /// Prepares the bounded 3:2 tiled cache on a loading thread before drawing.
+    #[doc(hidden)]
+    pub fn prepare_tiled_three_to_two(&self) -> bool {
+        if !self.opaque || self.width % 3 != 0 || self.height % 3 != 0 {
+            return false;
+        }
+        let width = self.width / 3 * 2;
+        let height = self.height / 3 * 2;
+        let Some(pixel_count) = width.checked_mul(height) else {
+            return false;
+        };
+        if pixel_count > 1280 * 720 {
+            return false;
+        }
+        let mut pixels = vec![0; pixel_count];
+        let mut frame = Frame::new(&mut pixels, width, height);
+        self.blit_tiled_three_to_two(&mut frame, 0.0, width as f32)
     }
 
     /// Solid-colour texture (used for empty fallbacks).
@@ -624,8 +802,10 @@ impl Texture {
         );
     }
 
+    /// Apply local horizontal mirroring before screen-space rotation, with
+    /// the same blend modes as the unmirrored sprite path.
     #[allow(clippy::too_many_arguments)]
-    fn blit_rotated_with_opacity_tint_blend_flip(
+    pub fn blit_rotated_with_opacity_tint_blend_flip(
         &self,
         frame: &mut Frame,
         sx: usize,
@@ -1043,10 +1223,8 @@ impl Texture {
         // remove the per-pixel float stepping for the overwhelmingly common
         // unit-scale sprite blits.  This is especially important for the
         // tiled SimpleStyle background (dozens of 492x231 copies per frame).
-        // Partial-alpha and tinted paths still use the general compositor.
+        // Fades and tint use the same row spans and source coordinates.
         if blend_mode == BlendMode::Normal
-            && opacity == 1.0
-            && tint.is_none()
             && (dw - sw as f32).abs() < f32::EPSILON
             && (dh - sh as f32).abs() < f32::EPSILON
         {
@@ -1057,7 +1235,31 @@ impl Texture {
             let source_x_start = sx + ((x0 - dx).max(0.0) as usize);
             let source_y_start = sy + ((y0 - dy).max(0.0) as usize);
             if source_x_start + x_count <= self.width && source_y_start + y_count <= self.height {
-                if self.opaque {
+                let copy_opaque = opacity == 1.0 && tint.is_none();
+                let compose = |dst: u32, source: u32| {
+                    let alpha = source >> 24;
+                    if alpha == 0 {
+                        return dst;
+                    }
+                    let color = tint.map_or(source, |tint| {
+                        (alpha << 24)
+                            | (red(source) * red(tint) / 255) << 16
+                            | (green(source) * green(tint) / 255) << 8
+                            | (blue(source) * blue(tint) / 255)
+                    });
+                    if alpha == 255 && opacity == 1.0 {
+                        color
+                    } else {
+                        blend(
+                            dst,
+                            red(color),
+                            green(color),
+                            blue(color),
+                            alpha as f32 / 255.0 * opacity,
+                        )
+                    }
+                };
+                if self.opaque && copy_opaque {
                     for row in 0..y_count {
                         let source_start = (source_y_start + row) * self.width + source_x_start;
                         let target_start = (y_start + row) * frame.width + x_start;
@@ -1094,30 +1296,12 @@ impl Texture {
                             let source = &self.pixels[source_start..source_start + length];
                             let target =
                                 &mut frame.pixels[destination_start..destination_start + length];
-                            if span.opaque {
+                            if span.opaque && copy_opaque {
                                 target.copy_from_slice(source);
                             } else {
                                 for (dst, &color) in target.iter_mut().zip(source) {
-                                    *dst = blend(
-                                        *dst,
-                                        red(color),
-                                        green(color),
-                                        blue(color),
-                                        (color >> 24) as f32 / 255.0,
-                                    );
+                                    *dst = compose(*dst, color);
                                 }
-                            }
-                        }
-                    }
-                } else if self.binary_alpha {
-                    for row in 0..y_count {
-                        let source_start = (source_y_start + row) * self.width + source_x_start;
-                        let target_start = (y_start + row) * frame.width + x_start;
-                        let source = &self.pixels[source_start..source_start + x_count];
-                        let target = &mut frame.pixels[target_start..target_start + x_count];
-                        for (dst, &color) in target.iter_mut().zip(source) {
-                            if color >> 24 == 0xFF {
-                                *dst = color;
                             }
                         }
                     }
@@ -1128,18 +1312,7 @@ impl Texture {
                         let source = &self.pixels[source_start..source_start + x_count];
                         let target = &mut frame.pixels[target_start..target_start + x_count];
                         for (dst, &color) in target.iter_mut().zip(source) {
-                            let alpha = color >> 24;
-                            if alpha == 0xFF {
-                                *dst = color;
-                            } else if alpha != 0 {
-                                *dst = blend(
-                                    *dst,
-                                    red(color),
-                                    green(color),
-                                    blue(color),
-                                    alpha as f32 / 255.0,
-                                );
-                            }
+                            *dst = compose(*dst, color);
                         }
                     }
                 }
@@ -1163,6 +1336,389 @@ impl Texture {
             && opacity == 1.0
             && tint.is_none()
             && self.binary_alpha;
+        let fullscreen_three_to_two = dx == 0.0
+            && dy == 0.0
+            && dw == frame.width as f32
+            && dh == frame.height as f32
+            && x0 == 0.0
+            && y0 == 0.0
+            && x1 == frame.width as f32
+            && y1 == frame.height as f32
+            && frame.width % 2 == 0
+            && frame.height % 2 == 0
+            && self.width == frame.width + frame.width / 2
+            && self.height == frame.height + frame.height / 2
+            && sx == 0
+            && sy == 0
+            && sw == self.width
+            && sh == self.height;
+        // A 1920x1080 menu background is shown in a 1280x720 SurfaceView on
+        // 720p devices. Preserve the exact nearest-neighbour 3:2 samples and
+        // avoid float stepping for both opaque backgrounds and sparse HUDs.
+        if opaque && fullscreen_three_to_two {
+            frame
+                .pixels
+                .copy_from_slice(self.fullscreen_three_to_two.get_or_init(|| {
+                    let width = self.width / 3 * 2;
+                    let height = self.height / 3 * 2;
+                    let mut scaled = vec![0; width * height];
+                    for y in (0..height).step_by(2) {
+                        let source_y = y / 2 * 3;
+                        for row_offset in 0..2 {
+                            let source_row_start = (source_y + row_offset) * self.width;
+                            let source_row =
+                                &self.pixels[source_row_start..source_row_start + self.width];
+                            let target_row_start = (y + row_offset) * width;
+                            let target_row =
+                                &mut scaled[target_row_start..target_row_start + width];
+                            copy_three_to_two(source_row, target_row, width / 2, false);
+                        }
+                    }
+                    scaled.into_boxed_slice()
+                }));
+            return;
+        }
+        if blend_mode == BlendMode::Normal
+            && opacity == 1.0
+            && tint.is_none()
+            && self.alpha_spans_indexed
+            && fullscreen_three_to_two
+        {
+            for y in 0..frame.height {
+                let source_y = y / 2 * 3 + y % 2;
+                let row_start = self.alpha_row_offsets[source_y];
+                let row_end = self.alpha_row_offsets[source_y + 1];
+                let destination_row_start = y * frame.width;
+                for span in &self.alpha_spans[row_start..row_end] {
+                    let destination_x_start = (span.start * 2 + 2) / 3;
+                    let destination_x_end = (span.end * 2 + 2) / 3;
+                    for x in destination_x_start..destination_x_end {
+                        let source_x = x / 2 * 3 + x % 2;
+                        let color = self.pixels[source_y * self.width + source_x];
+                        let destination = &mut frame.pixels[destination_row_start + x];
+                        if span.opaque {
+                            *destination = color;
+                        } else {
+                            *destination = blend(
+                                *destination,
+                                red(color),
+                                green(color),
+                                blue(color),
+                                (color >> 24) as f32 / 255.0,
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if blend_mode == BlendMode::Normal
+            && self.alpha_spans_indexed
+            && dw * 1.5 == sw as f32
+            && dh * 1.5 == sh as f32
+        {
+            // Scaled sprite sheets commonly contain long transparent gaps.
+            // Map only their indexed source spans into the destination, while
+            // retaining the same nearest-neighbour samples as the full scan.
+            let source_x = ((x0 - dx) * 1.5).max(0.0);
+            let source_y = ((y0 - dy) * 1.5).max(0.0);
+            let source_x_base = source_x as usize;
+            let source_y_base = source_y as usize;
+            let source_x_odd_adjust = source_x - source_x_base as f32 >= 0.5;
+            let source_y_odd_adjust = source_y - source_y_base as f32 >= 0.5;
+            let first_sample_at_least = |target: usize| {
+                let source_delta = target.saturating_sub(source_x_base);
+                let pair_start = source_delta / 3 * 2;
+                let remainder = source_delta % 3;
+                let extra = if source_x_odd_adjust {
+                    usize::from(remainder != 0)
+                } else {
+                    remainder
+                };
+                pair_start.saturating_add(extra).min(x_count)
+            };
+            let last_x = x_count - 1;
+            let last_source_x_offset = last_x / 2 * 3
+                + if last_x % 2 == 1 {
+                    1 + usize::from(source_x_odd_adjust)
+                } else {
+                    0
+                };
+            let visible_source_x_start = sx + source_x_base.min(sw - 1);
+            let visible_source_x_end = sx
+                + source_x_base
+                    .saturating_add(last_source_x_offset)
+                    .min(sw - 1)
+                + 1;
+
+            for row in 0..y_count {
+                let pair = row / 2;
+                let source_y_offset =
+                    pair * 3 + row % 2 + usize::from(row % 2 == 1 && source_y_odd_adjust);
+                let source_row = sy + (source_y_base + source_y_offset).min(sh - 1);
+                let span_start = self.alpha_row_offsets[source_row];
+                let span_end = self.alpha_row_offsets[source_row + 1];
+                let row_spans = &self.alpha_spans[span_start..span_end];
+                let first_span =
+                    row_spans.partition_point(|span| span.end <= visible_source_x_start);
+                let destination_row = (y_start + row) * frame.width + x_start;
+                for span in &row_spans[first_span..] {
+                    if span.start >= visible_source_x_end {
+                        break;
+                    }
+                    let source_start = span.start.saturating_sub(sx);
+                    let source_end = span.end.saturating_sub(sx).min(sw);
+                    if source_start >= source_end {
+                        continue;
+                    }
+                    let destination_start = first_sample_at_least(source_start);
+                    let destination_end = if source_end == sw {
+                        x_count
+                    } else {
+                        first_sample_at_least(source_end)
+                    };
+                    if destination_start >= destination_end {
+                        continue;
+                    }
+                    let mut x = destination_start;
+                    while x < destination_end {
+                        let pair = x / 2;
+                        let source_x_offset = source_x_base
+                            + pair * 3
+                            + usize::from(x % 2 == 1) * (1 + usize::from(source_x_odd_adjust));
+                        let source_column = sx + source_x_offset.min(sw - 1);
+                        let color = self.pixels[source_row * self.width + source_column];
+                        let alpha = color >> 24;
+                        let color = tint.map_or(color, |tint| {
+                            (alpha << 24)
+                                | (red(color) * red(tint) / 255) << 16
+                                | (green(color) * green(tint) / 255) << 8
+                                | (blue(color) * blue(tint) / 255)
+                        });
+                        let destination = &mut frame.pixels[destination_row + x];
+                        *destination = if alpha == 0xFF && opacity == 1.0 {
+                            color
+                        } else {
+                            blend_colors_with_mode(
+                                *destination,
+                                red(color),
+                                green(color),
+                                blue(color),
+                                (alpha as f32 / 255.0) * opacity,
+                                BlendMode::Normal,
+                            )
+                        };
+                        x += 1;
+                    }
+                }
+            }
+            return;
+        }
+        if self.opaque
+            && opacity == 1.0
+            && blend_mode == BlendMode::Normal
+            && dw * 1.5 == sw as f32
+            && dh * 1.5 == sh as f32
+        {
+            // Keep the exact nearest-neighbour sample pattern for opaque
+            // 3:2-scaled images, including fractional scrolling offsets.
+            let source_x = ((x0 - dx) * 1.5).max(0.0);
+            let source_y = ((y0 - dy) * 1.5).max(0.0);
+            let source_x_base = source_x as usize;
+            let source_y_base = source_y as usize;
+            let source_x_odd_adjust = source_x - source_x_base as f32 >= 0.5;
+            let source_y_odd_adjust = source_y - source_y_base as f32 >= 0.5;
+            let apply_tint = |color: u32, tint: u32| {
+                (color & 0xFF00_0000)
+                    | (red(color) * red(tint) / 255) << 16
+                    | (green(color) * green(tint) / 255) << 8
+                    | (blue(color) * blue(tint) / 255)
+            };
+            for row in 0..y_count {
+                let source_y_offset =
+                    row / 2 * 3 + row % 2 + usize::from(row % 2 == 1 && source_y_odd_adjust);
+                let source_row = (sy + (source_y_base + source_y_offset).min(sh - 1)) * self.width;
+                let destination_row = (y_start + row) * frame.width + x_start;
+                let pair_count = x_count / 2;
+                if let Some(tint) = tint {
+                    for pair in 0..pair_count {
+                        let source_pair = source_x_base + pair * 3;
+                        let first_x = sx + source_pair.min(sw - 1);
+                        let second_x = sx
+                            + (source_pair + if source_x_odd_adjust { 2 } else { 1 }).min(sw - 1);
+                        let destination_pair = destination_row + pair * 2;
+                        frame.pixels[destination_pair] =
+                            apply_tint(self.pixels[source_row + first_x], tint);
+                        frame.pixels[destination_pair + 1] =
+                            apply_tint(self.pixels[source_row + second_x], tint);
+                    }
+                    if x_count % 2 == 1 {
+                        let source_x = sx + (source_x_base + pair_count * 3).min(sw - 1);
+                        frame.pixels[destination_row + pair_count * 2] =
+                            apply_tint(self.pixels[source_row + source_x], tint);
+                    }
+                } else {
+                    // SIMD consumes complete triplets, including the unused
+                    // third pixel. Keep a partial triplet on the scalar tail.
+                    let safe_pairs = pair_count.min(sw.saturating_sub(source_x_base) / 3);
+                    let vectorized_pairs = if safe_pairs >= 4 {
+                        let source_start = source_row + sx + source_x_base;
+                        copy_three_to_two(
+                            &self.pixels[source_start..],
+                            &mut frame.pixels[destination_row..destination_row + safe_pairs * 2],
+                            safe_pairs,
+                            source_x_odd_adjust,
+                        );
+                        safe_pairs
+                    } else {
+                        0
+                    };
+                    for pair in vectorized_pairs..pair_count {
+                        let source_pair = source_x_base + pair * 3;
+                        let first_x = sx + source_pair.min(sw - 1);
+                        let second_x = sx
+                            + (source_pair + if source_x_odd_adjust { 2 } else { 1 }).min(sw - 1);
+                        let destination_pair = destination_row + pair * 2;
+                        frame.pixels[destination_pair] = self.pixels[source_row + first_x];
+                        frame.pixels[destination_pair + 1] = self.pixels[source_row + second_x];
+                    }
+                    if x_count % 2 == 1 {
+                        let source_x = sx + (source_x_base + pair_count * 3).min(sw - 1);
+                        frame.pixels[destination_row + pair_count * 2] =
+                            self.pixels[source_row + source_x];
+                    }
+                }
+            }
+            return;
+        }
+        if dw * 1.5 == sw as f32 && dh * 1.5 == sh as f32 {
+            // Highly fragmented masks exceed the bounded alpha-span index.
+            // Keep their fallback allocation-free, but use the exact 3:2
+            // nearest-neighbour sequence instead of float stepping per pixel.
+            let source_x = ((x0 - dx) * 1.5).max(0.0);
+            let source_y = ((y0 - dy) * 1.5).max(0.0);
+            let source_x_base = source_x as usize;
+            let source_y_base = source_y as usize;
+            let source_x_odd_adjust = source_x - source_x_base as f32 >= 0.5;
+            let source_y_odd_adjust = source_y - source_y_base as f32 >= 0.5;
+            let draw_sample = |source_index: usize, destination: &mut u32| {
+                let source = self.pixels[source_index];
+                let alpha = source >> 24;
+                if alpha == 0 {
+                    return;
+                }
+                let color = tint.map_or(source, |tint| {
+                    (alpha << 24)
+                        | (red(source) * red(tint) / 255) << 16
+                        | (green(source) * green(tint) / 255) << 8
+                        | (blue(source) * blue(tint) / 255)
+                });
+                *destination = if alpha == 0xFF && opacity == 1.0 && blend_mode == BlendMode::Normal
+                {
+                    color
+                } else {
+                    blend_colors_with_mode(
+                        *destination,
+                        red(color),
+                        green(color),
+                        blue(color),
+                        (alpha as f32 / 255.0) * opacity,
+                        blend_mode,
+                    )
+                };
+            };
+            let pair_count = x_count / 2;
+            for row in 0..y_count {
+                let source_y_offset =
+                    row / 2 * 3 + row % 2 + usize::from(row % 2 == 1 && source_y_odd_adjust);
+                let source_row =
+                    (sy + source_y_base.saturating_add(source_y_offset).min(sh - 1)) * self.width;
+                let destination_row = (y_start + row) * frame.width + x_start;
+                for pair in 0..pair_count {
+                    let source_pair = source_x_base.saturating_add(pair * 3);
+                    let first_x = source_pair.min(sw - 1);
+                    let second_x = source_pair
+                        .saturating_add(1 + usize::from(source_x_odd_adjust))
+                        .min(sw - 1);
+                    draw_sample(
+                        source_row + sx + first_x,
+                        &mut frame.pixels[destination_row + pair * 2],
+                    );
+                    draw_sample(
+                        source_row + sx + second_x,
+                        &mut frame.pixels[destination_row + pair * 2 + 1],
+                    );
+                }
+                if x_count % 2 == 1 {
+                    let source_x = source_x_base.saturating_add(pair_count * 3).min(sw - 1);
+                    draw_sample(
+                        source_row + sx + source_x,
+                        &mut frame.pixels[destination_row + pair_count * 2],
+                    );
+                }
+            }
+            return;
+        }
+        if blend_mode == BlendMode::Normal && self.alpha_spans_indexed && !opaque && x_count <= 2048 {
+            // Preserve the accumulated float samples exactly, then reuse them
+            // across rows. Indexed sprites skip transparent gaps at any scale,
+            // including the result clouds' 0.65 scale. Wider views retain the
+            // existing scan; the bounded stack buffer avoids hot-path allocation.
+            let mut columns = [0usize; 2048];
+            let columns = &mut columns[..x_count];
+            let mut source_x = ((x0 - dx) * xr).max(0.0);
+            for column in columns.iter_mut() {
+                *column = sx + (source_x as usize).min(sw - 1);
+                source_x += xr;
+            }
+            let mut source_y = ((y0 - dy) * yr).max(0.0);
+            for row in 0..y_count {
+                let source_row = sy + (source_y as usize).min(sh - 1);
+                let spans = &self.alpha_spans[self.alpha_row_offsets[source_row]
+                    ..self.alpha_row_offsets[source_row + 1]];
+                let destination_row = (y_start + row) * frame.width + x_start;
+                for span in spans {
+                    let start = columns.partition_point(|&column| column < span.start);
+                    let end = columns.partition_point(|&column| column < span.end);
+                    for x in start..end {
+                        let color = self.pixels[source_row * self.width + columns[x]];
+                        let alpha = color >> 24;
+                        let color = tint.map_or(color, |tint| {
+                            (alpha << 24) | (red(color) * red(tint) / 255) << 16
+                                | (green(color) * green(tint) / 255) << 8
+                                | (blue(color) * blue(tint) / 255)
+                        });
+                        let destination = &mut frame.pixels[destination_row + x];
+                        *destination = if alpha == 0xFF && opacity == 1.0 {
+                            color
+                        } else {
+                            blend_colors_with_mode(*destination, red(color), green(color), blue(color),
+                                alpha as f32 / 255.0 * opacity, BlendMode::Normal)
+                        };
+                    }
+                }
+                source_y += yr;
+            }
+            return;
+        }
+        if opaque {
+            // Opaque textures can skip alpha inspection and blending at every
+            // scale. Keep the same float nearest-neighbour sample sequence as
+            // the general compositor, but write each sampled pixel directly.
+            let mut source_y = ((y0 - dy) * yr).max(0.0);
+            for row in 0..y_count {
+                let source_row = (sy + (source_y as usize).min(sh - 1)) * self.width + sx;
+                let destination_row = (y_start + row) * frame.width + x_start;
+                let mut source_x = ((x0 - dx) * xr).max(0.0);
+                for destination in &mut frame.pixels[destination_row..destination_row + x_count] {
+                    let source_column = (source_x as usize).min(sw - 1);
+                    *destination = self.pixels[source_row + source_column];
+                    source_x += xr;
+                }
+                source_y += yr;
+            }
+            return;
+        }
         if binary_alpha {
             // Carry source coordinates forward instead of recomputing the
             // same subtraction/multiply for every pixel of the animated
@@ -1207,7 +1763,7 @@ impl Texture {
                 });
                 let alpha = (a as f32 / 255.0) * opacity;
                 let index = y * frame.width + x;
-                frame.pixels[index] = if a == 0xFF && opacity == 1.0 {
+                frame.pixels[index] = if a == 0xFF && opacity == 1.0 && blend_mode == BlendMode::Normal {
                     color
                 } else {
                     blend_colors_with_mode(
@@ -1344,24 +1900,67 @@ pub struct HitEffectDraw {
     pub column: usize,
 }
 
+/// CActImplFireworks at the judgement point, separate from soul arrival FX.
+#[derive(Clone, Copy, Debug)]
+pub struct HitImpactDraw {
+    pub face_frame: Option<usize>,
+    pub small_frame: Option<usize>,
+    pub big_frame: Option<usize>,
+    pub good: bool,
+    pub big: bool,
+    pub position_offset: (f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JudgePopupDraw {
+    pub row: usize,
+    pub elapsed_ms: f32,
+}
+
 /// One gameplay frame's drawable state.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub struct RunnerDraw {pub x:f32,pub elapsed_ms:f32,pub miss:bool,pub seed:u32}
+
 #[derive(Clone)]
 pub struct SceneState {
+    pub runners: Vec<RunnerDraw>,
+    /// (previous route, target route, audio-clock age in milliseconds).
+    pub branch: Option<(i32, i32, f32)>,
+    pub judge_popups: Vec<JudgePopupDraw>,
+    /// Authored-coordinate JPOS displacement, shared by all queued popups.
+    pub judge_position_offset: (f32,f32),
     pub notes: Vec<NoteDraw>,
     pub flying_notes: Vec<FlyingNoteDraw>,
     pub hit_effects: Vec<HitEffectDraw>,
+    pub hit_impacts: Vec<HitImpactDraw>,
     /// Bar-line x positions at the current clock time.
     pub bars: Vec<f32>,
     /// Audio-clock pixels/second for each matching bar position.
     pub bar_velocities: Vec<f32>,
+    pub branch_bars: Vec<bool>,
     pub don_flash: bool,
     pub kat_flash: bool,
+    /// OpenTaiko Mtaiko pad brightness in Don-left, Don-right, Ka-left,
+    /// Ka-right order. Each pad decays independently after an input.
+    /// Input order: Don-left, Don-right, Ka-left, Ka-right. The skin renderer
+    /// reorders these four independent counters to OpenTaiko's draw order.
+    pub taiko_pad_brightness: [u8; 4],
+    /// LaneFlash draw order: red, blue, then the successful-hit yellow layer.
+    pub lane_flash_opacity: [u8; 3],
     /// GOGO time active (lane background swap).
     pub gogo: bool,
+    pub gogo_effect: Option<GogoEffectDraw>,
     /// Current combo count (0 hides the counter).
     pub combo: u32,
+    /// CStage Chara_MissCount, independent of score counters and rolls.
+    pub character_misses: u32,
+    pub combo_animation: ComboAnimationFrame,
     /// Current score shown by the gameplay skin.
     pub score: u64,
+    /// CActImplScore bounce counter age (13ms steps); absent before any add.
+    pub score_pulse_elapsed_ms: Option<f32>,
+    /// Ages of independently triggered CActImplScoreRank counters.
+    pub score_rank_elapsed_ms: [Option<f32>; 7],
     /// Most recent score increment and its audio-clock age.
     pub score_add: u64,
     pub score_add_elapsed_ms: f32,
@@ -1376,7 +1975,98 @@ pub struct SceneState {
     pub perfect: i64,
     pub good: i64,
     pub bad: i64,
+    pub mine: i64,
     pub roll_hits: i64,
+    pub firework_flights: Vec<FlyingNoteDraw>,
+    pub roll_hud: Option<RollHudDraw>,
+    pub balloon_actor: Option<BalloonActorDraw>,
+    pub kusudama: Option<KusudamaDraw>,
+}
+
+/// Frozen CAct演奏Combo共通 counters, shared by CPU and sprite rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComboAnimationFrame {
+    pub bounce_tick: u8,
+    pub effect_tick: u8,
+}
+
+impl Default for ComboAnimationFrame {
+    fn default() -> Self {
+        Self { bounce_tick: 12, effect_tick: 0 }
+    }
+}
+
+/// Advance the source's 12 ms bounce and 16 ms/36-step sparkle on song time.
+/// Sampling is read-only; extra display callbacks cannot change either phase.
+pub struct ComboAnimation {
+    epoch_ms: f64,
+    boundary_ms: f64,
+    bounce_tick: u8,
+}
+
+impl ComboAnimation {
+    pub fn new(epoch_ms: f64) -> Self {
+        Self { epoch_ms, boundary_ms: epoch_ms, bounce_tick: 0 }
+    }
+
+    fn bounce_steps(&self, time_ms: f64) -> f64 {
+        ((time_ms - self.boundary_ms).max(0.0) / 12.0).floor()
+    }
+
+    pub fn note_hit(&mut self, time_ms: f64) {
+        let steps = self.bounce_steps(time_ms);
+        // Setting CurrentValue in the original does not reset the timer's
+        // fractional phase. A hit while running restarts at 1, otherwise 0.
+        self.bounce_tick = if self.bounce_tick as f64 + steps < 12.0 { 1 } else { 0 };
+        self.boundary_ms += steps * 12.0;
+    }
+
+    pub fn frame(&self, time_ms: f64) -> ComboAnimationFrame {
+        ComboAnimationFrame {
+            bounce_tick: (self.bounce_tick as f64 + self.bounce_steps(time_ms)).min(12.0) as u8,
+            effect_tick: (((time_ms - self.epoch_ms).max(0.0) / 16.0).floor() % 36.0) as u8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RollHudDraw {
+    pub kind: tja_core::NoteType,
+    pub hits: i64,
+    pub total: i32,
+    pub frame_elapsed_ms: f32,
+    pub hit_elapsed_ms: f32,
+    /// JPOS displacement in the authored skin coordinate space.
+    pub position_offset: (f32, f32),
+}
+
+/// One audio-clocked GOGO cue, shared by CPU and sprite renderers. The splash
+/// outlives its range; the looping fire phase belongs to stage activation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GogoEffectDraw {
+    pub elapsed_ms: f64,
+    pub animation_ms: f64,
+    /// JPOS displacement in authored skin coordinates.
+    pub position_offset: (f32, f32),
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BalloonActorDraw {
+    pub kind: tja_core::NoteType,
+    pub phase: usize,
+    pub elapsed_ms: f32,
+    /// Time since the note head; Kusudama's 0..1000 entry counter ticks at 0.4ms.
+    pub entry_elapsed_ms: f32,
+    pub position_offset: (f32, f32),
+}
+
+/// The note head and its result survive missed display frames; renderers own
+/// the Lua VM and never run script/image work in the judgement/audio callback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KusudamaDraw {
+    pub note_id: u32,
+    pub start_time_ms: f64,
+    pub now_ms: f64,
+    pub outcome: Option<(bool, f64)>,
 }
 
 /// Stable gameplay draw order shared by the CPU renderer and future GPU
@@ -1406,17 +2096,30 @@ pub const GAMEPLAY_DRAW_ORDER: [GameplayLayer; 7] = [
 impl SceneState {
     pub fn empty() -> SceneState {
         SceneState {
+            branch: None,
+            runners: Vec::new(),
+            judge_popups: Vec::new(),
+            judge_position_offset: (0.0,0.0),
             notes: Vec::new(),
             flying_notes: Vec::new(),
             hit_effects: Vec::new(),
+            hit_impacts: Vec::new(),
             bars: Vec::new(),
             bar_velocities: Vec::new(),
+            branch_bars: Vec::new(),
             don_flash: false,
             kat_flash: false,
+            taiko_pad_brightness: [0; 4],
+            lane_flash_opacity: [0; 3],
             gogo: false,
+            gogo_effect: None,
             combo: 0,
+            character_misses: 0,
+            combo_animation: ComboAnimationFrame::default(),
             score: 0,
+            score_rank_elapsed_ms: [None; 7],
             score_add: 0,
+            score_pulse_elapsed_ms: None,
             score_add_elapsed_ms: 0.0,
             gauge: 0.0,
             hit_effect_elapsed_ms: -1.0,
@@ -1424,7 +2127,12 @@ impl SceneState {
             perfect: 0,
             good: 0,
             bad: 0,
+            mine: 0,
             roll_hits: 0,
+            firework_flights: Vec::with_capacity(32),
+            roll_hud: None,
+            balloon_actor: None,
+            kusudama: None,
         }
     }
 
@@ -1432,17 +2140,28 @@ impl SceneState {
     /// The gameplay renderer calls this from its hot path; keeping capacity
     /// here avoids a fresh allocation on every frame.
     pub fn clear(&mut self) {
+        self.runners.clear();
+        self.judge_popups.clear();
+        self.judge_position_offset = (0.0,0.0);
         self.notes.clear();
         self.flying_notes.clear();
         self.hit_effects.clear();
+        self.hit_impacts.clear();
         self.bars.clear();
         self.bar_velocities.clear();
+        self.branch_bars.clear();
         self.don_flash = false;
         self.kat_flash = false;
+        self.taiko_pad_brightness = [0; 4];
+        self.lane_flash_opacity = [0; 3];
         self.gogo = false;
+        self.gogo_effect = None;
         self.combo = 0;
+        self.combo_animation = ComboAnimationFrame::default();
         self.score = 0;
+        self.score_rank_elapsed_ms = [None; 7];
         self.score_add = 0;
+        self.score_pulse_elapsed_ms = None;
         self.score_add_elapsed_ms = 0.0;
         self.gauge = 0.0;
         self.hit_effect_elapsed_ms = -1.0;
@@ -1450,7 +2169,23 @@ impl SceneState {
         self.perfect = 0;
         self.good = 0;
         self.bad = 0;
+        self.mine = 0;
         self.roll_hits = 0;
+        self.firework_flights.clear();
+        self.roll_hud = None;
+        self.balloon_actor = None;
+        self.kusudama = None;
+    }
+
+    /// CAct演奏Combo共通: a miss or mine overrides the good/all-perfect guide.
+    pub fn combo_guide_index(&self) -> usize {
+        if self.bad > 0 || self.mine > 0 {
+            0
+        } else if self.good > 0 {
+            1
+        } else {
+            2
+        }
     }
 }
 
@@ -1492,12 +2227,13 @@ pub fn draw_gameplay(frame: &mut Frame, layout: &GameplayLayout, state: &SceneSt
             GameplayLayer::Combo => {
                 // Temporary font drawing until Combo textures land: dark
                 // outline offsets keep it readable over the lane.
-                if state.combo > 0 {
+                let combo = layout.displayed_combo(state.combo);
+                if combo > 0 {
                     let (cx, cy, cs) = (layout.combo_x, layout.combo_y, 4.0);
                     for (ox, oy) in [(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                        draw_decimal(frame, state.combo, cx + ox, cy + oy, cs, 0xFF000000);
+                        draw_decimal(frame, combo, cx + ox, cy + oy, cs, 0xFF000000);
                     }
-                    draw_decimal(frame, state.combo, cx, cy, cs, 0xFFFFFFFF);
+                    draw_decimal(frame, combo, cx, cy, cs, 0xFFFFFFFF);
                 }
             }
             GameplayLayer::Judge => {
@@ -1779,6 +2515,53 @@ pub fn show_roll_body(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn fully_opaque_sprites_preserve_each_blend_mode_at_generic_and_three_to_two_scales() {
+        use super::{blend_colors_with_mode, BlendMode, Frame, Texture};
+        let destination=0xFF204060;
+        let source=0xFF507090;
+        for mode in [BlendMode::Normal,BlendMode::Add,BlendMode::Multi,BlendMode::Sub,BlendMode::Screen] {
+            let expected=blend_colors_with_mode(destination,0x50,0x70,0x90,1.0,mode);
+            for size in [2.0,3.0,4.0,6.0] {
+                let texture=Texture::solid(3,3,source);
+                let mut pixels=vec![destination;8*8];
+                texture.blit_with_opacity_tint_blend(&mut Frame::new(&mut pixels,8,8),0,0,3,3,
+                    1.0,1.0,size,size,1.0,None,mode);
+                assert_eq!(pixels[2*8+2],expected,"{mode:?} at size {size}");
+                assert_eq!(pixels[0],destination);
+            }
+        }
+    }
+
+    #[test]
+    fn mirrored_sprite_rotates_after_its_local_horizontal_flip() {
+        let texture = Texture::from_argb(2, 2, vec![0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF]);
+        let mut pixels = vec![0; 8 * 8];
+        texture.blit_rotated_with_opacity_and_tint_flip(
+            &mut Frame::new(&mut pixels, 8, 8), 0, 0, 2, 2,
+            4.0, 4.0, 2.0, 2.0, 90.0, 1.0, None, true,
+        );
+        assert_eq!([pixels[3 * 8 + 3], pixels[3 * 8 + 4], pixels[4 * 8 + 3], pixels[4 * 8 + 4]],
+            [0xFFFFFFFF, 0xFF00FF00, 0xFF0000FF, 0xFFFF0000]);
+    }
+
+    #[test]
+    fn mirrored_sprites_preserve_all_blend_modes_with_and_without_rotation() {
+        let texture=Texture::from_argb(2,2,vec![0xFF806040,0x80705030,0xFF406080,0x80903070]);
+        let flipped=Texture::from_argb(2,2,vec![0x80705030,0xFF806040,0x80903070,0xFF406080]);
+        for mode in [BlendMode::Normal,BlendMode::Add,BlendMode::Multi,BlendMode::Sub,BlendMode::Screen] {
+            for angle in [0.0,90.0,37.0] {
+                let mut actual=vec![0xFF204060;16*16];
+                let mut expected=actual.clone();
+                texture.blit_rotated_with_opacity_tint_blend_flip(&mut Frame::new(&mut actual,16,16),
+                    0,0,2,2,8.0,8.0,4.0,6.0,angle,0.5,Some(0xFFE0C0A0),mode,true);
+                flipped.blit_rotated_with_opacity_tint_blend(&mut Frame::new(&mut expected,16,16),
+                    0,0,2,2,8.0,8.0,4.0,6.0,angle,0.5,Some(0xFFE0C0A0),mode);
+                assert_eq!(actual,expected,"{mode:?}, angle {angle}");
+            }
+        }
+    }
+
+    #[test]
     fn png_padding_and_partial_source_rectangles_never_escape_storage() {
         let texture = Texture::solid(8, 4, 0xFFFF0000);
         for scale in [0.5, 1.0, 1.5] {
@@ -1803,6 +2586,65 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn three_to_two_copy_preserves_even_and_fractional_samples() {
+        for odd_adjust in [false, true] {
+            for pairs in [0, 1, 3, 4, 5, 8, 9] {
+                let source: Vec<u32> = (0..pairs * 3)
+                    .map(|index| 0xFF00_0000 | index as u32)
+                    .collect();
+                let mut destination = vec![0; pairs * 2];
+                copy_three_to_two(&source, &mut destination, pairs, odd_adjust);
+                let expected: Vec<_> = (0..pairs)
+                    .flat_map(|pair| {
+                        [
+                            source[pair * 3],
+                            source[pair * 3 + 1 + usize::from(odd_adjust)],
+                        ]
+                    })
+                    .collect();
+                assert_eq!(destination, expected, "pairs={pairs}, odd={odd_adjust}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_opaque_blit_matches_generic_reference_when_clipped() {
+        let width = 19;
+        let height = 15;
+        let texture = Texture::from_argb(
+            width,
+            height,
+            (0..width * height)
+                .map(|index| 0xFF00_0000 | (index as u32 * 0x0003_0507 & 0x00FF_FFFF))
+                .collect(),
+        );
+        assert!(texture.opaque);
+
+        for (dx, dy, dw, dh) in [
+            (-1.25, 2.25, 11.3, 9.7),
+            (2.75, -1.5, 10.1, 8.4),
+            (8.125, 7.75, 12.25, 9.5),
+        ] {
+            let initial: Vec<u32> = (0..23 * 17)
+                .map(|index| 0xFF10_2030 | (index as u32 * 0x0001_0307 & 0x000F_0F0F))
+                .collect();
+            let mut optimized = initial.clone();
+            let mut reference = initial;
+            {
+                let mut frame = Frame::new(&mut optimized, 23, 17);
+                texture.blit(&mut frame, 2, 1, 15, 12, dx, dy, dw, dh);
+            }
+            {
+                let mut frame = Frame::new(&mut reference, 23, 17);
+                reference_scaled_blit(
+                    &mut frame, &texture, 2, 1, 15, 12, dx, dy, dw, dh, 1.0, None,
+                );
+            }
+            assert_eq!(optimized, reference, "clipped opaque blit at ({dx}, {dy})");
+        }
+    }
 
     #[test]
     fn retained_layers_preserve_alpha_without_black_edges() {
@@ -2000,6 +2842,97 @@ mod tests {
                         blue(color),
                         alpha as f32 / 255.0,
                     );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reference_scaled_blit(
+        frame: &mut Frame,
+        texture: &Texture,
+        sx: usize,
+        sy: usize,
+        sw: usize,
+        sh: usize,
+        dx: f32,
+        dy: f32,
+        dw: f32,
+        dh: f32,
+        opacity: f32,
+        tint: Option<u32>,
+    ) {
+        let xr = sw as f32 / dw;
+        let yr = sh as f32 / dh;
+        let opacity = opacity.clamp(0.0, 1.0) * frame.draw_opacity();
+        let tint = non_identity_tint(tint);
+        let x0 = dx.max(0.0);
+        let y0 = dy.max(0.0);
+        let x1 = (dx + dw).min(frame.width as f32);
+        let y1 = (dy + dh).min(frame.height as f32);
+        let x_start = x0 as usize;
+        let y_start = y0 as usize;
+        let x_count = (x1 - x0).ceil() as usize;
+        let y_count = (y1 - y0).ceil() as usize;
+        let mut source_y = ((y0 - dy) * yr).max(0.0);
+        for row in 0..y_count {
+            let sy_i = sy + (source_y as usize).min(sh - 1);
+            let mut source_x = ((x0 - dx) * xr).max(0.0);
+            for column in 0..x_count {
+                let sx_i = sx + (source_x as usize).min(sw - 1);
+                let color = texture.pixels[sy_i * texture.width + sx_i];
+                let alpha = color >> 24;
+                if alpha != 0 {
+                    let color = tint.map_or(color, |tint| {
+                        (alpha << 24)
+                            | (red(color) * red(tint) / 255) << 16
+                            | (green(color) * green(tint) / 255) << 8
+                            | (blue(color) * blue(tint) / 255)
+                    });
+                    let destination =
+                        &mut frame.pixels[(y_start + row) * frame.width + x_start + column];
+                    *destination = if alpha == 0xFF && opacity == 1.0 {
+                        color
+                    } else {
+                        blend_colors_with_mode(
+                            *destination,
+                            red(color),
+                            green(color),
+                            blue(color),
+                            (alpha as f32 / 255.0) * opacity,
+                            BlendMode::Normal,
+                        )
+                    };
+                }
+                source_x += xr;
+            }
+            source_y += yr;
+        }
+    }
+
+    #[test]
+    fn arbitrary_scale_indexed_spans_preserve_accumulated_samples() {
+        let source: Vec<u32> = (0..256 * 12).map(|index| {
+            let x = index % 256;
+            let alpha = if (32..70).contains(&x) { 255 }
+                else if (155..178).contains(&x) { 127 } else { 0 };
+            (alpha << 24) | ((index as u32 * 0x010307) & 0x00FFFFFF)
+        }).collect();
+        let texture = Texture::from_argb(256, 12, source);
+        assert!(texture.alpha_spans_indexed);
+        for (scale_x, scale_y) in [(0.65, 0.65), (0.43, 1.3), (1.7, 3.5), (0.1, 0.37)] {
+            for (dx, dy) in [(-13.75, -1.25), (7.3, 2.7), (200.25, 46.5)] {
+                for opacity in [0.37, 1.0] {
+                    for tint in [None, Some(0xFF80C060)] {
+                        let mut actual = vec![0xFF193357; 211 * 51];
+                        let mut expected = actual.clone();
+                        texture.blit_with_opacity_tint_blend(&mut Frame::new(&mut actual, 211, 51),
+                            8, 2, 244, 9, dx, dy, 244.0 * scale_x, 9.0 * scale_y,
+                            opacity, tint, BlendMode::Normal);
+                        reference_scaled_blit(&mut Frame::new(&mut expected, 211, 51), &texture,
+                            8, 2, 244, 9, dx, dy, 244.0 * scale_x, 9.0 * scale_y, opacity, tint);
+                        assert_eq!(actual, expected, "scale={scale_x},{scale_y} position={dx},{dy} opacity={opacity} tint={tint:?}");
+                    }
                 }
             }
         }
@@ -2254,6 +3187,323 @@ mod tests {
     }
 
     #[test]
+    fn opaque_fullscreen_three_to_two_blit_keeps_nearest_samples() {
+        let texture = Texture::from_argb(6, 6, (0..36).map(|pixel| 0xFF00_0000 | pixel).collect());
+        let mut pixels = vec![0; 4 * 4];
+        {
+            let mut frame = Frame::new(&mut pixels, 4, 4);
+            texture.blit(&mut frame, 0, 0, 6, 6, 0.0, 0.0, 4.0, 4.0);
+        }
+
+        let samples = [0, 1, 3, 4];
+        let expected = samples
+            .iter()
+            .flat_map(|&y| samples.iter().map(move |&x| 0xFF00_0000 | (y * 6 + x)))
+            .collect::<Vec<_>>();
+        assert_eq!(pixels, expected);
+
+        let mut repeated = vec![0xFF12_3456; 4 * 4];
+        {
+            let mut frame = Frame::new(&mut repeated, 4, 4);
+            texture.blit(&mut frame, 0, 0, 6, 6, 0.0, 0.0, 4.0, 4.0);
+        }
+        assert_eq!(repeated, expected);
+    }
+
+    #[test]
+    fn tiled_three_to_two_blit_matches_fractional_scroll_reference() {
+        let texture = Texture::from_argb(
+            48,
+            27,
+            (0..48 * 27)
+                .map(|pixel| 0xFF00_0000 | pixel as u32)
+                .collect(),
+        );
+        assert!(texture.prepare_tiled_three_to_two());
+        let width = 32;
+        let height = 18;
+        let tile_width = texture.width as f32 * 1080.0 / texture.height as f32;
+        let gs = height as f32 / 1080.0;
+        for scroll in [0.0, 0.25, 0.49, 0.5, 0.99, 1.0, 1.5, 2.9, 3.0, 47.99] {
+            let initial = vec![0xFF12_3456; width * height];
+            let mut optimized = initial.clone();
+            let mut reference = initial;
+            let logical_scroll = scroll * tile_width / texture.width as f32;
+            let source_scroll = logical_scroll * texture.width as f32 / tile_width;
+            let first_tile_x = -logical_scroll;
+            let second_tile_x = first_tile_x + tile_width;
+            {
+                let mut frame = Frame::new(&mut optimized, width, height);
+                assert!(texture.blit_tiled_three_to_two(
+                    &mut frame,
+                    source_scroll,
+                    second_tile_x * gs,
+                ));
+            }
+            {
+                let mut frame = Frame::new(&mut reference, width, height);
+                for x in [first_tile_x, second_tile_x] {
+                    texture.blit_tinted_with_opacity(
+                        &mut frame,
+                        0,
+                        0,
+                        texture.width,
+                        texture.height,
+                        x * gs,
+                        0.0,
+                        tile_width * gs,
+                        1080.0 * gs,
+                        1.0,
+                        0xFFFF_FFFF,
+                    );
+                }
+            }
+            if optimized != reference {
+                let index = optimized
+                    .iter()
+                    .zip(&reference)
+                    .position(|(optimized, reference)| optimized != reference)
+                    .unwrap();
+                panic!(
+                    "scroll={scroll}, pixel=({}, {}), optimized={:#X}, reference={:#X}",
+                    index % width,
+                    index / width,
+                    optimized[index],
+                    reference[index]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_alpha_fullscreen_three_to_two_blit_matches_nearest_samples() {
+        let mut source = vec![0; 24 * 24];
+        for y in 0..24 {
+            source[y * 24] = 0x80FF_0000;
+            source[y * 24 + 1] = 0x40CC_0000;
+            source[y * 24 + 6] = 0xFF00_FF00;
+            source[y * 24 + 7] = 0xFF00_8800;
+        }
+        let texture = Texture::from_argb(24, 24, source);
+        assert!(texture.alpha_spans_indexed);
+
+        let initial = vec![0xFF12_3456; 16 * 16];
+        let mut pixels = initial.clone();
+        {
+            let mut frame = Frame::new(&mut pixels, 16, 16);
+            texture.blit(&mut frame, 0, 0, 24, 24, 0.0, 0.0, 16.0, 16.0);
+        }
+
+        let mut expected = initial;
+        for y in 0..16 {
+            let source_y = y / 2 * 3 + y % 2;
+            for x in 0..16 {
+                let source_x = x / 2 * 3 + x % 2;
+                let color = texture.pixels[source_y * texture.width + source_x];
+                let alpha = color >> 24;
+                if alpha == 0xFF {
+                    expected[y * 16 + x] = color;
+                } else if alpha != 0 {
+                    expected[y * 16 + x] = blend(
+                        expected[y * 16 + x],
+                        red(color),
+                        green(color),
+                        blue(color),
+                        alpha as f32 / 255.0,
+                    );
+                }
+            }
+        }
+        assert_eq!(pixels, expected);
+    }
+
+    #[test]
+    fn scrolling_opaque_three_to_two_blit_matches_general_compositor() {
+        let opaque = Texture::from_argb(
+            6,
+            6,
+            (0..36)
+                .map(|index| 0xFF00_0000 | ((index as u32 * 0x0003_0507) & 0x00FF_FFFF))
+                .collect(),
+        );
+        let cases = [
+            (-0.25, 0.0, 0x00FF_FFFF),
+            (-0.35, 0.0, 0x00BD_79A3),
+            (-1.75, 0.0, 0xFF33_7AC1),
+            (3.75, 0.0, 0x00C0_F060),
+        ];
+
+        for (dx, dy, tint) in cases {
+            let initial: Vec<u32> = (0..4 * 4)
+                .map(|index| 0xFF00_0000 | ((index as u32 * 0x0007_0B0D) & 0x00FF_FFFF))
+                .collect();
+            let mut optimized = initial.clone();
+            let mut reference = initial;
+            {
+                let mut frame = Frame::new(&mut optimized, 4, 4);
+                opaque
+                    .blit_tinted_with_opacity(&mut frame, 0, 0, 6, 6, dx, dy, 4.0, 4.0, 1.0, tint);
+            }
+            {
+                let mut frame = Frame::new(&mut reference, 4, 4);
+                reference_scaled_blit(
+                    &mut frame,
+                    &opaque,
+                    0,
+                    0,
+                    6,
+                    6,
+                    dx,
+                    dy,
+                    4.0,
+                    4.0,
+                    1.0,
+                    Some(tint),
+                );
+            }
+            assert_eq!(optimized, reference, "scroll at ({dx}, {dy})");
+        }
+    }
+
+    #[test]
+    fn three_to_two_partial_triplets_never_read_past_the_last_source_row() {
+        for width in [13,14,31,32,1280] {
+            let texture=Texture::solid(width,3,0xFF123456);
+            for dx in [0.0,-0.25] {
+                let dw=width as f32/1.5;
+                let frame_width=dw.ceil() as usize+2;
+                let mut actual=vec![0xFFABCDEF;frame_width*3];
+                let mut expected=actual.clone();
+                texture.blit(&mut Frame::new(&mut actual,frame_width,3),0,0,width,3,dx,0.0,dw,2.0);
+                reference_scaled_blit(&mut Frame::new(&mut expected,frame_width,3),&texture,
+                    0,0,width,3,dx,0.0,dw,2.0,1.0,None);
+                assert_eq!(actual,expected,"width={width}, dx={dx}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_three_to_two_alpha_spans_match_general_compositor() {
+        let mut source = vec![0; 16 * 14];
+        for y in 0..14 {
+            for x in 3..13 {
+                let alpha = if y % 3 == 0 && (8..10).contains(&x) {
+                    0x80
+                } else {
+                    0xFF
+                };
+                source[y * 16 + x] =
+                    (alpha << 24) | ((y as u32 * 16 + x as u32) * 0x0003_0507 & 0x00FF_FFFF);
+            }
+        }
+        let texture = Texture::from_argb(16, 14, source);
+        assert!(texture.alpha_spans_indexed);
+
+        let cases = [
+            (-1.25, 0.25, 1.0, 0x00FF_FFFF),
+            (-0.35, 1.3, 0.6, 0x00BD_79A3),
+            (-0.33333334, 0.5, 0.8, 0x00CC_8833),
+            (-0.3, 2.75, 0.9, 0xFF33_AA71),
+            (-1.5, 1.25, 0.7, 0x0077_BBDD),
+            (3.75, -0.45, 1.0, 0xFF33_7AC1),
+        ];
+        for (dx, dy, opacity, tint) in cases {
+            let initial: Vec<u32> = (0..11 * 10)
+                .map(|index| 0xFF00_0000 | ((index as u32 * 0x0007_0B0D) & 0x00FF_FFFF))
+                .collect();
+            let mut optimized = initial.clone();
+            let mut reference = initial;
+            {
+                let mut frame = Frame::new(&mut optimized, 11, 10);
+                texture.blit_tinted_with_opacity(
+                    &mut frame, 2, 1, 12, 12, dx, dy, 8.0, 8.0, opacity, tint,
+                );
+            }
+            {
+                let mut frame = Frame::new(&mut reference, 11, 10);
+                reference_scaled_blit(
+                    &mut frame,
+                    &texture,
+                    2,
+                    1,
+                    12,
+                    12,
+                    dx,
+                    dy,
+                    8.0,
+                    8.0,
+                    opacity,
+                    Some(tint),
+                );
+            }
+            assert_eq!(
+                optimized, reference,
+                "scaled alpha blit at ({dx}, {dy}) with opacity {opacity}"
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_three_to_two_fragmented_alpha_matches_general_compositor() {
+        let width = 24;
+        let height = 24;
+        let pixels = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let alpha = match x % 3 {
+                    0 => 0,
+                    1 => 0x80,
+                    _ => 0xFF,
+                };
+                (alpha << 24) | (index as u32 * 0x0003_0507 & 0x00FF_FFFF)
+            })
+            .collect();
+        let texture = Texture::from_argb(width, height, pixels);
+        assert!(!texture.alpha_spans_indexed);
+
+        let cases = [
+            (-1.25, 0.25, 1.0, 0x00FF_FFFF),
+            (-0.35, 1.3, 0.6, 0x00BD_79A3),
+            (-0.33333334, 0.5, 0.8, 0x00CC_8833),
+            (3.75, -0.45, 1.0, 0xFF33_7AC1),
+        ];
+        for (dx, dy, opacity, tint) in cases {
+            let initial: Vec<u32> = (0..20 * 18)
+                .map(|index| 0xFF00_0000 | ((index as u32 * 0x0007_0B0D) & 0x00FF_FFFF))
+                .collect();
+            let mut optimized = initial.clone();
+            let mut reference = initial;
+            {
+                let mut frame = Frame::new(&mut optimized, 20, 18);
+                texture.blit_tinted_with_opacity(
+                    &mut frame, 0, 0, width, height, dx, dy, 16.0, 16.0, opacity, tint,
+                );
+            }
+            {
+                let mut frame = Frame::new(&mut reference, 20, 18);
+                reference_scaled_blit(
+                    &mut frame,
+                    &texture,
+                    0,
+                    0,
+                    width,
+                    height,
+                    dx,
+                    dy,
+                    16.0,
+                    16.0,
+                    opacity,
+                    Some(tint),
+                );
+            }
+            assert_eq!(
+                optimized, reference,
+                "fragmented scaled alpha blit at ({dx}, {dy}) with opacity {opacity}"
+            );
+        }
+    }
+
+    #[test]
     fn unit_scale_partial_alpha_blit_matches_general_compositor() {
         let texture = Texture::from_argb(
             2,
@@ -2269,11 +3519,83 @@ mod tests {
         }
         {
             let mut frame = Frame::new(&mut reference, 4, 4);
-            // A white tint leaves source RGB unchanged while selecting the
-            // general per-pixel compositor as the regression oracle.
-            texture.blit_tinted(&mut frame, 0, 0, 2, 2, 0.25, 1.25, 2.0, 2.0, 0x00FF_FFFF);
+            reference_scaled_blit(
+                &mut frame, &texture, 0, 0, 2, 2, 0.25, 1.25, 2.0, 2.0, 1.0, None,
+            );
         }
         assert_eq!(optimized, reference);
+    }
+
+    #[test]
+    fn unit_scale_fades_and_tint_keep_reference_pixels() {
+        for mask in 0..3 {
+            let texture = Texture::from_argb(
+                32,
+                16,
+                (0..512)
+                    .map(|i| {
+                        let alpha = match mask {
+                            0 => 255,
+                            1 => {
+                                if i % 2 == 0 {
+                                    255
+                                } else {
+                                    0
+                                }
+                            }
+                            _ => [0, 64, 128, 255][i % 32 / 8],
+                        };
+                        (alpha << 24) | ((i as u32 * 0x030719) & 0xFFFFFF)
+                    })
+                    .collect(),
+            );
+            for opacity in [0.2, 0.5, 0.996, 1.0] {
+                for tint in [None, Some(0xFFFFFF), Some(0x39A7DC)] {
+                    for (x, y) in [(-2.5, 1.25), (12.25, -3.5)] {
+                        let initial: Vec<_> = (0..40 * 24)
+                            .map(|i| {
+                                ([0, 64, 128, 255][i % 4] << 24)
+                                    | ((i as u32 * 0x070311) & 0xFFFFFF)
+                            })
+                            .collect();
+                        let mut actual = initial.clone();
+                        let mut expected = initial;
+                        texture.blit_with_opacity_tint_blend(
+                            &mut Frame::new(&mut actual, 40, 24),
+                            0,
+                            0,
+                            32,
+                            16,
+                            x,
+                            y,
+                            32.0,
+                            16.0,
+                            opacity,
+                            tint,
+                            BlendMode::Normal,
+                        );
+                        reference_scaled_blit(
+                            &mut Frame::new(&mut expected, 40, 24),
+                            &texture,
+                            0,
+                            0,
+                            32,
+                            16,
+                            x,
+                            y,
+                            32.0,
+                            16.0,
+                            opacity,
+                            tint,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "mask={mask} opacity={opacity} tint={tint:?} at {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2499,6 +3821,27 @@ mod tests {
     }
 
     #[test]
+    fn displayed_combo_matches_open_taiko_defaults_range_and_overlay_precedence() {
+        let default = GameplayLayout::default();
+        assert_eq!(default.min_displayed_combo, 10);
+        assert_eq!(default.displayed_combo(9), 0);
+        assert_eq!(default.displayed_combo(10), 10);
+        assert_eq!(default.displayed_combo(11), 11);
+        let original = GameplayLayout::from_ini("[System]\nMinComboDrums=15\n");
+        assert_eq!(original.displayed_combo(14), 0);
+        assert_eq!(original.displayed_combo(15), 15);
+        let override_ = GameplayLayout::from_ini_with_overlay("[System]\nMinComboDrums=15\n",
+            Some("[TjaPocket]\nmin_displayed_combo=1\n"));
+        assert_eq!(override_.displayed_combo(1), 1);
+        assert_eq!(override_.scaled(0.5).min_displayed_combo, 1);
+        for value in ["0", "-1", "100000", "abc", "NaN", "10.5"] {
+            let layout = GameplayLayout::from_ini(&format!("[TjaPocket]\nmin_displayed_combo={value}\n"));
+            assert_eq!(layout.min_displayed_combo, 10, "invalid threshold {value}");
+        }
+        assert_eq!(GameplayLayout::from_ini("[System]\nMinComboDrums=99999").min_displayed_combo, 99_999);
+    }
+
+    #[test]
     fn adlib_visibility_defaults_to_open_taiko_and_accepts_mobile_override() {
         assert!(!GameplayLayout::default().show_adlib);
         let layout = GameplayLayout::from_ini_with_overlay("", Some("[TjaPocket]\nshow_adlib=1"));
@@ -2541,6 +3884,64 @@ mod tests {
         let (right_x, _) = note_position(&layout, course, &right, -100.0, -1);
         assert!(normal_x > layout.judge_x);
         assert!(right_x < layout.judge_x);
+    }
+
+    #[test]
+    fn combo_clock_uses_twelve_ms_bounce_and_independent_looping_sparkles() {
+        let mut clock = ComboAnimation::new(0.0);
+        clock.note_hit(300.5);
+        assert_eq!(clock.frame(311.99).bounce_tick, 0);
+        assert_eq!(clock.frame(312.0).bounce_tick, 1);
+        clock.note_hit(319.5);
+        assert_eq!(clock.frame(319.5).bounce_tick, 1, "running hit restarts at 1");
+        assert_eq!(clock.frame(324.0).bounce_tick, 2, "12 ms phase is retained");
+        assert_eq!(clock.frame(444.0).bounce_tick, 12);
+        clock.note_hit(500.0);
+        assert_eq!(clock.frame(500.0).bounce_tick, 0, "settled hit restarts at 0");
+        assert_eq!(clock.frame(504.0).bounce_tick, 1);
+        assert_eq!(clock.frame(560.0).effect_tick, 35);
+        assert_eq!(clock.frame(576.0).effect_tick, 0);
+        assert_eq!(clock.frame(592.0).effect_tick, 1);
+    }
+
+    #[test]
+    fn combo_clock_sampling_is_independent_of_display_frequency() {
+        for fps in [30.0, 60.0, 90.0, 120.0, 144.0] {
+            let mut clock = ComboAnimation::new(-1000.0);
+            let mut expected = ComboAnimation::new(-1000.0);
+            let hits = [100.5, 131.5, 149.0, 370.0, 388.0, 900.0];
+            let mut next_hit = 0;
+            for frame in 0..=(fps as usize) {
+                let now = frame as f64 * 1000.0 / fps;
+                while next_hit < hits.len() && hits[next_hit] <= now {
+                    clock.note_hit(hits[next_hit]);
+                    expected.note_hit(hits[next_hit]);
+                    next_hit += 1;
+                }
+                assert_eq!(clock.frame(now), expected.frame(now));
+                let before = clock.frame(now);
+                for _ in 0..10 { let _ = clock.frame(now); }
+                assert_eq!(clock.frame(now), before);
+            }
+            assert_eq!(clock.frame(1100.0), expected.frame(1100.0));
+        }
+    }
+
+    #[test]
+    fn combo_guide_includes_mines_and_resets_between_scenes() {
+        let mut scene = SceneState::empty();
+        assert_eq!(scene.combo_guide_index(), 2);
+        scene.good = 1;
+        assert_eq!(scene.combo_guide_index(), 1);
+        scene.mine = 1;
+        assert_eq!(scene.combo_guide_index(), 0);
+        scene.good = 0;
+        assert_eq!(scene.combo_guide_index(), 0);
+        scene.clear();
+        assert_eq!(scene.mine, 0);
+        assert_eq!(scene.combo_guide_index(), 2);
+        scene.bad = 1;
+        assert_eq!(scene.combo_guide_index(), 0);
     }
 
     #[test]

@@ -11,17 +11,18 @@ use tja_render::{Frame, Texture};
 
 use crate::backdrop::{draw_tiled, GENRE_BACKGROUND_COUNT};
 use crate::config::SkinConfig;
-use crate::fonts::SkinFonts;
+use crate::fonts::{open_taiko_outline_radius, open_taiko_text_size, SkinFonts};
 use crate::lua::{LuaDrawCommand, LuaScript};
 use crate::nameplate::NameplateSkin;
 use crate::numbers;
 use crate::select::{
-    cell_span, genre_index, score_rank_cell, SelectionHud, CUSTOM_CHARTS_BACKGROUND_COLOR,
-    CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
+    cell_span, fit_font_size, genre_index, score_rank_cell, SelectionHud,
+    CUSTOM_CHARTS_BACKGROUND_COLOR, CUSTOM_CHARTS_BACKGROUND_TYPE, CUSTOM_CHARTS_BAR_COLOR,
 };
 use crate::texture;
 
-/// One course cell of the difficulty sheet. `clear` and `rank` carry the
+/// One difficulty cell (`index` -2 = close, -1 = options, 0..4 = TJA course).
+/// `clear` and `rank` carry the
 /// OpenTaiko song-select table values (`CSongSelectTableEntry`, SaveFile.cs
 /// L362-363): clear 0 = none..4 = all perfect, rank 0 = none, 1..=7 = tier + 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +34,29 @@ pub struct DifficultyBar {
 }
 
 pub struct DifficultySkin {
+    menu_assets: crate::menu_assets::MenuAssets,
+    metadata: tja_core::model::SongMetadata,
     menu_character: Option<crate::menu_character::MenuCharacter>,
+    puchi: Option<crate::puchi::PuchiChara>,
     menu_loop_offset_ms: f64,
     menu_jump_started_ms: Option<f64>,
     pub resolution: (f32, f32),
     background: Texture,
+    dan_select_background: Option<Texture>,
+    tower_select_background: Option<Texture>,
+    tower_select_tower: Option<Texture>,
+    dan_select_plate_pos: (f32, f32),
+    dan_select_title_offset: (f32, f32),
+    dan_select_title_size: f32,
+    tower_select_bar_x: Vec<f32>,
+    tower_select_bar_y: Vec<f32>,
+    tower_select_bar_count: usize,
+    tower_select_title_offset: (f32, f32),
+    tower_select_title_size: f32,
+    tower_select_title_max_width: f32,
+    tower_select_subtitle_offset: (f32, f32),
+    tower_select_subtitle_size: f32,
+    tower_select_subtitle_max_width: f32,
     nameplate_skin: Option<NameplateSkin>,
     nameplate_position: (f32, f32),
     genre_backgrounds: Vec<Option<Texture>>,
@@ -58,6 +77,7 @@ pub struct DifficultySkin {
     /// `Difficulty_Select/Difficulty_Crown.png`: 5 clear-state columns
     /// (column 0 = no record) drawn per available course cell.
     difficulty_crown: Option<Texture>,
+    legacy_crown_sheet: bool,
     /// `3_SongSelect/ScoreRank.png`: 7 rank rows, shared with the select bar
     /// and drawn at OpenTaiko's 0.65 scale on this screen.
     score_rank: Option<Texture>,
@@ -69,6 +89,9 @@ pub struct DifficultySkin {
     title_outline_radius: f32,
     subtitle_outline_radius: f32,
     text_outline_color: u32,
+    text_color: u32,
+    text_max_width: f32,
+    show_selection_hud: bool,
     bar_x: Vec<f32>,
     bar_y: Vec<f32>,
     bar_rects: Vec<(u32, u32, u32, u32)>,
@@ -152,6 +175,8 @@ impl TransitionClock {
 
 impl DifficultySkin {
     /// Reuse the song's OpenTaiko genre backdrop on the difficulty sheet.
+    pub fn set_metadata(&mut self, metadata: tja_core::model::SongMetadata) { self.metadata=metadata; }
+
     pub fn set_genre(&mut self, genre: &str) {
         self.background_type = genre_index(genre);
         self.background_color = CUSTOM_CHARTS_BACKGROUND_COLOR;
@@ -177,10 +202,26 @@ impl DifficultySkin {
     pub fn empty() -> Self {
         Self {
             menu_character: None,
+            puchi: None,
             menu_loop_offset_ms: 0.0,
             menu_jump_started_ms: None,
             resolution: (1920.0, 1080.0),
             background: Texture::solid(4, 4, 0xFF10_1010),
+            dan_select_background: None,
+            tower_select_background: None,
+            tower_select_tower: None,
+            dan_select_plate_pos: (173.0, 301.0),
+            dan_select_title_offset: (0.0, -50.0),
+            dan_select_title_size: 60.0,
+            tower_select_bar_x: vec![-260.0, 40.0, 340.0, 640.0, 940.0, 1240.0, 1540.0],
+            tower_select_bar_y: vec![420.0, 400.0, 380.0, 360.0, 380.0, 400.0, 420.0],
+            tower_select_bar_count: 7,
+            tower_select_title_offset: (0.0, -30.0),
+            tower_select_title_size: 30.0,
+            tower_select_title_max_width: 230.0,
+            tower_select_subtitle_offset: (0.0, 10.0),
+            tower_select_subtitle_size: 30.0,
+            tower_select_subtitle_max_width: 230.0,
             nameplate_skin: None,
             nameplate_position: (54.0, 922.0),
             genre_backgrounds: Vec::new(),
@@ -193,10 +234,13 @@ impl DifficultySkin {
             difficulty_back: None,
             difficulty_bar: None,
             difficulty_select_bar: None,
+            menu_assets: Default::default(),
+            metadata: Default::default(),
             difficulty_number: None,
             difficulty_star: None,
             difficulty_star_red: None,
             difficulty_crown: None,
+            legacy_crown_sheet: false,
             score_rank: None,
             title_font: None,
             title_pos: (960.0, 210.0),
@@ -206,6 +250,9 @@ impl DifficultySkin {
             title_outline_radius: 2.0,
             subtitle_outline_radius: 1.5,
             text_outline_color: 0xFF202020,
+            text_color: 0xFFFFFFFF,
+            text_max_width: f32::INFINITY,
+            show_selection_hud: true,
             bar_x: Vec::new(),
             bar_y: Vec::new(),
             bar_rects: Vec::new(),
@@ -267,12 +314,9 @@ impl DifficultySkin {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(default)
         };
-        // v0.5.2.1's difficulty actor creates 28/16-point GDI fonts,
-        // independently of the song-list's font size. Its pen width is an
-        // integer (10 * points / Font_Edge_Ratio), extending half each side.
         let legacy = config.format() == crate::config::SkinFormat::OpenTaiko05;
-        let edge_ratio = font_size("Font_Edge_Ratio", 30.0).max(1.0) as u32;
-        let legacy_outline = |points: u32| (10 * points / edge_ratio) as f32 / 2.0;
+        let title_font_size = open_taiko_text_size(font_size("SongSelect_MusicName_Scale", 22.0));
+        let subtitle_font_size = open_taiko_text_size(font_size("SongSelect_Subtitle_Scale", 13.0));
         let transition_durations = list("SongSelect_Difficulty_Bar_ExExtra_AnimeDuration");
         let transition_duration = |index: usize| {
             transition_durations
@@ -310,13 +354,49 @@ impl DifficultySkin {
             let _ = script.init();
         }
 
+        let tower_select_bar_x = list("TowerSelect_Bar_X");
+        let tower_select_bar_x = if tower_select_bar_x.is_empty() {
+            vec![-260.0, 40.0, 340.0, 640.0, 940.0, 1240.0, 1540.0]
+        } else {
+            tower_select_bar_x
+        };
+        let tower_select_bar_y = list("TowerSelect_Bar_Y");
+        let tower_select_bar_y = if tower_select_bar_y.is_empty() {
+            vec![420.0, 400.0, 380.0, 360.0, 380.0, 400.0, 420.0]
+        } else {
+            tower_select_bar_y
+        };
+
         Ok(Self {
             menu_character: crate::menu_character::MenuCharacter::load(dir, &config),
+            puchi: crate::puchi::PuchiChara::load(dir, &config),
             menu_loop_offset_ms: 0.0,
             menu_jump_started_ms: None,
             resolution: config.resolution(),
             background: texture::from_file(&base.join("Background.png"))
                 .map_err(|error| error.to_string())?,
+            dan_select_background: texture::from_file(
+                &dir.join("Graphics/3_DaniSelect/Background.png"),
+            )
+            .ok(),
+            tower_select_background: texture::from_file(
+                &dir.join("Graphics/13_TowerSelect/Background.png"),
+            )
+            .ok(),
+            tower_select_tower: texture::from_file(&dir.join("Graphics/13_TowerSelect/Tower.png"))
+                .ok(),
+            dan_select_plate_pos: point("DaniSelect_DanPlate", (173.0, 301.0)),
+            dan_select_title_offset: point("DaniSelect_DanPlateTitle_Offset", (0.0, -50.0)),
+            dan_select_title_size: font_size("DaniSelect_DanPlateTitle_Size", 60.0),
+            tower_select_bar_x,
+            tower_select_bar_y,
+            tower_select_bar_count: font_size("TowerSelect_Bar_Count", 7.0).max(0.0) as usize,
+            tower_select_title_offset: point("TowerSelect_Title_Offset", (0.0, -30.0)),
+            tower_select_title_size: font_size("TowerSelect_Title_Size", 30.0),
+            tower_select_title_max_width: font_size("TowerSelect_Title_MaxWidth", 230.0),
+            tower_select_subtitle_offset: point("TowerSelect_SubTitle_Offset", (0.0, 10.0)),
+            tower_select_subtitle_size: font_size("TowerSelect_SubTitle_Size", 30.0),
+            tower_select_subtitle_max_width: font_size("TowerSelect_SubTitle_MaxWidth", 230.0),
             nameplate_skin: Some(NameplateSkin::load(dir, &config)),
             nameplate_position: (
                 list("SongSelect_NamePlate_X")
@@ -344,6 +424,8 @@ impl DifficultySkin {
                 base.join("Difficulty_Select/Difficulty_Select_Bar.png"),
                 "select",
             ),
+            menu_assets: crate::menu_assets::MenuAssets::load(dir,&config),
+            metadata: Default::default(),
             difficulty_number: optional(
                 base.join("Difficulty_Select/Difficulty_Number.png"),
                 "number",
@@ -359,23 +441,20 @@ impl DifficultySkin {
                 base.join("Difficulty_Select/Difficulty_Crown.png"),
                 "crown",
             ),
+            legacy_crown_sheet: legacy,
             score_rank: texture::from_file(&base.join("ScoreRank.png")).ok(),
             title_font,
             title_pos: point("SongSelect_Difficulty_Select_Title", (960.0, 210.0)),
             subtitle_pos: point("SongSelect_Difficulty_Select_SubTitle", (960.0, 270.0)),
-            title_font_size: if legacy {
-                28.0 * (96.0 / 72.0)
-            } else {
-                font_size("SongSelect_MusicName_Scale", 33.0) * (4.0 / 3.0)
-            },
-            subtitle_font_size: if legacy {
-                16.0 * (96.0 / 72.0)
-            } else {
-                font_size("SongSelect_Subtitle_Scale", 20.0)
-            },
-            title_outline_radius: if legacy { legacy_outline(28) } else { 2.0 },
-            subtitle_outline_radius: if legacy { legacy_outline(16) } else { 1.5 },
-            text_outline_color: if legacy { 0xFF000000 } else { 0xFF202020 },
+            title_font_size,
+            subtitle_font_size,
+            title_outline_radius: open_taiko_outline_radius(title_font_size)*config.text_outline_scale(),
+            subtitle_outline_radius: open_taiko_outline_radius(subtitle_font_size)*config.text_outline_scale(),
+            text_outline_color: config.text_colors((0xFFFFFFFF, 0xFF000000)).1,
+            text_color: config.text_colors((0xFFFFFFFF, 0xFF000000)).0,
+            text_max_width: config.get("Text_MaxWidth").and_then(|v|v.parse::<f32>().ok())
+                .filter(|v|v.is_finite() && *v>0.0).unwrap_or(f32::INFINITY),
+            show_selection_hud: config.int2("SongSelect_Difficulty_Table_Show",1)!=0,
             bar_x: list("SongSelect_Difficulty_Bar_X"),
             bar_y: list("SongSelect_Difficulty_Bar_Y"),
             bar_rects: [
@@ -442,6 +521,19 @@ impl DifficultySkin {
             transition_commands: Vec::new(),
             transition_cache: HashMap::new(),
         })
+    }
+
+    /// The Android menu raster uses the authored skin resolution. Prepare
+    /// title glyphs during session loading so the 1255 ms panel fade does not
+    /// rasterize them on its first visible frame.
+    pub fn prewarm_title_glyphs(&mut self, title: &str, subtitle: &str) {
+        let Some(font) = self.title_font.as_mut() else {
+            return;
+        };
+        font.prewarm_text(title, self.title_font_size);
+        if !subtitle.is_empty() {
+            font.prewarm_text(subtitle, self.subtitle_font_size);
+        }
     }
 
     /// Start the OpenTaiko Ex↔Extra script animation when the cursor crosses
@@ -524,6 +616,7 @@ impl DifficultySkin {
             frame,
             gs,
             self.background_type,
+            self.resolution,
             0.0,
             1.0,
             self.background_color,
@@ -538,6 +631,120 @@ impl DifficultySkin {
             transition_elapsed_ms,
         );
         self.draw_foreground(frame, gs, bars, cursor, transition_elapsed_ms);
+    }
+
+    /// Dan and Tower charts have separate OpenTaiko stages; never send their
+    /// course indices through the five-column normal difficulty atlas.
+    pub fn draw_special_course(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        title: &str,
+        subtitle: &str,
+        course_index: i32,
+    ) {
+        let background = if course_index == 5 {
+            self.dan_select_background.as_ref()
+        } else {
+            self.tower_select_background.as_ref()
+        }
+        .unwrap_or(&self.background);
+        background.blit(
+            frame,
+            0,
+            0,
+            background.width,
+            background.height,
+            0.0,
+            0.0,
+            frame.width as f32,
+            frame.height as f32,
+        );
+        let tower_select_center = {
+            let count = self
+                .tower_select_bar_count
+                .min(self.tower_select_bar_x.len())
+                .min(self.tower_select_bar_y.len());
+            self.tower_select_bar_x
+                .get(count / 2)
+                .zip(self.tower_select_bar_y.get(count / 2))
+                .map(|(&x, &y)| (x, y))
+        };
+        if course_index == 6 {
+            if let Some(tower) = &self.tower_select_tower {
+                if let Some((x, y)) = tower_select_center {
+                    tower.blit(
+                        frame,
+                        0,
+                        0,
+                        tower.width,
+                        tower.height,
+                        (x - tower.width as f32 / 2.0) * gs,
+                        (y - tower.height as f32 / 2.0) * gs,
+                        tower.width as f32 * gs,
+                        tower.height as f32 * gs,
+                    );
+                }
+            }
+        }
+        if let Some(font) = self.title_font.as_mut() {
+            if course_index == 5 {
+                let title_size = self.dan_select_title_size * gs;
+                numbers::draw_outlined_text(
+                    font,
+                    frame,
+                    title,
+                    (self.dan_select_plate_pos.0 + self.dan_select_title_offset.0) * gs,
+                    (self.dan_select_plate_pos.1 + self.dan_select_title_offset.1) * gs
+                        - font.line_height(title_size) / 2.0,
+                    title_size,
+                    0xFFFFFFFF,
+                    self.text_outline_color,
+                    self.title_outline_radius * gs,
+                );
+            } else {
+                if let Some((x, y)) = tower_select_center {
+                    let title_size = fit_font_size(
+                        font,
+                        title,
+                        self.tower_select_title_size * gs,
+                        self.tower_select_title_max_width * gs,
+                    );
+                    numbers::draw_outlined_text(
+                        font,
+                        frame,
+                        title,
+                        (x + self.tower_select_title_offset.0) * gs,
+                        (y + self.tower_select_title_offset.1) * gs
+                            - font.line_height(title_size) / 2.0,
+                        title_size,
+                        0xFF101010,
+                        0xFFFFFFFF,
+                        self.title_outline_radius * gs,
+                    );
+                    if !subtitle.is_empty() {
+                        let subtitle_size = fit_font_size(
+                            font,
+                            subtitle,
+                            self.tower_select_subtitle_size * gs,
+                            self.tower_select_subtitle_max_width * gs,
+                        );
+                        numbers::draw_outlined_text(
+                            font,
+                            frame,
+                            subtitle,
+                            (x + self.tower_select_subtitle_offset.0) * gs,
+                            (y + self.tower_select_subtitle_offset.1) * gs
+                                - font.line_height(subtitle_size) / 2.0,
+                            subtitle_size,
+                            0xFF101010,
+                            0xFFFFFFFF,
+                            self.subtitle_outline_radius * gs,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// CStageSongSelect begins drawing this actor at ctDifficultyIn=1255.
@@ -606,6 +813,9 @@ impl DifficultySkin {
         self.draw_transition(frame, gs, transition_elapsed_ms);
         frame.with_opacity(panel_alpha, |frame| {
             for bar in bars {
+                if bar.index < 0 {
+                    continue;
+                }
                 if let Some(index) = asset_index(bar.index) {
                     self.draw_difficulty_bar(frame, gs, index, bar);
                 }
@@ -637,22 +847,39 @@ impl DifficultySkin {
         cursor: usize,
         transition_elapsed_ms: f64,
     ) {
-        if let Some(character) = &self.menu_character {
+        if let (Some(character), Some(nameplate_width)) = (
+            &self.menu_character,
+            self.nameplate_skin
+                .as_ref()
+                .and_then(crate::nameplate::NameplateSkin::base_width),
+        ) {
             let cue = self.menu_character_cue(transition_elapsed_ms);
             character.draw(
                 frame,
                 gs,
+                self.resolution,
+                (
+                    self.nameplate_position.0 + nameplate_width / 2.0,
+                    self.nameplate_position.1,
+                ),
                 (self.menu_loop_offset_ms + transition_elapsed_ms).max(0.0),
                 cue,
             );
         }
-        let selected_score = bars.get(cursor).map(|bar| (bar.index.max(0) as usize, 0));
-        self.selection_hud.draw(
+        if let Some(puchi) = &self.puchi {
+            let width = self.nameplate_skin.as_ref().and_then(NameplateSkin::base_width).unwrap_or(220.0);
+            puchi.draw_menu(frame, gs, self.menu_loop_offset_ms + transition_elapsed_ms, (self.nameplate_position.0 + width / 2.0, self.nameplate_position.1));
+        }
+        let selected_score = bars
+            .get(cursor)
+            .filter(|bar| bar.index >= 0)
+            .map(|bar| (bar.index as usize, 0));
+        if self.show_selection_hud { self.selection_hud.draw(
             frame,
             gs,
             selected_score.map_or(1, |(course, _)| course),
             selected_score,
-        );
+        ); }
         if let Some(nameplate) = self.nameplate_skin.as_mut() {
             nameplate.draw(
                 frame,
@@ -689,7 +916,11 @@ impl DifficultySkin {
         let Some(font) = self.title_font.as_mut() else {
             return;
         };
-        let title_size = self.title_font_size * gs;
+        let fit = |font: &GlyphFont, text: &str, size: f32| {
+            let width = font.measure_text(text, size);
+            if width > self.text_max_width*gs { size*self.text_max_width*gs/width } else { size }
+        };
+        let title_size = fit(font, title, self.title_font_size * gs);
         numbers::draw_outlined_text(
             font,
             frame,
@@ -697,12 +928,12 @@ impl DifficultySkin {
             self.title_pos.0 * gs,
             self.title_pos.1 * gs - font.line_height(title_size) / 2.0,
             title_size,
-            0xFFFFFFFF,
+            self.text_color,
             self.text_outline_color,
             self.title_outline_radius * gs,
         );
         if !subtitle.is_empty() {
-            let subtitle_size = self.subtitle_font_size * gs;
+            let subtitle_size = fit(font, subtitle, self.subtitle_font_size * gs);
             numbers::draw_outlined_text(
                 font,
                 frame,
@@ -710,7 +941,7 @@ impl DifficultySkin {
                 self.subtitle_pos.0 * gs,
                 self.subtitle_pos.1 * gs - font.line_height(subtitle_size) / 2.0,
                 subtitle_size,
-                0xFFFFFFFF,
+                self.text_color,
                 self.text_outline_color,
                 self.subtitle_outline_radius * gs,
             );
@@ -806,8 +1037,13 @@ impl DifficultySkin {
         let course = index.saturating_sub(2).min(4);
         if let (Some(crown), Some(&cx)) = (&self.difficulty_crown, self.crown_x.get(course)) {
             let cy = self.crown_y.get(course).copied().unwrap_or(284.0);
-            let cell_width = crown.width as f32 / 5.0;
-            let (sx, sw) = cell_span(bar.clear as f32 * cell_width, cell_width, crown.width);
+            let (columns, cell) = if self.legacy_crown_sheet {
+                (4.0, (bar.clear - 1).max(0))
+            } else {
+                (5.0, bar.clear)
+            };
+            let cell_width = crown.width as f32 / columns;
+            let (sx, sw) = cell_span(cell as f32 * cell_width, cell_width, crown.width);
             crown.blit(
                 frame,
                 sx,
@@ -843,6 +1079,7 @@ impl DifficultySkin {
             }
         }
 
+        if (0..5).contains(&bar.index) && self.metadata.branches[bar.index as usize] { self.menu_assets.branch(frame,(x,y),gs,true,1.); }
         let level = bar.level;
         let number_index = index.saturating_sub(2).min(4);
         if let Some(number) = &self.difficulty_number {
@@ -902,7 +1139,13 @@ impl DifficultySkin {
                 cell_width as f32 * gs,
                 texture.height as f32 * gs,
             );
+            if let Some(colored)=self.menu_assets.texture("Difficulty_Select/Difficulty_Number_Colored") {
+                colored.blit_tinted(frame,*digit as usize*cell_width,0,cell_width.min(colored.width.saturating_sub(*digit as usize*cell_width)),texture.height.min(colored.height),
+                    (x-offset*self.number_interval.0)*gs,(y-offset*self.number_interval.1)*gs,cell_width as f32*gs,texture.height as f32*gs,self.menu_assets.color(index));
+            }
         }
+        self.menu_assets.level_icon(frame,"Difficulty_Select/Difficulty_Number_Icon",self.metadata.level_icons[index.min(4)],
+            x+self.number_interval.0*(digit_count as f32/2.)+cell_width as f32,y,gs);
     }
 
     fn draw_selection_back(&self, frame: &mut Frame, gs: f32, index: usize, opacity: f32) {
@@ -947,11 +1190,11 @@ impl DifficultySkin {
 }
 
 /// The first two cells of OpenTaiko's sheet are the back and option buttons;
-/// TJA course ids 0..4 begin at the third cell (Easy).
+/// Menu ids -2/-1 select these cells; TJA ids 0..4 begin at Easy.
 fn asset_index(course_index: i32) -> Option<usize> {
-    (0..=4)
+    (-2..=4)
         .contains(&course_index)
-        .then_some(course_index as usize + 2)
+        .then(|| (course_index + 2) as usize)
 }
 
 fn select_cursor_entry_offset(
@@ -1223,6 +1466,45 @@ mod tests {
     }
 
     #[test]
+    fn close_and_options_use_their_skin_cursor_and_short_back_plate() {
+        assert_eq!(super::asset_index(i32::MIN), None);
+        assert_eq!(super::asset_index(i32::MAX), None);
+        let mut skin = DifficultySkin::empty();
+        skin.difficulty_select_bar = Some(Texture::solid(1, 1, 0xFF00_FF00));
+        skin.select_back_x = vec![1.0, 6.0];
+        skin.select_back_y = vec![2.0; 2];
+        skin.select_back_rects = [(0, 0, 0, 0), (0, 0, 1, 1)];
+        skin.select_x = vec![1.0, 6.0];
+        skin.select_y = vec![1.0; 2];
+        skin.select_cursor_rect = (0, 0, 1, 1);
+        let items = [
+            DifficultyBar {
+                index: -2,
+                level: -1,
+                clear: 0,
+                rank: 0,
+            },
+            DifficultyBar {
+                index: -1,
+                level: -1,
+                clear: 0,
+                rank: 0,
+            },
+        ];
+        for cursor in 0..2 {
+            let mut pixels = vec![0; 8 * 4];
+            let mut frame = Frame::new(&mut pixels, 8, 4);
+            skin.draw_transition_overlay(&mut frame, 1.0, "", "", &items, cursor, 1935.0);
+            let x = [1, 6][cursor];
+            let other_x = [6, 1][cursor];
+            assert_eq!(pixels[8 + x], 0xFF00_FF00, "selected row cursor");
+            assert_eq!(pixels[16 + x], 0xFF00_FF00, "short menu back plate");
+            assert_eq!(pixels[8 + other_x], 0, "other row stays unselected");
+            assert_eq!(pixels[16 + other_x], 0);
+        }
+    }
+
+    #[test]
     fn difficulty_course_content_draws_over_the_selected_back_plate() {
         let mut skin = DifficultySkin::empty();
         skin.resolution = (8.0, 8.0);
@@ -1324,17 +1606,17 @@ mod tests {
     fn bundled_difficulty_title_font_matches_opentaiko_texture_scale() {
         let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
         let skin = DifficultySkin::load(dir).expect("bundled skin");
-        assert_eq!(skin.title_font_size, 44.0);
+        assert!((skin.title_font_size - 42.9).abs() < 0.001);
     }
 
     #[test]
-    fn legacy_difficulty_font_uses_the_actor_28_16_point_fonts_not_song_list_22() {
+    fn difficulty_font_matches_current_opentaiko_for_legacy_skin() {
         let dir = std::path::Path::new("../../app/src/main/assets/skins/jpn-nijiiro");
         let skin = DifficultySkin::load(dir).expect("bundled legacy skin");
-        assert!((skin.title_font_size - 28.0 * 96.0 / 72.0).abs() < 0.001);
-        assert!((skin.subtitle_font_size - 16.0 * 96.0 / 72.0).abs() < 0.001);
-        assert_eq!(skin.title_outline_radius, 4.5);
-        assert_eq!(skin.subtitle_outline_radius, 2.5);
+        assert!((skin.title_font_size - 28.6).abs() < 0.001);
+        assert!((skin.subtitle_font_size - 16.9).abs() < 0.001);
+        assert!((skin.title_outline_radius - 3.8133333).abs() < 0.001);
+        assert!((skin.subtitle_outline_radius - 2.2533333).abs() < 0.001);
         assert_eq!(skin.text_outline_color, 0xFF000000);
     }
 

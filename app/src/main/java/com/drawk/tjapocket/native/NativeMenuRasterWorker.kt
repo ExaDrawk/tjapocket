@@ -8,23 +8,59 @@ import kotlin.concurrent.thread
 
 internal data class MenuTransitionFrame(
     val bitmap: Bitmap,
-    val startedAtNanos: Long,
+    val frameTimeNanos: Long,
     val width: Int,
     val height: Int,
     val selectUnderlay: Boolean = false,
+    val ownsBitmap: Boolean = true,
 )
+
+internal data class MenuRasterFrame(
+    val bitmap: Bitmap,
+    val generation: Long,
+    val frameTimeNanos: Long,
+)
+
+internal fun menuRasterFrameMatchesGeneration(frameGeneration: Long, activeGeneration: Long): Boolean =
+    frameGeneration > 0L && frameGeneration == activeGeneration
+
+internal fun menuSceneTimeMillis(epochNanos: Long, elapsedMillis: Double): Double =
+    epochNanos / 1_000_000.0 + elapsedMillis
+
+/** Invalidates deferred commits when a menu is paused or its cover is replaced. */
+internal class MenuFrameCommitGate {
+    private var generation = 0L
+    var pending = false
+        private set
+
+    fun reset() { generation++; pending = false }
+    fun reserve(): Long {
+        check(!pending)
+        pending = true
+        return generation
+    }
+    fun accepts(ticket: Long): Boolean = pending && ticket == generation
+}
 
 /** One immutable select frame shared with the following difficulty Activity. */
 internal object MenuTransitionFrameStore {
     @Volatile private var pending: MenuTransitionFrame? = null
 
     @Synchronized
-    fun publish(bitmap: Bitmap?, startedAtNanos: Long, width: Int, height: Int, selectUnderlay: Boolean = false) {
+    fun publish(
+        bitmap: Bitmap?,
+        frameTimeNanos: Long,
+        width: Int,
+        height: Int,
+        selectUnderlay: Boolean = false,
+        copyBitmap: Boolean = true,
+    ) {
         val previous = pending
-        pending = bitmap?.copy(Bitmap.Config.ARGB_8888, false)?.let {
-            MenuTransitionFrame(it, startedAtNanos, width, height, selectUnderlay)
+        val frameBitmap = if (copyBitmap) bitmap?.copy(Bitmap.Config.ARGB_8888, false) else bitmap
+        pending = frameBitmap?.let {
+            MenuTransitionFrame(it, frameTimeNanos, width, height, selectUnderlay, ownsBitmap = copyBitmap)
         }
-        previous?.bitmap?.recycle()
+        previous?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
     }
 
     @Synchronized
@@ -45,7 +81,12 @@ internal class NativeMenuRasterWorker(
     private val onClosed: () -> Unit,
     private val renderBitmap: ((bitmap: Bitmap, frameTimeNanos: Long) -> Boolean)? = null,
 ) {
-    private data class Buffer(val pixels: IntArray, val bitmap: Bitmap)
+    private data class Buffer(
+        val pixels: IntArray,
+        val bitmap: Bitmap,
+        var generation: Long = 0L,
+        var frameTimeNanos: Long = 0L,
+    )
 
     private val lock = Object()
     private val buffers = Array(BUFFER_COUNT) {
@@ -56,6 +97,7 @@ internal class NativeMenuRasterWorker(
     }
     private val mailbox = MenuFrameMailbox(BUFFER_COUNT)
     private var active = false
+    private var generation = 0L
     private var closing = false
     private var frameRequest = 0L
     private var consumedRequest = 0L
@@ -72,12 +114,13 @@ internal class NativeMenuRasterWorker(
         }
     }
 
-    fun resume() {
+    fun resume(initialFrameTimeNanos: Long = System.nanoTime()) {
         synchronized(lock) {
             if (closing) return
+            if (!active) generation++
             active = true
             frameRequest++
-            frameTimeNanos = System.nanoTime()
+            frameTimeNanos = initialFrameTimeNanos
             lock.notifyAll()
         }
     }
@@ -99,8 +142,18 @@ internal class NativeMenuRasterWorker(
     }
 
     fun latestBitmap(): Bitmap? {
+        return latestFrame()?.bitmap
+    }
+
+    fun latestFrame(): MenuRasterFrame? {
         val index = mailbox.acquireLatest()
-        return buffers.getOrNull(index)?.bitmap
+        return buffers.getOrNull(index)?.let {
+            MenuRasterFrame(it.bitmap, it.generation, it.frameTimeNanos)
+        }
+    }
+
+    fun isCurrentGeneration(frame: MenuRasterFrame): Boolean = synchronized(lock) {
+        active && menuRasterFrameMatchesGeneration(frame.generation, generation)
     }
 
     fun close() {
@@ -118,11 +171,13 @@ internal class NativeMenuRasterWorker(
         var maxWorkNanos = 0L
         var windowDirectFrames = 0
         var windowFallbackFrames = 0
+        var metricsGeneration = -1L
         val workSamplesNanos = LongArray(RASTER_WINDOW_SIZE)
         var previousAcquisitionCounts = Triple(0L, 0L, 0L)
         while (true) {
             var index = -1
             var requestedFrameTimeNanos = 0L
+            var requestedGeneration = 0L
             synchronized(lock) {
                 while (!closing && (!active || frameRequest <= consumedRequest)) {
                     try {
@@ -136,6 +191,7 @@ internal class NativeMenuRasterWorker(
                 if (index >= 0) {
                     consumedRequest = frameRequest
                     requestedFrameTimeNanos = frameTimeNanos
+                    requestedGeneration = generation
                 } else {
                     try {
                         lock.wait()
@@ -145,6 +201,18 @@ internal class NativeMenuRasterWorker(
                 }
             }
             if (index < 0) continue
+            if (requestedGeneration != metricsGeneration) {
+                // A paused Activity contributes no rendered frames. Do not
+                // include its hidden time in the next raster-rate window.
+                metricsGeneration = requestedGeneration
+                windowStartNanos = 0L
+                windowFrames = 0
+                windowWorkNanos = 0L
+                maxWorkNanos = 0L
+                windowDirectFrames = 0
+                windowFallbackFrames = 0
+                previousAcquisitionCounts = mailbox.frameAcquisitionCounts()
+            }
 
             val workStartNanos = System.nanoTime()
             val buffer = buffers[index]
@@ -153,9 +221,15 @@ internal class NativeMenuRasterWorker(
                 render(buffer.pixels, requestedFrameTimeNanos)
                 buffer.bitmap.setPixels(buffer.pixels, 0, width, 0, 0, width, height)
             }
+            buffer.generation = requestedGeneration
+            buffer.frameTimeNanos = requestedFrameTimeNanos
             val workNanos = System.nanoTime() - workStartNanos
             val published = synchronized(lock) {
-                if (closing || !active) mailbox.cancelWork(index) else mailbox.publish(index)
+                if (closing || !active || generation != requestedGeneration) {
+                    mailbox.cancelWork(index)
+                } else {
+                    mailbox.publish(index)
+                }
                 lock.notifyAll()
                 !closing && active
             }
@@ -199,7 +273,7 @@ internal class NativeMenuRasterWorker(
 
     private companion object {
         const val BUFFER_COUNT = 3
-        const val RASTER_WINDOW_SIZE = 128
+        const val RASTER_WINDOW_SIZE = 64
     }
 }
 

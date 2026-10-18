@@ -45,6 +45,9 @@ fn main() {
     fs::create_dir_all(&output).unwrap();
     let mut select = SelectSkin::load(&root).unwrap();
     let songs = [SongBar {
+            favorite: false,
+            box_character: "0".into(),
+            metadata: Default::default(),
         kind: SongBarKind::Song,
         title: "OpenTaiko Screen Port Check".into(),
         subtitle: String::new(),
@@ -53,7 +56,7 @@ fn main() {
         course: "ONI".into(),
         course_index: 3,
         levels: [-1, -1, -1, 3, -1],
-        bpm: 120,
+        bpms: [120; 3],
         maker: String::new(),
         background_type: 4,
         background_color: 0xFFFFFFFF,

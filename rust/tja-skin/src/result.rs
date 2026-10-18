@@ -4,12 +4,12 @@
 
 #![allow(clippy::items_after_test_module)]
 
-use tja_core::{clear_gauge_threshold, score_rank, PlayResultTja};
+use tja_core::{clear_gauge_threshold, score_rank_with_ceiling, PlayResultTja};
 use tja_render::font::GlyphFont;
 use tja_render::{Frame, Texture};
 
 use crate::config::SkinConfig;
-use crate::fonts::SkinFonts;
+use crate::fonts::{open_taiko_outline_radius, open_taiko_text_size, SkinFonts};
 use crate::lua::{LuaDrawCommand, LuaScript, LuaScriptError};
 use crate::nameplate::NameplateSkin;
 use crate::numbers;
@@ -147,6 +147,7 @@ const PLATE_SHINE_FADE_MS: f64 = 100.0;
 /// (CActResultParameterPanel L824-837: 100ms fade-in, 300ms hold, 100ms
 /// fade-out).
 fn flower_rotate_opacity(time_ms: f64, appear_ms: f64) -> f32 {
+    let time_ms = time_ms.floor();
     let end_ms = appear_ms + 2.0 * FLOWER_FADE_MS + FLOWER_VISIBLE_MS;
     if !(appear_ms..=end_ms).contains(&time_ms) {
         return 0.0;
@@ -161,13 +162,30 @@ fn flower_rotate_opacity(time_ms: f64, appear_ms: f64) -> f32 {
     } else {
         time_ms - appear_ms
     };
-    (gradient / FLOWER_FADE_MS) as f32
+    ((255.0 * gradient / FLOWER_FADE_MS).floor() / 255.0) as f32
 }
 
-/// Petal rotation angle in degrees at `time_ms` (CActResultParameterPanel
-/// L841: turns `(t - appear) / (speed * 360)` scaled by 360).
+/// CActResultParameterPanel assigns `(t - appear) / (speed * 360)` directly
+/// to CTexture's radian angle. Convert to downward-positive screen degrees.
 fn flower_rotate_angle_degrees(time_ms: f64, appear_ms: f64, speed: f64) -> f32 {
-    ((time_ms - appear_ms) / speed) as f32
+    -(((time_ms - appear_ms) as f32 / (speed as f32 * 360.0)).to_degrees())
+}
+
+fn flower_rotate_center(point: (f32, f32), size: (usize, usize), gs: f32) -> (f32, f32) {
+    // t2D中心基準描画 subtracts the unscaled integer half before applying
+    // the 0.6 image scale; its transformed quad is not centred on `point`.
+    (
+        (point.0 - (size.0 / 2) as f32 + size.0 as f32 * 0.3) * gs,
+        (point.1 - (size.1 / 2) as f32 + size.1 as f32 * 0.3) * gs,
+    )
+}
+
+fn result_effect_elapsed_ms(elapsed_ms: f64) -> f64 {
+    if elapsed_ms.is_finite() {
+        elapsed_ms.max(0.0)
+    } else {
+        0.0
+    }
 }
 
 /// Speech bubble column from the clear state (CActResultParameterPanel
@@ -260,10 +278,66 @@ fn crown_sheet_cell(
     }
 }
 
+/// One owned title layer, like CActResultSongBar's activation-time texture.
+/// Raster only the fitted width so a long title never requires a wide bitmap.
+struct ResultSongTitle {
+    position: (f32, f32),
+    points: f32,
+    max_width: f32,
+    anchor: f32,
+    colors: (u32,u32),
+    cached: Option<(String, Texture)>,
+}
+
+impl ResultSongTitle {
+    fn load(config: &SkinConfig) -> Self {
+        let scalar = |key,default| config.get(key).and_then(|v|v.split(',').next())
+            .and_then(|v|v.trim().parse::<f32>().ok()).filter(|v|v.is_finite()).unwrap_or(default);
+        let color = |key,default| config.get(key).and_then(tja_render::ini::parse_hex_color).unwrap_or(default);
+        Self {
+            position: (scalar("Result_MusicName_X",640.0),scalar("Result_MusicName_Y",30.0)),
+            // cap malformed skin dimensions at 8K; validate a larger
+            // legitimate title format before raising the bitmap allocation bound.
+            points: scalar("Result_MusicName_FontSize",25.0).clamp(1.0,1024.0),
+            max_width: scalar("Result_MusicName_MaxSize",660.0).clamp(1.0,8192.0),
+            // CSkin.ReferencePoint: Center=0, Left=1, otherwise Right.
+            anchor: config.reference_anchor("Result_MusicName_ReferencePoint"),
+            colors: (color("Result_MusicName_ForeColor",0xFFFFFFFF),color("Result_MusicName_BackColor",0xFF000000)),
+            cached: None,
+        }
+    }
+
+    fn draw(&mut self, font: &mut GlyphFont, frame: &mut Frame, title: &str, gs: f32) {
+        if self.cached.as_ref().is_none_or(|(text,_)|text!=title) {
+            let size=open_taiko_text_size(self.points);
+            let width=title.split('\n').map(|line|font.measure_text(line,size)).fold(0.0,f32::max).ceil()+50.0;
+            let scale=(self.max_width/width).min(1.0);
+            let scale=(scale*1024.0).floor().max(1.0)/1024.0;
+            // Source adds 50px then removes 25px from each line's height.
+            let line_height=font.body_height(size).ceil();
+            let height=(line_height*title.split('\n').count() as f32+25.0).ceil().min(8192.0) as usize;
+            let fitted_width=(width*scale).ceil().min(self.max_width.ceil()) as usize;
+            let mut pixels=vec![0;fitted_width*height];
+            let mut layer=Frame::new(&mut pixels,fitted_width,height);
+            for (line_index,line) in title.split('\n').enumerate() {
+                font.draw_outlined_text_scaled(&mut layer,line,25.0*scale,line_index as f32*line_height,
+                    // Skia constructs the fill from RGB, but retains edge alpha.
+                    size,scale,self.colors.0|0xFF000000,self.colors.1,open_taiko_outline_radius(size));
+            }
+            self.cached=Some((title.to_owned(),Texture::from_argb(fitted_width,height,pixels)));
+        }
+        let texture=&self.cached.as_ref().unwrap().1;
+        texture.blit(frame,0,0,texture.width,texture.height,
+            (self.position.0-texture.width as f32*self.anchor)*gs,self.position.1*gs,
+            texture.width as f32*gs,texture.height as f32*gs);
+    }
+}
+
 pub struct ResultSkin {
     pub speech_bubble_row: usize,
     format: crate::config::SkinFormat,
-    legacy_character: Option<LegacyResultCharacter>,
+    result_character: Option<ResultCharacter>,
+    puchi: Option<crate::puchi::PuchiChara>,
     fade_tile: Option<Texture>,
     pub background: Texture,
     /// OpenTaiko's 1P result background layer. The Lua result scene draws
@@ -293,6 +367,7 @@ pub struct ResultSkin {
     /// OpenTaiko's result mod icon strip uses this 37x37 Auto badge at the
     /// eighth slot when automatic play is active.
     pub auto_icon: Option<Texture>,
+    mod_icons: crate::mod_icons::ModIcons,
     /// Result nameplate (CStage結果's NamePlate block). Skipped when the skin
     /// ships no NamePlate module textures.
     pub(crate) nameplate: Option<NameplateSkin>,
@@ -303,8 +378,16 @@ pub struct ResultSkin {
     pub flower_rotate: Vec<Texture>,
     /// Mood bubble sheet: 4 mood columns x 3 random rows.
     pub speech_bubble: Option<Texture>,
+    speech_bubble_v2: Option<Texture>,
+    speech_text: [String;6],
+    speech_text_offset:(f32,f32),
+    speech_font_size:f32,
+    speech_max_width:f32,
+    gauge_killzone: Option<Texture>,
+    gauge_type: tja_core::GaugeType,
     pub values: HashMap<String, String>,
     title_font: Option<GlyphFont>,
+    song_title: ResultSongTitle,
     /// The SimpleStyle result background/effect scene is authored as
     /// OpenTaiko Script.lua.  Keep its VM and texture cache separate from the
     /// result panel renderer so the script cannot mutate panel state.
@@ -313,102 +396,228 @@ pub struct ResultSkin {
     script_textures: HashMap<String, Texture>,
     script_last_ms: Option<f64>,
     script_disabled: bool,
+    dan_background: Option<Texture>,
+    dan_song_panel_base: Option<Texture>,
+    dan_song_panel_main: Option<Texture>,
+    dan_state_panel_base: Option<Texture>,
+    dan_state_panel_main: Option<Texture>,
+    dan_difficulty_symbol: Option<Texture>,
+    dan_level_number: Option<Texture>,
+    dan_icon: Option<Texture>,
+    dan_rank: Option<Texture>,
+    tower_background: Option<Texture>,
+    tower_panel: Option<Texture>,
+    tower_rank: Option<Texture>,
+    tower_art: Vec<Texture>,
+    tower_names: Vec<String>,
+    tower_soul: Option<Texture>,
 }
 
 use std::collections::HashMap;
 
-struct LegacyResultCharacter {
-    frames: [Vec<std::path::PathBuf>; 4],
-    cached: Option<(std::path::PathBuf, Texture)>,
+struct ResultCharacter {
+    frames: [Vec<Texture>; 4],
+    duration_ms: [f64; 4],
+    skin_resolution: (f32, f32),
+    chara_resolution: (f32, f32),
+    result_offset: (f32, f32),
+    failed_in_overlay: bool,
+    legacy_art: bool,
+    bounds: Option<(u32,u32,u32,u32)>,
 }
 
-impl LegacyResultCharacter {
-    fn load(root: &std::path::Path) -> Option<Self> {
+impl ResultCharacter {
+    fn numbered_frames(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if !path.extension()?.to_str()?.eq_ignore_ascii_case("png") {
+                    return None;
+                }
+                Some((path.file_stem()?.to_str()?.parse::<usize>().ok()?, path))
+            })
+            .collect();
+        files.sort_by_key(|(index, _)| *index);
+        files.into_iter().map(|(_, path)| path).collect()
+    }
+
+    fn first_frames(root: &std::path::Path, names: &[&str]) -> Vec<std::path::PathBuf> {
+        names
+            .iter()
+            .map(|name| Self::numbered_frames(&root.join(name)))
+            .find(|frames| !frames.is_empty())
+            .unwrap_or_default()
+    }
+
+    fn pair(values: &HashMap<String, String>, key: &str, default: (f32, f32)) -> (f32, f32) {
+        let mut parts = values
+            .get(key)
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .filter_map(|value| value.trim().parse::<f32>().ok());
+        (
+            parts.next().unwrap_or(default.0),
+            parts.next().unwrap_or(default.1),
+        )
+    }
+
+    fn load(skin_dir: &std::path::Path, config: &SkinConfig) -> Option<Self> {
+        let character_dir = config.character_directory(skin_dir);
+        let character_skin = config.character_skin_directory(skin_dir);
+        let failed_in_overlay = character_dir.join("Result_Failed_1P.png").is_file();
+        let chara_config = config.character_values(skin_dir);
+        // Dedicated result art takes precedence over gameplay substitutions,
+        // including the pre-character layout used by Nijiiro 0.5 skins.
         let frames = [
-            "Result_Donchan_Normal",
-            "Result_Donchan_Clear",
-            "Result_Donchan_Failed_In",
-            "Result_Donchan_Failed",
-        ]
-        .map(|name| {
-            let mut files: Vec<_> = std::fs::read_dir(root.join(name))
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| {
-                    let path = entry.ok()?.path();
-                    if path.extension()?.to_str()? != "png" {
-                        return None;
-                    }
-                    let index = path.file_stem()?.to_str()?.parse::<usize>().ok()?;
-                    Some((index, path))
-                })
-                .collect();
-            files.sort_by_key(|(index, _)| *index);
-            files.into_iter().map(|(_, path)| path).collect::<Vec<_>>()
+            ("Result_Normal", "Result_Donchan_Normal", &["Normal"][..]),
+            ("Result_Clear", "Result_Donchan_Clear", &["10combo", "Normal"][..]),
+            ("Result_Failed_In", "Result_Donchan_Failed_In", &["Normal"][..]),
+            ("Result_Failed", "Result_Donchan_Failed", &["Normal"][..]),
+        ].map(|(modern, legacy, substitutes)| {
+            let dedicated = Self::numbered_frames(&character_dir.join(modern));
+            if !dedicated.is_empty() { return dedicated; }
+            if config.character_format(skin_dir) != crate::config::SkinFormat::OpenTaiko05 {
+                return Self::first_frames(&character_dir, if modern == "Result_Clear" { &["10combo"] } else { &["Normal"] });
+            }
+            let dedicated = Self::numbered_frames(&character_skin.join("Graphics/6_Result").join(legacy));
+            if !dedicated.is_empty() { return dedicated; }
+            Self::first_frames(&character_dir, substitutes)
         });
-        if frames.iter().any(Vec::is_empty) {
-            return None;
+        if frames.iter().all(Vec::is_empty) { return None; }
+        let failed_in_overlay = failed_in_overlay || frames[2].first().is_some_and(|path|
+            path.starts_with(character_skin.join("Graphics/6_Result/Result_Donchan_Failed_In")));
+        let legacy_art = frames[0].first().is_some_and(|path|
+            path.starts_with(character_skin.join("Graphics/6_Result/Result_Donchan_Normal")));
+        let frames = frames.map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| texture::from_file(&path).map_err(|error| error.to_string()))
+                .collect::<Result<Vec<_>, String>>()
+                .unwrap_or_else(|error| {
+                    eprintln!("result character: {error}");
+                    Vec::new()
+                })
+        });
+        if frames.iter().all(Vec::is_empty) { return None; }
+
+        let duration = |key: &str, count: usize| {
+            if legacy_art { return count as f64 * 16.0; }
+            chara_config
+                .get(key)
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or(1000.0)
+        };
+        let mut chara_resolution = Self::pair(&chara_config, "Chara_Resolution", (1280.0, 720.0));
+        if !chara_resolution.0.is_finite() || chara_resolution.0 <= 0.0 {
+            chara_resolution.0 = 1280.0;
         }
+        if !chara_resolution.1.is_finite() || chara_resolution.1 <= 0.0 {
+            chara_resolution.1 = 720.0;
+        }
+        let result_offset = Self::pair(&chara_config, "Result_Offset", (0.0, 0.0));
+        let duration_ms = [
+            duration("Chara_Result_Normal_AnimationDuration", frames[0].len()),
+            duration("Chara_Result_Clear_AnimationDuration", frames[1].len()),
+            duration("Chara_Result_Failed_In_AnimationDuration", frames[2].len()),
+            duration("Chara_Result_Failed_AnimationDuration", frames[3].len()),
+        ];
         Some(Self {
             frames,
-            cached: None,
+            duration_ms,
+            skin_resolution: config.resolution(),
+            chara_resolution,
+            result_offset,
+            failed_in_overlay,
+            legacy_art,
+            bounds: config.get("Result_Chara_Bounds").map(|_|config.rect4("Result_Chara_Bounds",(0,0,0,0))).filter(|r|r.2>0 && r.3>0),
         })
     }
 
-    fn frame_at(&self, elapsed: f64, mountain: f64, gauge: f64) -> (usize, usize) {
-        if elapsed < mountain {
-            return (
-                0,
-                (elapsed.max(0.0) / 16.0).floor() as usize % self.frames[0].len(),
-            );
-        }
-        let age = (elapsed - mountain).max(0.0);
-        if gauge >= 80.0 {
-            return (1, (age / 16.0).floor() as usize % self.frames[1].len());
-        }
-        let entrance = self.frames[2].len().saturating_sub(1) as f64 * 16.0;
-        if age < entrance {
-            (2, (age / 16.0).floor() as usize)
+    fn frame_for(&self, state: usize, elapsed: f64, looping: bool) -> usize {
+        let count = self.frames[state].len();
+        if count == 0 { return 0; }
+        let interval = self.duration_ms[state] / count as f64;
+        let frame = (elapsed.max(0.0) / interval).floor() as usize;
+        if looping {
+            frame % count
         } else {
-            (
-                3,
-                ((age - entrance) / 16.0).floor() as usize % self.frames[3].len(),
-            )
+            frame.min(count - 1)
         }
     }
 
-    fn draw(&mut self, frame: &mut Frame, gs: f32, elapsed: f64, mountain: f64, gauge: f64) {
-        let (state, index) = self.frame_at(elapsed, mountain, gauge);
-        let path = &self.frames[state][index];
-        if self
-            .cached
-            .as_ref()
-            .is_none_or(|(loaded, _)| loaded != path)
-        {
-            match texture::from_file(path) {
-                Ok(texture) => self.cached = Some((path.clone(), texture)),
-                Err(error) => {
-                    eprintln!("legacy result character: {error}");
-                    self.cached = None;
-                }
+    fn frame_at(&self, elapsed: f64, mountain: f64, cleared: bool) -> (usize, usize) {
+        let elapsed = elapsed.max(0.0).floor();
+        if elapsed < mountain {
+            return (0, self.frame_for(0, elapsed, true));
+        }
+        let age = elapsed - mountain;
+        if cleared {
+            return (1, self.frame_for(1, age, true));
+        }
+        let entrance =
+            self.duration_ms[2] * self.frames[2].len().saturating_sub(1) as f64 / self.frames[2].len().max(1) as f64;
+        if age < entrance {
+            if self.failed_in_overlay {
+                (2, self.frame_for(2, age, false))
+            } else {
+                // OpenTaiko only draws FAILED_IN when Result_Failed_1P.png
+                // exists; otherwise its NORMAL counter keeps advancing.
+                (0, self.frame_for(0, elapsed, true))
             }
+        } else {
+            (3, self.frame_for(3, age - entrance, true))
         }
-        if let Some((_, texture)) = &self.cached {
-            let width = texture.width as f32 * 0.8 * gs;
-            let height = texture.height as f32 * 0.8 * gs;
-            texture.blit(
-                frame,
-                0,
-                0,
-                texture.width,
-                texture.height,
-                202.0 * gs - width / 2.0,
-                532.0 * gs - height / 2.0,
-                width,
-                height,
-            );
+    }
+
+    fn draw(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        elapsed: f64,
+        mountain: f64,
+        cleared: bool,
+        nameplate_position: (f32, f32),
+        nameplate_width: f32,
+    ) {
+        let (state, index) = self.frame_at(elapsed, mountain, cleared);
+        let Some(texture) = self.frames[state].get(index) else { return; };
+        if let Some(bounds)=self.bounds {
+            let (x,y,w,h)=crate::fitted_actor_rect(texture,bounds,gs);
+            texture.blit(frame,0,0,texture.width,texture.height,x,y,w,h);
+            return;
         }
+        if self.legacy_art {
+            // v0.5.1 Result_Donchan: 16ms frames, scale 0.8, point (202,532).
+            // t2D中心基準描画 subtracts the unscaled integer half-size.
+            let sx = self.skin_resolution.0 / 1280.0 * gs;
+            let sy = self.skin_resolution.1 / 720.0 * gs;
+            texture.blit(frame, 0, 0, texture.width, texture.height,
+                (202.0 - (texture.width / 2) as f32) * sx,
+                (532.0 - (texture.height / 2) as f32) * sy,
+                texture.width as f32 * 0.8 * sx, texture.height as f32 * 0.8 * sy);
+            return;
+        }
+        let ratio_x = self.skin_resolution.0 / self.chara_resolution.0;
+        let ratio_y = self.skin_resolution.1 / self.chara_resolution.1;
+        let width = texture.width as f32 * ratio_x * gs;
+        let height = texture.height as f32 * ratio_y * gs;
+        let x = nameplate_position.0 + nameplate_width / 2.0 + self.result_offset.0 * ratio_x;
+        let y = nameplate_position.1 + self.result_offset.1 * ratio_y;
+        texture.blit(
+            frame,
+            0,
+            0,
+            texture.width,
+            texture.height,
+            x * gs - width / 2.0,
+            y * gs - height,
+            width,
+            height,
+        );
     }
 }
 
@@ -454,6 +663,27 @@ fn draw_lua_result(
 }
 
 impl ResultSkin {
+    /// Warm text/layout on the instance that will present the result. Do not
+    /// advance the real Lua scene with a synthetic clear state or a 3s clock.
+    pub fn prewarm(&mut self, frame: &mut Frame, gs: f32, title: &str,
+        course: i32, level: i32, auto_play: bool) {
+        if let Some(font)=self.title_font.as_mut(){for text in &self.speech_text {font.prewarm_text(text,self.speech_font_size*gs);}}
+        let synthetic=PlayResultTja {
+            rank_ceiling:1_000_000,score:1_234_567,perfect:340,good:122,bad:56,
+            roll_hits:78,mine:1,mine_avoid:2,max_combo:234,gauge:100.0,
+            cleared:true,total_notes:567,branch:1,full_combo:false,all_perfect:false,
+            dan_song_results:Vec::new(),dan_exam_results:Vec::new(),dan_failed_segment:-1,
+            dan_failure_song_title:None,dan_overall_status:None,tower_failed:false,
+            tower_lives_remaining:-1,tower_lives_max:-1,
+        };
+        let script=self.result_script.take();
+        self.draw(frame,gs,&synthetic,title,course,level,3000.0,auto_play,None,0,0);
+        self.result_script=script;
+    }
+
+    pub fn configure_play_options(&mut self, options:&crate::play_options::PlayOptions) { self.mod_icons.configure(options); }
+    pub fn configure_gauge(&mut self, gauge_type: tja_core::GaugeType) { self.gauge_type=gauge_type; }
+
     pub fn skip_animation(&mut self, gauge: f64) {
         if let Some(script) = self.result_script.as_mut() {
             let mut clears = [false; 5];
@@ -492,9 +722,8 @@ impl ResultSkin {
         Ok(ResultSkin {
             speech_bubble_row: speech_bubble_row(&config)?,
             format: config.format(),
-            legacy_character: (config.format() == crate::config::SkinFormat::OpenTaiko05)
-                .then(|| LegacyResultCharacter::load(&base))
-                .flatten(),
+            result_character: ResultCharacter::load(dir, &config),
+            puchi: crate::puchi::PuchiChara::load(dir, &config),
             fade_tile: texture::from_file(&dir.join("Graphics/Tile_Black.png")).ok(),
             background: texture::from_file(&base.join("Background.png"))
                 .map_err(|e| e.to_string())?,
@@ -520,6 +749,7 @@ impl ResultSkin {
             crown_effect: texture::from_file(&config.result_asset_path(dir, "CrownEffect.png"))
                 .ok(),
             auto_icon: texture::from_file(&dir.join("Graphics/5_Game/21_ModIcons/Auto.png")).ok(),
+            mod_icons: crate::mod_icons::ModIcons::load(dir,&config),
             nameplate,
             flower: texture::from_file(&base.join("Flower/Flower.png")).ok(),
             flower_rotate: (1..=5)
@@ -527,14 +757,67 @@ impl ResultSkin {
                     texture::from_file(&base.join(format!("Flower/Rotate_{index}.png"))).ok()
                 })
                 .collect(),
+            speech_bubble_v2: texture::from_file(&base.join("Speech_Bubble_V2_Left.png")).ok(),
+            speech_text_offset: crate::config_pair_value(&config,"Result_Speech_Text_Offset",(0.,0.)),
+            speech_font_size:open_taiko_text_size(config.int2("Result_Speech_Text_Size",60) as f32),
+            speech_max_width:config.int2("Result_Speech_Text_MaxWidth",560) as f32,
+            speech_text: {
+                let metadata=std::fs::read(config.character_directory(dir).join("Metadata.json")).ok()
+                    .and_then(|bytes|serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+                let language=crate::texture::asset_locale();
+                std::array::from_fn(|i|metadata.as_ref().and_then(|m|m.get("speechtext")?.get(i)?.get("strings"))
+                    .and_then(|strings|strings.get(&language).or_else(||strings.get("default")))
+                    .and_then(serde_json::Value::as_str).unwrap_or("").to_owned())
+            },
+            gauge_killzone: texture::from_file(&base.join("Gauge_Killzone.png")).ok(),
+            gauge_type: tja_core::GaugeType::Normal,
             speech_bubble: texture::from_file(&base.join("Speech_Bubble.png")).ok(),
             values: config.values_snapshot(),
             title_font,
+            song_title: ResultSongTitle::load(&config),
             result_script,
             script_commands: Vec::new(),
             script_textures: HashMap::new(),
             script_last_ms: None,
             script_disabled: false,
+            dan_background: texture::from_file(&dir.join("Graphics/7_DanResult/Background.png"))
+                .ok(),
+            dan_song_panel_base: texture::from_file(
+                &dir.join("Graphics/7_DanResult/SongPanel_Base.png"),
+            )
+            .ok(),
+            dan_song_panel_main: texture::from_file(
+                &dir.join("Graphics/7_DanResult/SongPanel_Main.png"),
+            )
+            .ok(),
+            dan_state_panel_base: texture::from_file(
+                &dir.join("Graphics/7_DanResult/StatePanel_Base.png"),
+            )
+            .ok(),
+            dan_state_panel_main: texture::from_file(
+                &dir.join("Graphics/7_DanResult/StatePanel_Main.png"),
+            )
+            .ok(),
+            dan_difficulty_symbol: texture::from_file(
+                &dir.join("Graphics/3_DaniSelect/Difficulty_Cymbol.png"),
+            )
+            .ok(),
+            dan_level_number: texture::from_file(
+                &dir.join("Graphics/3_DaniSelect/Level_Number.png"),
+            )
+            .ok(),
+            dan_icon: texture::from_file(&dir.join("Graphics/3_DaniSelect/DanIcon.png")).ok(),
+            dan_rank: texture::from_file(&dir.join("Graphics/7_DanResult/Rank.png")).ok(),
+            tower_background: texture::from_file(
+                &dir.join("Graphics/8_TowerResult/Background.png"),
+            )
+            .ok(),
+            tower_panel: texture::from_file(&dir.join("Graphics/8_TowerResult/Panel.png")).ok(),
+            tower_rank: texture::from_file(&dir.join("Graphics/8_TowerResult/ScoreRankEffect.png"))
+                .ok(),
+            tower_art: numbered_textures(&dir.join("Graphics/8_TowerResult/Tower")),
+            tower_names: tower_names(&dir.join("Graphics/5_Game/20_Tower/Tower_Floors")),
+            tower_soul: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/Soul.png")).ok(),
         })
     }
 
@@ -584,6 +867,571 @@ impl ResultSkin {
         }
     }
 
+    fn draw_dan_result(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        result: &PlayResultTja,
+        elapsed_ms: f64,
+    ) {
+        frame.fill(0xFF00_0000);
+        let background = self.dan_background.as_ref().unwrap_or(&self.background);
+        background.blit(
+            frame,
+            0,
+            0,
+            background.width,
+            background.height,
+            0.0,
+            0.0,
+            frame.width as f32,
+            frame.height as f32,
+        );
+        if let Some(panel) = &self.dan_song_panel_base {
+            panel.blit(
+                frame,
+                0,
+                0,
+                panel.width,
+                panel.height,
+                0.0,
+                0.0,
+                panel.width as f32 * gs,
+                panel.height as f32 * gs,
+            );
+        }
+        let (panel_x, panel_y) = self.pair_value("DanResult_StatePanel", (0.0, -4.0));
+        for panel in [&self.dan_state_panel_base, &self.dan_state_panel_main]
+            .into_iter()
+            .flatten()
+        {
+            panel.blit(
+                frame,
+                0,
+                0,
+                panel.width,
+                panel.height,
+                (panel_x + self.scalar("DanResult_StatePanel_Offset_X", 0.0)) * gs,
+                (panel_y + self.scalar("DanResult_StatePanel_Offset_Y", 0.0)) * gs,
+                panel.width as f32 * gs,
+                panel.height as f32 * gs,
+            );
+        }
+
+        let number_w = (self.number.width / 11) as f32 * gs;
+        let number_h = (self.number.height / 2) as f32 * gs;
+        let number_interval = self.interval("Result_Number_Interval") * gs;
+        for (key, value) in [
+            ("Perfect", result.perfect),
+            ("Good", result.good),
+            ("Miss", result.bad),
+            ("Roll", result.roll_hits),
+            ("MaxCombo", result.max_combo),
+            ("TotalHit", result.perfect + result.good + result.roll_hits),
+        ] {
+            let (x, y) = self.pair_value(
+                &format!("DanResult_{key}"),
+                match key {
+                    "Perfect" => (720.0, 95.0),
+                    "Good" => (720.0, 137.0),
+                    "Miss" => (720.0, 179.0),
+                    "Roll" => (1022.0, 95.0),
+                    "MaxCombo" => (1022.0, 137.0),
+                    "TotalHit" => (1022.0, 179.0),
+                    _ => (0.0, 0.0),
+                },
+            );
+            self.draw_count_digits(
+                frame,
+                value,
+                x * gs,
+                y * gs,
+                number_interval,
+                number_w,
+                number_h,
+                1.0,
+            );
+        }
+        let (score_x, score_y) = self.pair_value("DanResult_Score", (566.0, 119.0));
+        self.draw_number_right(
+            frame,
+            &self.score_number,
+            result.score,
+            10,
+            score_x * gs,
+            score_y * gs,
+            self.interval("Result_Score_Number_Interval") * gs,
+            self.score_number.width as f32 / 10.0 * gs,
+            self.score_number.height as f32 * gs,
+            0,
+            1.0,
+        );
+
+        let mut title_font = self.title_font.take();
+        for (index, song) in result.dan_song_results.iter().take(3).enumerate() {
+            if let Some(panel) = &self.dan_song_panel_main {
+                let (x, y) = self.indexed_pos("DanResult_SongPanel_Main", index);
+                let cell_h = panel.height / 3;
+                if cell_h > 0 {
+                    panel.blit(
+                        frame,
+                        0,
+                        index.min(2) * cell_h,
+                        panel.width,
+                        cell_h,
+                        x * gs,
+                        y * gs,
+                        panel.width as f32 * gs,
+                        cell_h as f32 * gs,
+                    );
+                }
+            }
+            if let Some(font) = title_font.as_mut() {
+                let (x, y) = self.indexed_pos("DanResult_DanTitles", index);
+                let size = self.scalar("DanResult_Font_DanTitles_Size", 24.0) * gs;
+                font.draw_text(frame, &song.title, x * gs, y * gs, size, 0xFFFF_FFFF);
+            }
+            if let Some(symbols) = &self.dan_difficulty_symbol {
+                let (x, y) = self.indexed_pos("DanResult_Difficulty_Cymbol", index);
+                let cell_w = symbols.width / 5;
+                let column = if (0..5).contains(&song.difficulty) {
+                    song.difficulty as usize
+                } else {
+                    0
+                };
+                if cell_w > 0 {
+                    symbols.blit(
+                        frame,
+                        column * cell_w,
+                        0,
+                        cell_w,
+                        symbols.height,
+                        x * gs - cell_w as f32 * gs / 2.0,
+                        y * gs - symbols.height as f32 * gs / 2.0,
+                        cell_w as f32 * gs,
+                        symbols.height as f32 * gs,
+                    );
+                }
+            }
+            if let Some(levels) = &self.dan_level_number {
+                let (x, y) = self.indexed_pos("DanResult_Level_Number", index);
+                let cell_w = levels.width / 10;
+                let cell_h = levels.height;
+                let interval = self.list("DaniSelect_Level_Number_Interval");
+                let interval_x = interval.first().copied().unwrap_or(10.0);
+                let interval_y = interval.get(1).copied().unwrap_or(0.0);
+                let mut digits = [0u8; 20];
+                let count = split_digits(song.level as i64, &mut digits);
+                if cell_w > 0 {
+                    for (digit_index, digit) in digits[..count].iter().enumerate() {
+                        let step = digit_index as f32;
+                        levels.blit(
+                            frame,
+                            *digit as usize * cell_w,
+                            0,
+                            cell_w,
+                            cell_h,
+                            (x - (interval_x * step + cell_w as f32 / 2.0)) * gs,
+                            (y - (interval_y * step - cell_w as f32 / 2.0)) * gs,
+                            cell_w as f32 * gs,
+                            cell_h as f32 * gs,
+                        );
+                    }
+                }
+            }
+            if let Some(icon) = &self.dan_icon {
+                let (x, y) = self.indexed_pos("DanResult_DanIcon", index);
+                icon.blit(
+                    frame,
+                    0,
+                    0,
+                    icon.width,
+                    icon.height,
+                    (x - icon.width as f32 / 2.0) * gs,
+                    (y - icon.height as f32 / 2.0) * gs,
+                    icon.width as f32 * gs,
+                    icon.height as f32 * gs,
+                );
+            }
+            for (key, value) in [
+                ("Perfect", song.perfect),
+                ("Good", song.good),
+                ("Miss", song.bad),
+                ("Roll", song.roll_hits),
+            ] {
+                let (x, y) = self.indexed_pos(&format!("DanResult_Sections_{key}"), index);
+                self.draw_count_digits(
+                    frame,
+                    value,
+                    x * gs,
+                    y * gs,
+                    number_interval,
+                    number_w,
+                    number_h,
+                    1.0,
+                );
+            }
+        }
+        self.title_font = title_font;
+
+        if !result.dan_exam_results.is_empty() {
+            let (origin_x, origin_y) = self.pair_value("DanResult_Exam", (232.0, 254.0));
+            let bar_height = self.pair_value("Game_DanC_Size", (1006.0, 92.0)).1;
+            let padding = self.scalar("Game_DanC_Padding", 9.0);
+            let base_offset_x = self.list_or("Game_DanC_Base_Offset_X", &[0.0, 503.0]);
+            let base_offset_y = self.list_or("Game_DanC_Base_Offset_Y", &[0.0, 0.0]);
+            let exam_offset = self.pair_value("Game_DanC_Exam_Offset", (333.0, 41.0));
+            let exam_font_size = self.scalar("Game_DanC_ExamFont_Size", 14.0);
+            let mut row = -1isize;
+            let mut title_font = self.title_font.take();
+            if let Some(font) = title_font.as_mut() {
+                for exam in &result.dan_exam_results {
+                    let is_gauge = exam.exam.kind == tja_core::DanExamType::Gauge;
+                    if !is_gauge {
+                        row += 1;
+                    }
+                    let row_index = if is_gauge { 0 } else { row as usize % 3 + 1 };
+                    let offset_index = if row >= 3 { 1 } else { 0 };
+                    let bar_x =
+                        origin_x + base_offset_x.get(offset_index).copied().unwrap_or_default();
+                    let bar_y = origin_y
+                        + base_offset_y.get(offset_index).copied().unwrap_or_default()
+                        + bar_height * row_index as f32
+                        + row_index as f32 * padding;
+                    let lower_bar_y = bar_y + bar_height + padding;
+                    let status = match exam.status {
+                        tja_core::DanExamStatus::Failure => "失敗",
+                        tja_core::DanExamStatus::Success => "合格",
+                        tja_core::DanExamStatus::BetterSuccess => "金合格",
+                    };
+                    let text = format!("{} {}", exam.value.round() as i64, status);
+                    numbers::draw_outlined_text(
+                        font,
+                        frame,
+                        &text,
+                        (bar_x + exam_offset.0) * gs,
+                        (lower_bar_y - exam_offset.1) * gs,
+                        exam_font_size * gs,
+                        0xFFFFFFFF,
+                        0xFF202020,
+                        1.0 * gs,
+                    );
+                }
+            }
+            self.title_font = title_font;
+        }
+
+        if let Some(rank) = &self.dan_rank {
+            let pass = match result.dan_overall_status {
+                Some(tja_core::DanExamStatus::Success) => Some(0),
+                Some(tja_core::DanExamStatus::BetterSuccess) => Some(1),
+                _ => None,
+            };
+            let combo = if result.all_perfect {
+                2
+            } else if result.full_combo {
+                1
+            } else {
+                0
+            };
+            let cell = pass.map_or(0, |success| 1 + combo * 2 + success);
+            let count = result
+                .dan_exam_results
+                .iter()
+                .map(|exam| exam.song_title.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                .max(1);
+            let ticks_left = (8200.0 + 300.0 * count as f64 - elapsed_ms).max(0.0);
+            if ticks_left <= 270.0 {
+                let cell_w = rank.width / 7;
+                let alpha = if ticks_left >= 90.0 {
+                    ((270.0 - ticks_left) / 180.0).clamp(0.0, 1.0) as f32
+                } else {
+                    1.0
+                };
+                let scale = if ticks_left >= 90.0 {
+                    1.0 + (((360.0 - ticks_left) / 1.5).to_radians().sin() * 1.4) as f32
+                } else {
+                    1.0
+                };
+                let (x, y) = self.pair_value("DanResult_Rank", (130.0, 380.0));
+                let width = cell_w as f32 * gs * scale;
+                let height = rank.height as f32 * gs * scale;
+                let rise = if pass.is_none() {
+                    ticks_left / 10.0
+                } else {
+                    0.0
+                };
+                rank.blit_with_opacity(
+                    frame,
+                    cell * cell_w,
+                    0,
+                    cell_w,
+                    rank.height,
+                    x * gs - width / 2.0,
+                    (y - rise as f32) * gs - height / 2.0,
+                    width,
+                    height,
+                    alpha,
+                );
+            }
+        }
+        self.draw_result_fade(frame, gs, elapsed_ms);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tower_result(
+        &mut self,
+        frame: &mut Frame,
+        gs: f32,
+        result: &PlayResultTja,
+        elapsed_ms: f64,
+        tower_type: Option<&str>,
+        current_floor: i64,
+        total_floors: i64,
+    ) {
+        frame.fill(0xFF00_0000);
+        if let Some(background) = &self.tower_background {
+            let max_scroll =
+                (background.height as f32 - frame.height as f32 / gs.max(0.001)).max(0.0);
+            let scroll = ((elapsed_ms.max(0.0) / 25.0).floor() as f32).min(max_scroll);
+            background.blit(
+                frame,
+                0,
+                0,
+                background.width,
+                background.height,
+                0.0,
+                -scroll * gs,
+                background.width as f32 * gs,
+                background.height as f32 * gs,
+            );
+            let type_index = tower_type
+                .and_then(|value| self.tower_names.iter().position(|name| name == value))
+                .unwrap_or(0);
+            if let Some(tower) = self.tower_art.get(type_index) {
+                let y_scale = tower.height as f32 / background.height.max(1) as f32;
+                let x = (background.width as f32 - tower.width as f32) / 2.0;
+                tower.blit(
+                    frame,
+                    0,
+                    0,
+                    tower.width,
+                    tower.height,
+                    x * gs,
+                    -scroll * y_scale * gs,
+                    tower.width as f32 * gs,
+                    tower.height as f32 * gs,
+                );
+            }
+        }
+        if let Some(panel) = &self.tower_panel {
+            panel.blit(
+                frame,
+                0,
+                0,
+                panel.width,
+                panel.height,
+                0.0,
+                0.0,
+                panel.width as f32 * gs,
+                panel.height as f32 * gs,
+            );
+        }
+
+        let ratio = if total_floors > 0 {
+            current_floor.max(0) as f64 / total_floors as f64
+        } else {
+            0.0
+        };
+        let mut rank = 0usize;
+        for condition in [
+            ratio >= 0.10,
+            ratio >= 0.25,
+            ratio >= 0.50,
+            ratio >= 0.75,
+            ratio >= 1.0 && result.tower_lives_remaining > 0,
+            result.bad == 0 && result.mine == 0,
+            result.bad == 0 && result.mine == 0 && result.good == 0,
+        ] {
+            if !condition {
+                break;
+            }
+            rank += 1;
+        }
+        if let Some(texture) = &self.tower_rank {
+            if rank > 0 {
+                let cell_w = texture.width / 7;
+                let (x, y) = self.pair_value("TowerResult_ScoreRankEffect", (1000.0, 220.0));
+                texture.blit(
+                    frame,
+                    (rank - 1) * cell_w,
+                    0,
+                    cell_w,
+                    texture.height,
+                    (x - cell_w as f32 / 2.0) * gs,
+                    (y - texture.height as f32 / 2.0) * gs,
+                    cell_w as f32 * gs,
+                    texture.height as f32 * gs,
+                );
+            }
+        }
+
+        let mut title_font = self.title_font.take();
+        if let Some(font) = title_font.as_mut() {
+            let labels = [
+                (
+                    "TowerResult_Toutatsu",
+                    "到達階数".to_string(),
+                    self.scalar("TowerResult_Font_TowerText48", 48.0),
+                    (196.0, 160.0),
+                    0xFFFFFFFF,
+                    0xFF000000,
+                ),
+                (
+                    "TowerResult_MaxFloors",
+                    format!("/{total_floors}階"),
+                    self.scalar("TowerResult_Font_TowerText48", 48.0),
+                    (616.0, 296.0),
+                    0xFF000000,
+                    0x00000000,
+                ),
+                (
+                    "TowerResult_Ten",
+                    "点".to_string(),
+                    self.scalar("TowerResult_Font_TowerText", 28.0),
+                    (982.0, 394.0),
+                    0xFF000000,
+                    0x00000000,
+                ),
+                (
+                    "TowerResult_Score",
+                    "スコア".to_string(),
+                    self.scalar("TowerResult_Font_TowerText", 28.0),
+                    (248.0, 394.0),
+                    0xFF000000,
+                    0x00000000,
+                ),
+            ];
+            for (key, label, size, (default_x, default_y), fill, outline) in labels {
+                let (x, y) = self.pair_value(key, (default_x, default_y));
+                let size = size * gs;
+                let width = font.measure_text(&label, size);
+                if outline != 0 {
+                    numbers::draw_outlined_text(
+                        font,
+                        frame,
+                        &label,
+                        (x + width / (2.0 * gs)) * gs,
+                        y * gs,
+                        size,
+                        fill,
+                        outline,
+                        gs,
+                    );
+                } else {
+                    font.draw_text(frame, &label, x * gs, y * gs, size, fill);
+                }
+            }
+            for (key, text, size, (default_x, default_y), color) in [
+                (
+                    "TowerResult_CurrentFloor",
+                    current_floor.max(0).to_string(),
+                    self.scalar("TowerResult_Font_TowerText72", 72.0),
+                    (688.0, 258.0),
+                    0xFFFF_A500,
+                ),
+                (
+                    "TowerResult_ScoreCount",
+                    result.score.to_string(),
+                    self.scalar("TowerResult_Font_TowerText", 28.0),
+                    (1026.0, 394.0),
+                    0xFF000000,
+                ),
+                (
+                    "TowerResult_RemainingLifes",
+                    format!(
+                        "{} / {}",
+                        result.tower_lives_remaining.max(0),
+                        result.tower_lives_max.max(0)
+                    ),
+                    self.scalar("TowerResult_Font_TowerText", 28.0),
+                    (1068.0, 490.0),
+                    0xFF000000,
+                ),
+            ] {
+                let (x, y) = self.pair_value(key, (default_x, default_y));
+                let size = size * gs;
+                let width = font.measure_text(&text, size);
+                let (fill, outline) = if key == "TowerResult_CurrentFloor" {
+                    (color, 0xFF000000)
+                } else {
+                    (color, 0x00000000)
+                };
+                if outline != 0 {
+                    numbers::draw_outlined_text(
+                        font,
+                        frame,
+                        &text,
+                        (x - width / (2.0 * gs)) * gs,
+                        y * gs,
+                        size,
+                        fill,
+                        outline,
+                        gs,
+                    );
+                } else {
+                    font.draw_text(frame, &text, (x - width / gs) * gs, y * gs, size, fill);
+                }
+            }
+        }
+        self.title_font = title_font;
+        if let Some(soul) = &self.tower_soul {
+            let (x, y) = self.pair_value("TowerResult_Gauge_Soul", (248.0, 474.0));
+            let half_height = (soul.height / 2).max(1);
+            soul.blit(
+                frame,
+                0,
+                0,
+                soul.width,
+                half_height,
+                x * gs,
+                y * gs,
+                soul.width as f32 * gs,
+                half_height as f32 * gs,
+            );
+        }
+        self.draw_result_fade(frame, gs, elapsed_ms);
+    }
+
+    fn draw_result_fade(&self, frame: &mut Frame, gs: f32, elapsed_ms: f64) {
+        let fade = ResultTimeline::new(elapsed_ms, 0.0).fade_alpha();
+        if fade <= 0.0 {
+            return;
+        }
+        if let Some(tile) = &self.fade_tile {
+            let dw = (tile.width as f32 * gs).max(1.0);
+            let dh = (tile.height as f32 * gs).max(1.0);
+            for y in (0..frame.height).step_by(dh.ceil() as usize) {
+                for x in (0..frame.width).step_by(dw.ceil() as usize) {
+                    tile.blit_with_opacity(
+                        frame,
+                        0,
+                        0,
+                        tile.width,
+                        tile.height,
+                        x as f32,
+                        y as f32,
+                        dw,
+                        dh,
+                        fade,
+                    );
+                }
+            }
+        }
+    }
+
     fn pos(&self, key: &str, player: usize) -> (f32, f32) {
         let x = self
             .values
@@ -596,6 +1444,44 @@ impl ResultSkin {
             .get(&format!("{key}_Y"))
             .and_then(|v| v.split(',').nth(player))
             .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0.0);
+        (x, y)
+    }
+
+    fn pair_value(&self, key: &str, default: (f32, f32)) -> (f32, f32) {
+        let mut parts = self
+            .values
+            .get(key)
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .filter_map(|value| value.trim().parse::<f32>().ok());
+        (
+            parts.next().unwrap_or(default.0),
+            parts.next().unwrap_or(default.1),
+        )
+    }
+
+    fn list_or(&self, key: &str, default: &[f32]) -> Vec<f32> {
+        let values = self.list(key);
+        if values.is_empty() {
+            default.to_vec()
+        } else {
+            values
+        }
+    }
+
+    fn indexed_pos(&self, key: &str, index: usize) -> (f32, f32) {
+        let x = self
+            .values
+            .get(&format!("{key}_X"))
+            .and_then(|value| value.split(',').nth(index))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0.0);
+        let y = self
+            .values
+            .get(&format!("{key}_Y"))
+            .and_then(|value| value.split(',').nth(index))
+            .and_then(|value| value.trim().parse().ok())
             .unwrap_or(0.0);
         (x, y)
     }
@@ -654,8 +1540,31 @@ impl ResultSkin {
         course_level: i32,
         elapsed_ms: f64,
         auto_play: bool,
+        tower_type: Option<&str>,
+        tower_current_floor: i64,
+        tower_total_floors: i64,
     ) {
+        if course_index == 5 {
+            self.draw_dan_result(frame, gs, result, elapsed_ms);
+            return;
+        }
+        if course_index == 6 {
+            self.draw_tower_result(
+                frame,
+                gs,
+                result,
+                elapsed_ms,
+                tower_type,
+                tower_current_floor,
+                tower_total_floors,
+            );
+            return;
+        }
         let timeline = ResultTimeline::new(elapsed_ms, result.gauge);
+        // OpenTaiko starts its looping panel counters when the result stage is
+        // activated, so their phase follows the result clock rather than the
+        // session/skin load clock.
+        let effect_elapsed_ms = result_effect_elapsed_ms(elapsed_ms);
         let p = 0usize; // 1P
 
         // background + panel + header
@@ -694,7 +1603,7 @@ impl ResultSkin {
             }
             if result.cleared {
                 if let Some(shine) = &self.shine {
-                    let shine_time = elapsed_ms.rem_euclid(1000.0);
+                    let shine_time = effect_elapsed_ms.rem_euclid(1000.0);
                     let quadrant = shine_time.rem_euclid(500.0);
                     // CSkin.cs Result_Shine_* (720p space). The bundled
                     // SimpleStyle ships no shine keys, so the 1080p fallbacks
@@ -769,30 +1678,8 @@ impl ResultSkin {
             );
         }
 
-        // CActResultSongBar: title at the configured centre anchor with the
-        // same bounded size used by OpenTaiko for long song names.
-        let title_base_size = self.scalar("Result_MusicName_FontSize", 25.0) * gs;
-        let title_max_width = self.scalar("Result_MusicName_MaxSize", 660.0) * gs;
-        let title_x = self.scalar("Result_MusicName_X", 640.0) * gs;
-        let title_y = self.scalar("Result_MusicName_Y", 30.0) * gs;
         if let Some(font) = self.title_font.as_mut() {
-            let measured = font.measure_text(title, title_base_size);
-            let size = if measured > title_max_width && measured > 0.0 {
-                (title_base_size * title_max_width / measured).max(1.0)
-            } else {
-                title_base_size
-            };
-            numbers::draw_outlined_text(
-                font,
-                frame,
-                title,
-                title_x,
-                title_y,
-                size,
-                0xFFFFFFFF,
-                0xFF000000,
-                2.0 * gs,
-            );
+            self.song_title.draw(font,frame,title,gs);
         }
 
         // difficulty bar
@@ -848,9 +1735,9 @@ impl ResultSkin {
             );
         }
         let norma = clear_gauge_threshold(course_index, course_level) as f32;
-        let clear_start = (rw as f32 * ((norma - 2.0).max(0.0) / 100.0))
+        let clear_start = if self.gauge_type!=tja_core::GaugeType::Normal {rw as usize} else {(rw as f32 * ((norma - 2.0).max(0.0) / 100.0))
             .round()
-            .clamp(0.0, rw as f32) as usize;
+            .clamp(0.0, rw as f32) as usize};
         let fill_w = ((percent / 2.0).floor() * (rw as f32 / 50.0))
             .round()
             .clamp(0.0, rw as f32) as usize;
@@ -906,24 +1793,23 @@ impl ResultSkin {
             );
         }
         if result.cleared && fill_w > clear_start {
-            if let Some(clear_texture) = &self.gauge_clear {
-                let width = fill_w - clear_start;
-                clear_texture.blit(
-                    frame,
-                    rx as usize + clear_start,
-                    ry as usize,
-                    width,
-                    rh as usize,
-                    (gx + clear_start as f32) * gs,
-                    gy * gs,
-                    width as f32 * gs,
-                    rh as f32 * gs,
-                );
-            }
+            let clear_texture = self.gauge_clear.as_ref().unwrap_or(&self.gauge_fill);
+            let width = fill_w - clear_start;
+            clear_texture.blit(
+                frame,
+                rx as usize + clear_start,
+                ry as usize,
+                width,
+                rh as usize,
+                (gx + clear_start as f32) * gs,
+                gy * gs,
+                width as f32 * gs,
+                rh as f32 * gs,
+            );
         }
 
         // A full normal gauge switches to the animated Rainbow sheet.
-        if percent >= 100.0 && !self.rainbow.is_empty() {
+        if self.gauge_type==tja_core::GaugeType::Normal && percent >= 100.0 && !self.rainbow.is_empty() {
             let index = ((elapsed_ms.max(0.0) / 33.0).floor() as usize) % self.rainbow.len();
             let (rainbow_x, rainbow_y) = self.pos("Result_Gauge_Rainbow", p);
             let texture = &self.rainbow[index];
@@ -938,6 +1824,16 @@ impl ResultSkin {
                 texture.width as f32 * gs,
                 texture.height as f32 * gs,
             );
+        }
+
+        if self.gauge_type==tja_core::GaugeType::Extreme {
+            if let Some(texture)=&self.gauge_killzone {
+                let width=(rw as f32*norma/100.*(result.perfect.max(0) as f32/result.total_notes.max(1) as f32).min(1.)) as usize;
+                let width=width.min(texture.width.saturating_sub(rx as usize));
+                let height=(rh as usize).min(texture.height.saturating_sub(ry as usize));
+                if width>0 && height>0 { texture.blit(frame,rx as usize,ry as usize,width,height,
+                    gx*gs,gy*gs,width as f32*gs,height as f32*gs); }
+            }
         }
 
         // Clear text, soul flame and soul mark use the dedicated result
@@ -1053,21 +1949,32 @@ impl ResultSkin {
             );
         }
 
-        if let Some(character) = &mut self.legacy_character {
+        let nameplate_position = self.pos("Result_NamePlate", p);
+        let nameplate_width = self
+            .nameplate
+            .as_ref()
+            .and_then(NameplateSkin::base_width)
+            .unwrap_or(220.0);
+        if let Some(character) = &mut self.result_character {
             character.draw(
                 frame,
                 gs,
                 elapsed_ms,
                 timeline.mountain_start_ms(),
-                result.gauge,
+                result.cleared,
+                nameplate_position,
+                nameplate_width,
             );
+        }
+        if let Some(puchi) = &self.puchi {
+            puchi.draw_menu(frame, gs, elapsed_ms, (nameplate_position.0 + nameplate_width / 2.0, nameplate_position.1));
         }
         // CActResultParameterPanel mountain block (reference L796-960): once
         // the gauge mountain appears, cleared runs add the cherry-blossom
         // fan, its rotating petals and the panel sparkles; the mood bubble
         // shows for every run regardless of the clear state.
         if let Some(pop) = timeline.mountain_pop_scale() {
-            let flower_time = elapsed_ms.rem_euclid(FLOWER_LOOP_MS);
+            let flower_time = effect_elapsed_ms.floor().rem_euclid(FLOWER_LOOP_MS);
             if result.cleared {
                 if let Some(texture) = &self.flower {
                     let scale = 0.6 * pop;
@@ -1102,14 +2009,15 @@ impl ResultSkin {
                     }
                     let angle =
                         flower_rotate_angle_degrees(flower_time, appear, FLOWER_ROTATE_SPEEDS[i]);
+                    let center = flower_rotate_center((*sx, *sy), (texture.width, texture.height), gs);
                     texture.blit_rotated_with_opacity_and_tint(
                         frame,
                         0,
                         0,
                         texture.width,
                         texture.height,
-                        sx * gs,
-                        sy * gs,
+                        center.0,
+                        center.1,
                         texture.width as f32 * 0.6 * gs,
                         texture.height as f32 * 0.6 * gs,
                         angle,
@@ -1121,7 +2029,7 @@ impl ResultSkin {
                     let plate_x = self.list(&format!("Result_PlateShine_{}P_X", p + 1));
                     let plate_y = self.list(&format!("Result_PlateShine_{}P_Y", p + 1));
                     let count = self.scalar("Result_PlateShine_Count", 6.0).max(0.0) as usize;
-                    let shine_time = elapsed_ms.rem_euclid(PLATE_SHINE_LOOP_MS);
+                    let shine_time = effect_elapsed_ms.rem_euclid(PLATE_SHINE_LOOP_MS);
                     let quadrant = shine_time.rem_euclid(500.0);
                     let points = plate_x.len().min(plate_y.len()).min(count);
                     for i in 0..points {
@@ -1186,10 +2094,28 @@ impl ResultSkin {
                     dh,
                 );
             }
+            if let Some(texture) = &self.speech_bubble_v2 {
+                let mood=if result.all_perfect {5} else if result.full_combo {4} else {
+                    speech_bubble_column(result.cleared,false,false,result.gauge)
+                };
+                let h=texture.height/6;
+                let (x,y)=self.pos("Result_Speech_Bubble_V2",p);
+                let scale=0.9*pop*gs;
+                if h>0 { texture.blit(frame,0,mood*h,texture.width,h,x*gs-texture.width as f32*scale/2.,
+                    y*gs-h as f32*scale/2.,texture.width as f32*scale,h as f32*scale); }
+                let size=self.speech_font_size*gs;
+                let offset=self.speech_text_offset;
+                let max_width=self.speech_max_width*gs;
+                if let Some(font)=self.title_font.as_mut() {
+                    font.draw_outlined_text_fitted(frame,&self.speech_text[mood],(x+offset.0)*gs,
+                        (y+offset.1)*gs-size/2.,size,max_width,0xffffffff,0xff000000,open_taiko_outline_radius(size));
+                }
+            }
+
         }
 
         // Source rank is score-based, not inferred from accuracy or a crown.
-        let rank = score_rank(result.score);
+        let rank = score_rank_with_ceiling(result.score, result.rank_ceiling);
         if let (Some(texture), Some((scale, alpha))) =
             (&self.score_rank_effect, timeline.badge(false))
         {
@@ -1235,25 +2161,8 @@ impl ResultSkin {
             let (nx, ny) = self.pos("Result_NamePlate", p);
             nameplate.draw(frame, gs, nx, ny, self.title_font.as_mut());
         }
-        // CActResultModIcons draws the Auto icon at ModIcons_OffsetX_Menu[7]
-        // (=210) right of Result_ModIcons_X.  Skins without the strip draw
-        // nothing here, matching the reference.
-        if auto_play {
-            if let Some(icon) = &self.auto_icon {
-                let (mx, my) = self.pos("Result_ModIcons", p);
-                icon.blit(
-                    frame,
-                    0,
-                    0,
-                    icon.width,
-                    icon.height,
-                    (mx + 210.0) * gs,
-                    my * gs,
-                    icon.width as f32 * gs,
-                    icon.height as f32 * gs,
-                );
-            }
-        }
+        let mod_position = self.pos("Result_ModIcons",p);
+        self.mod_icons.draw_result(frame,mod_position,gs,auto_play);
         // CActFIFOResult: counter 0..300 at 2ms, hold black to 200,
         // then reveal the result during the remaining 100 ticks.
         let fade = timeline.fade_alpha();
@@ -1419,6 +2328,30 @@ impl ResultSkin {
     }
 }
 
+fn numbered_textures(directory: &std::path::Path) -> Vec<Texture> {
+    (0..64)
+        .map(|index| directory.join(format!("{index}.png")))
+        .take_while(|path| path.is_file())
+        .filter_map(|path| texture::from_file(&path).ok())
+        .collect()
+}
+
+fn tower_names(directory: &std::path::Path) -> Vec<String> {
+    let mut names = std::fs::read_dir(directory)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            path.is_dir()
+                .then(|| path.file_name()?.to_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
 fn split_digits(mut value: i64, out: &mut [u8; 20]) -> usize {
     // Least-significant digit first (CConversion.SeparateDigits order).
     if value < 0 {
@@ -1437,19 +2370,223 @@ fn split_digits(mut value: i64, out: &mut [u8; 20]) -> usize {
 }
 
 #[cfg(test)]
+#[path = "../../test-support/counting_allocator.rs"]
+mod title_allocations;
+
+#[cfg(test)]
 mod tests {
     #[test]
-    fn legacy_result_character_uses_16ms_frames_and_failed_entrance() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/src/main/assets/skins/jpn-nijiiro/Graphics/6_Result");
-        let character = super::LegacyResultCharacter::load(&root).unwrap();
-        assert_eq!(character.frame_at(0.0, 1000.0, 100.0), (0, 0));
-        assert_eq!(character.frame_at(16.0, 1000.0, 100.0), (0, 1));
-        assert_eq!(character.frame_at(1000.0, 1000.0, 100.0), (1, 0));
-        assert_eq!(character.frame_at(1000.0, 1000.0, 40.0), (2, 0));
-        let end = 1000.0 + character.frames[2].len().saturating_sub(1) as f64 * 16.0;
-        assert_eq!(character.frame_at(end, 1000.0, 40.0), (3, 0));
-        assert_eq!(character.frame_at(end + 16.0, 1000.0, 40.0), (3, 1));
+    fn result_prewarm_keeps_lua_clock_unadvanced_and_matches_cold_first_frame() {
+        use super::*;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let mut warm=ResultSkin::load(&root).unwrap();
+        let mut cold=ResultSkin::load(&root).unwrap();
+        assert!(warm.result_script.is_some());
+        let mut pixels=vec![0;640*360];
+        warm.prewarm(&mut Frame::new(&mut pixels,640,360),0.5,"Prewarm real title",3,5,false);
+        assert!(warm.result_script.is_some());
+        assert_eq!(warm.script_last_ms,None);
+        assert!(!warm.script_disabled);
+        assert_eq!(warm.song_title.cached.as_ref().unwrap().0,"Prewarm real title");
+        let result=tja_core::GameEngine::new(tja_core::TjaCourse::default(),tja_core::GameSettings::default()).result();
+        let mut expected=vec![0;640*360];
+        warm.draw(&mut Frame::new(&mut pixels,640,360),0.5,&result,"Prewarm real title",3,5,1000.0,false,None,0,0);
+        cold.draw(&mut Frame::new(&mut expected,640,360),0.5,&result,"Prewarm real title",3,5,1000.0,false,None,0,0);
+        assert!(pixels.iter().any(|p|p&0xFFFFFF!=0));
+        assert_eq!(pixels,expected,"warming must not advance synthetic clear-state Lua into the first real frame");
+    }
+
+    #[test]
+    fn result_title_reads_colors_and_all_source_reference_points() {
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/build/verification/result-title-config");
+        std::fs::create_dir_all(&root).unwrap();
+        for (reference,anchor) in [(0,0.5),(1,0.0),(2,1.0)] {
+            std::fs::write(root.join("SkinConfig.ini"),format!("Result_MusicName_X=400\nResult_MusicName_Y=17\nResult_MusicName_MaxSize=240\nResult_MusicName_FontSize=30\nResult_MusicName_ReferencePoint={reference}\nResult_MusicName_ForeColor=#E92742\nResult_MusicName_BackColor=#193544\n")).unwrap();
+            let config=super::SkinConfig::load(&root).unwrap();
+            let title=super::ResultSongTitle::load(&config);
+            assert_eq!(title.position,(400.0,17.0));
+            assert_eq!((title.points,title.max_width,title.anchor),(30.0,240.0,anchor));
+            assert_eq!(title.colors,(0xFFE92742,0xFF193544));
+        }
+    }
+
+    #[test]
+    fn result_title_preserves_height_colors_and_anchor_when_fitted() {
+        use super::*;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let config=SkinConfig::load(&root).unwrap();
+        let mut font=SkinFonts::load(&root,&config).main.unwrap();
+        let mut title=ResultSongTitle::load(&config);
+        title.position=(480.0,20.0); title.max_width=240.0;title.colors=(0xFFE92742,0xFF193544);
+        let output=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/build/verification/result-title-frames");
+        std::fs::create_dir_all(&output).unwrap();
+        let mut short_height=0;
+        for text in ["ABCD".to_owned(),"ABCD".repeat(15)] {
+            title.cached=None;
+            for (name,anchor) in [("center",0.5),("left",0.0),("right",1.0)] {
+                title.anchor=anchor;
+                for gs in [1.0,0.5] {
+                    let mut pixels=vec![0;960*200];
+                    title.draw(&mut font,&mut Frame::new(&mut pixels,960,200),&text,gs);
+                    let texture=&title.cached.as_ref().unwrap().1;
+                    assert!(texture.width<=240);
+                    let rows=(0..texture.height).filter(|y|texture.pixels[y*texture.width..(y+1)*texture.width].iter().any(|p|p>>24!=0)).collect::<Vec<_>>();
+                    let height=rows.last().unwrap()-rows[0]+1;
+                    if text.len()==4 {short_height=height;} else {assert_eq!(height,short_height,"horizontal fit must retain glyph height");}
+                    assert!(texture.pixels.iter().any(|p|*p==0xFFE92742));
+                    assert!(texture.pixels.iter().any(|p|*p==0xFF193544));
+                    let mut expected=vec![0;960*200];
+                    texture.blit(&mut Frame::new(&mut expected,960,200),0,0,texture.width,texture.height,
+                        (480.0-texture.width as f32*anchor)*gs,20.0*gs,texture.width as f32*gs,texture.height as f32*gs);
+                    assert_eq!(pixels,expected);
+                    std::fs::write(output.join(format!("{name}-{}-{gs}.argb",text.len())),pixels.iter().flat_map(|p|p.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                }
+            }
+        }
+        let old_height=title.cached.as_ref().unwrap().1.height;
+        let mut pixels=vec![0;960*200];
+        title.draw(&mut font,&mut Frame::new(&mut pixels,960,200),"曲名\n二行目",1.0);
+        assert!(title.cached.as_ref().unwrap().1.height>old_height);
+        title.colors=(0x00E92742,0x00193544);
+        title.draw(&mut font,&mut Frame::new(&mut pixels,960,200),"Opaque fill",1.0);
+        assert!(title.cached.as_ref().unwrap().1.pixels.iter().any(|p|*p==0xFFE92742));
+        assert!(!title.cached.as_ref().unwrap().1.pixels.iter().any(|p|*p==0xFF193544));
+    }
+
+    #[test]
+    fn result_title_reuses_its_texture_without_frame_allocations() {
+        use super::*;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let config=SkinConfig::load(&root).unwrap();
+        let mut font=SkinFonts::load(&root,&config).main.unwrap();
+        let mut title=ResultSongTitle::load(&config);
+        let mut pixels=vec![0;1280*120];
+        let mut frame=Frame::new(&mut pixels,1280,120);
+        title.draw(&mut font,&mut frame,"長い曲名 ABCDEFG 12345",1.0);
+        let pointer=title.cached.as_ref().unwrap().1.pixels.as_ptr();
+        let allocated=super::title_allocations::count(|| {
+            for index in 0..720 {
+                title.draw(&mut font,&mut frame,"長い曲名 ABCDEFG 12345",if index%2==0 {1.0}else{0.5});
+            }
+        });
+        assert_eq!(allocated,0);
+        assert_eq!(pointer,title.cached.as_ref().unwrap().1.pixels.as_ptr());
+        println!("result-title: frames=720 allocations={allocated} retained_textures=1");
+    }
+
+    #[test]
+    fn result_badge_uses_the_chart_ceiling_instead_of_a_fixed_million() {
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let mut skin=super::ResultSkin::load(&root).unwrap();
+        let colors=[0xFF110001,0xFF220002,0xFF330003,0xFF440004,0xFF550005,0xFF660006,0xFF770007];
+        skin.score_rank_effect=Some(tja_render::Texture::from_argb(70,40,
+            (0..40).flat_map(|_| colors.into_iter().flat_map(|color|[color;10])).collect()));
+        let engine=tja_core::GameEngine::new(tja_core::TjaCourse::default(),tja_core::GameSettings::default());
+        let mut result=engine.result();
+        result.rank_ceiling=1_000_020;
+        let mut pixels=vec![0;1280*720];
+        for (score,expected) in [(1_000_000,colors[5]),(1_000_019,colors[5]),(1_000_020,colors[6])] {
+            result.score=score;
+            skin.draw(&mut tja_render::Frame::new(&mut pixels,1280,720),1.0,&result,
+                "Rank ceiling",3,5,14_000.0,false,None,0,0);
+            let (x,y)=skin.pos("Result_ScoreRankEffect",0);
+            assert_eq!(pixels[y as usize*1280+x as usize],expected,"score={score}");
+        }
+    }
+
+    #[test]
+    fn optional_result_character_states_do_not_hide_normal_or_panic() {
+        let mut actor = super::ResultCharacter {
+            frames: [vec![tja_render::Texture::solid(1,1,0xFFFFFFFF)], vec![], vec![], vec![]],
+            duration_ms: [1000.0;4], skin_resolution:(1280.0,720.0), chara_resolution:(1280.0,720.0),
+            result_offset:(0.0,0.0), failed_in_overlay:false, legacy_art:false, bounds:None,
+        };
+        let mut pixels=vec![0;16];
+        actor.draw(&mut tja_render::Frame::new(&mut pixels,4,4),1.0,0.0,1000.0,true,(0.5,1.0),0.0);
+        assert_eq!(pixels[0],0xFFFFFFFF);
+        pixels.fill(0);
+        actor.draw(&mut tja_render::Frame::new(&mut pixels,4,4),1.0,2000.0,1000.0,true,(0.5,1.0),0.0);
+        actor.draw(&mut tja_render::Frame::new(&mut pixels,4,4),1.0,2000.0,1000.0,false,(0.5,1.0),0.0);
+        assert!(pixels.iter().all(|pixel|*pixel==0));
+    }
+
+    #[test]
+    fn result_character_uses_skin_cadence_and_failed_entrance() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/akira-nijiiro");
+        let config = crate::config::SkinConfig::load(&dir).unwrap();
+        let character = super::ResultCharacter::load(&dir, &config).unwrap();
+        assert_eq!(character.frames[0].len(), 28);
+        assert_eq!(character.frames[1].len(), 38);
+        assert!(character.failed_in_overlay);
+        let dedicated = crate::texture::from_file(&dir.join("Graphics/6_Result/Result_Donchan_Normal/0.png")).unwrap();
+        assert_eq!(character.frames[0][0].pixels, dedicated.pixels);
+        assert_eq!(character.duration_ms[0], 28.0 * 16.0);
+        assert!(character.legacy_art);
+        let mut character = character;
+        let mut actual = vec![0; 1280 * 720];
+        character.draw(&mut tja_render::Frame::new(&mut actual, 1280, 720),
+            1.0, 0.0, 1000.0, true, (28.0, 621.0), 220.0);
+        let mut expected = vec![0; 1280 * 720];
+        dedicated.blit(&mut tja_render::Frame::new(&mut expected, 1280, 720),
+            0, 0, 400, 400, 2.0, 332.0, 320.0, 320.0);
+        assert_eq!(actual, expected, "legacy result art uses its own 0.8 scale and centre anchor");
+        assert_eq!(character.frame_at(0.0, 1000.0, true), (0, 0));
+        assert_eq!(
+            character.frame_at(16.0, 2000.0, true),
+            (0, 1)
+        );
+        assert_eq!(character.frame_at(1000.0, 1000.0, true), (1, 0));
+        assert_eq!(character.frame_at(1016.0, 1000.0, true), (1, 1));
+        assert_eq!(
+            character.frame_at(1100.0, 1000.0, false),
+            (2, character.frame_for(2, 100.0, false))
+        );
+        let entrance = character.duration_ms[2] * (character.frames[2].len() - 1) as f64
+            / character.frames[2].len() as f64;
+        assert_eq!(
+            character.frame_at(1000.0 + entrance + 1.0, 1000.0, false),
+            (3, 0)
+        );
+    }
+
+    #[test]
+    fn nijiiro_embedded_yellow_clear_segment_survives_missing_separate_sheet() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let mut skin = super::ResultSkin::load(&dir).unwrap();
+        assert!(skin.gauge_clear.is_none());
+        let expected = skin.gauge_fill.pixels[28 * skin.gauge_fill.width + 420];
+        assert!((expected >> 16) & 255 > 180 && (expected >> 8) & 255 > 180);
+        let result = PlayResultTja {
+            rank_ceiling: 1_000_000,
+            score: 0,
+            perfect: 1,
+            good: 0,
+            bad: 0,
+            roll_hits: 0,
+            mine: 0,
+            mine_avoid: 0,
+            max_combo: 1,
+            gauge: 90.0,
+            cleared: true,
+            total_notes: 1,
+            branch: 0,
+            full_combo: true,
+            all_perfect: false,
+            dan_song_results: Vec::new(),
+            dan_exam_results: Vec::new(),
+            dan_failed_segment: -1,
+            dan_failure_song_title: None,
+            dan_overall_status: None,
+            tower_failed: false,
+            tower_lives_remaining: -1,
+            tower_lives_max: -1,
+        };
+        let mut pixels = vec![0; 1280 * 720];
+        skin.draw(&mut tja_render::Frame::new(&mut pixels, 1280, 720), 1.0,
+            &result, "Yellow segment", 3, 5, 14_000.0, false, None, 0, 0);
+        assert_eq!(pixels[(140 + 28) * 1280 + 57 + 420], expected);
     }
     #[test]
     fn legacy_result_cells_follow_v0521_not_current_sheets() {
@@ -1565,19 +2702,21 @@ mod tests {
     fn flower_petals_fade_in_hold_and_fade_out_inside_1500ms_loop() {
         assert_eq!(super::flower_rotate_opacity(5.0, 10.0), 0.0);
         assert_eq!(super::flower_rotate_opacity(10.0, 10.0), 0.0);
-        assert_eq!(super::flower_rotate_opacity(60.0, 10.0), 0.5);
+        assert_eq!(super::flower_rotate_opacity(60.0, 10.0), 127.0 / 255.0);
         assert_eq!(super::flower_rotate_opacity(110.0, 10.0), 1.0);
         assert_eq!(super::flower_rotate_opacity(400.0, 10.0), 1.0);
         assert_eq!(super::flower_rotate_opacity(450.0, 10.0), 0.6);
-        assert_eq!(super::flower_rotate_opacity(460.0, 10.0), 0.5);
+        assert_eq!(super::flower_rotate_opacity(460.0, 10.0), 127.0 / 255.0);
         assert_eq!(super::flower_rotate_opacity(510.0, 10.0), 0.0);
         assert_eq!(super::flower_rotate_opacity(1490.0, 10.0), 0.0);
     }
 
     #[test]
-    fn flower_petals_spin_at_speed_divisor_degrees_per_ms() {
-        assert_eq!(super::flower_rotate_angle_degrees(510.0, 10.0, 5.0), 100.0);
-        assert_eq!(super::flower_rotate_angle_degrees(310.0, 10.0, -6.0), -50.0);
+    fn flower_petals_use_source_radians_and_unscaled_center_anchor() {
+        assert!((super::flower_rotate_angle_degrees(510.0, 10.0, 5.0) + 15.915494).abs() < 0.0001);
+        assert!((super::flower_rotate_angle_degrees(310.0, 10.0, -6.0) - 7.957747).abs() < 0.0001);
+        assert_eq!(super::flower_rotate_center((10.0, 20.0), (10, 6), 2.0), (16.0, 37.6));
+        assert_eq!(super::flower_rotate_center((10.0, 20.0), (5, 3), 2.0), (19.0, 39.8));
     }
 
     #[test]
@@ -1642,6 +2781,7 @@ mod tests {
         let mut pixels = vec![0u32; 1920 * 1080];
         let mut frame = Frame::new(&mut pixels, 1920, 1080);
         let result = PlayResultTja {
+            rank_ceiling: 1_000_000,
             score: 0,
             perfect: 1,
             good: 0,
@@ -1656,6 +2796,7 @@ mod tests {
             branch: 0,
             full_combo: true,
             all_perfect: true,
+            dan_song_results: Vec::new(),
             dan_exam_results: Vec::new(),
             dan_failed_segment: -1,
             dan_failure_song_title: None,
@@ -1664,7 +2805,9 @@ mod tests {
             tower_lives_remaining: -1,
             tower_lives_max: -1,
         };
-        skin.draw(&mut frame, 1.0, &result, "test", 1, 5, 16000.0, false);
+        skin.draw(
+            &mut frame, 1.0, &result, "test", 1, 5, 16000.0, false, None, 0, 0,
+        );
         assert!(!skin.script_disabled, "bundled result script failed");
         assert!(
             !skin.script_textures.is_empty(),
@@ -1689,6 +2832,7 @@ mod tests {
         let mut pixels = vec![0u32; 960 * 540];
         let mut frame = Frame::new(&mut pixels, 960, 540);
         let result = PlayResultTja {
+            rank_ceiling: 1_000_000,
             score: 0,
             perfect: 1,
             good: 0,
@@ -1703,6 +2847,7 @@ mod tests {
             branch: 0,
             full_combo: true,
             all_perfect: true,
+            dan_song_results: Vec::new(),
             dan_exam_results: Vec::new(),
             dan_failed_segment: -1,
             dan_failure_song_title: None,
@@ -1711,7 +2856,9 @@ mod tests {
             tower_lives_remaining: -1,
             tower_lives_max: -1,
         };
-        skin.draw(&mut frame, 0.5, &result, "test", 1, 5, 16000.0, false);
+        skin.draw(
+            &mut frame, 0.5, &result, "test", 1, 5, 16000.0, false, None, 0, 0,
+        );
         let probe = pixels[120 * 960 + 50];
         assert_ne!(probe, 0xFF00_0000, "gauge probe={probe:#010x}");
         let yellow = pixels
@@ -1746,6 +2893,93 @@ mod tests {
     }
 
     #[test]
+    fn nijiiro_dan_and_tower_results_use_their_dedicated_art() {
+        let dir = std::path::Path::new("../../app/src/main/assets/skins/jpn-nijiiro");
+        if !dir.exists() {
+            return;
+        }
+        let mut skin = ResultSkin::load(dir).unwrap();
+        assert!(skin.dan_song_panel_base.is_some());
+        assert!(skin.dan_song_panel_main.is_some());
+        assert!(skin.dan_rank.is_some());
+        assert!(skin.dan_difficulty_symbol.is_some());
+        assert!(skin.dan_level_number.is_some());
+        assert!(skin.tower_background.is_some());
+        assert!(skin.tower_panel.is_some());
+
+        let mut result = PlayResultTja {
+            rank_ceiling: 1_000_000,
+            score: 123_456,
+            perfect: 120,
+            good: 3,
+            bad: 1,
+            roll_hits: 24,
+            mine: 0,
+            mine_avoid: 0,
+            max_combo: 80,
+            gauge: 85.0,
+            cleared: true,
+            total_notes: 124,
+            branch: 0,
+            full_combo: false,
+            all_perfect: false,
+            dan_song_results: Vec::new(),
+            dan_exam_results: vec![tja_core::DanExamResult {
+                exam: tja_core::DanExam {
+                    slot: 1,
+                    kind: tja_core::DanExamType::Gauge,
+                    red_value: 60,
+                    gold_value: 80,
+                    less: false,
+                },
+                song_index: 0,
+                song_title: "test".into(),
+                value: 85.0,
+                status: tja_core::DanExamStatus::BetterSuccess,
+            }],
+            dan_failed_segment: -1,
+            dan_failure_song_title: None,
+            dan_overall_status: Some(tja_core::DanExamStatus::BetterSuccess),
+            tower_failed: false,
+            tower_lives_remaining: 3,
+            tower_lives_max: 5,
+        };
+        result.dan_song_results = vec![tja_core::DanSongResult {
+            title: "Segment One".into(),
+            difficulty: 3,
+            level: 10,
+            score: 90_000,
+            perfect: 40,
+            good: 2,
+            bad: 1,
+            roll_hits: 8,
+            max_combo: 32,
+        }];
+        let mut pixels = vec![0; 1280 * 720];
+        let mut frame = Frame::new(&mut pixels, 1280, 720);
+        skin.draw(
+            &mut frame, 1.0, &result, "Dan", 5, 10, 10_000.0, false, None, 9, 10,
+        );
+        assert!(frame.pixels.iter().any(|pixel| *pixel != 0xFF00_0000));
+
+        result.dan_overall_status = None;
+        skin.draw(
+            &mut frame,
+            1.0,
+            &result,
+            "Tower",
+            6,
+            10,
+            10_000.0,
+            false,
+            Some("0"),
+            9,
+            10,
+        );
+        assert!(frame.pixels.iter().any(|pixel| *pixel != 0xFF00_0000));
+    }
+
+    #[test]
     fn bundled_failed_result_still_draws_mood_bubble_after_mountain() {
         let dir = std::path::Path::new("../../app/src/main/assets/open-taiko");
         if !dir.exists() {
@@ -1755,6 +2989,7 @@ mod tests {
         let mut pixels = vec![0u32; 1920 * 1080];
         let mut frame = Frame::new(&mut pixels, 1920, 1080);
         let result = PlayResultTja {
+            rank_ceiling: 1_000_000,
             score: 0,
             perfect: 1,
             good: 0,
@@ -1769,6 +3004,7 @@ mod tests {
             branch: 0,
             full_combo: false,
             all_perfect: false,
+            dan_song_results: Vec::new(),
             dan_exam_results: Vec::new(),
             dan_failed_segment: -1,
             dan_failure_song_title: None,
@@ -1777,7 +3013,9 @@ mod tests {
             tower_lives_remaining: -1,
             tower_lives_max: -1,
         };
-        skin.draw(&mut frame, 1.0, &result, "test", 1, 5, 16000.0, false);
+        skin.draw(
+            &mut frame, 1.0, &result, "test", 1, 5, 16000.0, false, None, 0, 0,
+        );
         assert!(!skin.script_disabled, "bundled result script failed");
     }
 }
@@ -1808,4 +3046,26 @@ fn blit_rect_scaled(
         sw as f32 * scale,
         sh as f32 * scale,
     );
+}
+
+#[cfg(test)]
+mod v2_compatibility_tests {
+    #[test]
+    fn modern_speech_bubble_uses_six_rows_without_requiring_legacy_art(){
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let mut skin=super::ResultSkin::load(&root).unwrap();
+        skin.speech_bubble=None;skin.result_character=None;skin.result_script=None;
+        let colors=[0xff110001,0xff220002,0xff330003,0xff440004,0xff550005,0xff660006];
+        skin.speech_bubble_v2=Some(tja_render::Texture::from_argb(20,60,colors.into_iter().flat_map(|color|[color;200]).collect()));
+        skin.values.insert("Result_Speech_Bubble_V2_X".into(),"500,500".into());
+        skin.values.insert("Result_Speech_Bubble_V2_Y".into(),"500,500".into());
+        let engine=tja_core::GameEngine::new(tja_core::TjaCourse::default(),Default::default());let mut result=engine.result();
+        for (cleared,gauge,fc,ap,row) in [(false,0.,false,false,0),(false,40.,false,false,1),(true,80.,false,false,2),
+            (true,100.,false,false,3),(true,100.,true,false,4),(true,100.,true,true,5)] {
+            result.cleared=cleared;result.gauge=gauge;result.full_combo=fc;result.all_perfect=ap;
+            let mut pixels=vec![0;1280*720];
+            skin.draw(&mut tja_render::Frame::new(&mut pixels,1280,720),1.,&result,"Bubble",3,10,14000.,false,None,0,0);
+            assert_eq!(pixels[500*1280+500],colors[row],"mood {row}");
+        }
+    }
 }

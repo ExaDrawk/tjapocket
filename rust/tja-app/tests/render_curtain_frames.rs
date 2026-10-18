@@ -49,6 +49,7 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
         let select = Arc::new(Mutex::new(SelectSession::new(
             &root,
             vec![SelectEntry {
+            metadata: Default::default(),
                 title: "OpenTaiko Screen Port Check".into(),
                 subtitle: String::new(),
                 genre: "Namco Original".into(),
@@ -57,9 +58,12 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
                 course: "ONI".into(),
                 path: "/songs/screen-check.tja".into(),
                 audio: None,
+                preimage: None,
                 levels: [-1, -1, -1, 3, -1],
-                bpm: 120,
+                bpms: [120; 3],
+            rank_ceilings: [0; 5],
                 maker: String::new(),
+                dan_songs: Vec::new(),
             }],
         )));
         let (width, height) = select.lock().unwrap().resolution();
@@ -97,8 +101,9 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
 fn render_fifostart_curtain_frames() {
     let skin_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
-    let out_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/session-2026-10-01");
+    let out_dir = std::env::var_os("TJA_CURTAIN_OUTPUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/session-2026-10-01"));
     let _ = std::fs::create_dir_all(&out_dir);
     let mut loading = SongLoadingSkin::load(&skin_dir).expect("bundled song-loading scene");
     let fifo = FifoStart::load(&skin_dir).expect("bundled curtain assets");

@@ -18,6 +18,7 @@ replay_pid*
 
 # Downloaded third-party OpenTaiko installation and checkouts
 OpenTaiko/
+OpenTaikoold/
 
 # Local debug captures and manual-test media at the repo root
 /*.png
@@ -30,6 +31,7 @@ OpenTaiko/
 /*.ogg
 /*.flac
 /*.m4a
+/*.webm
 /tools/
 /SAFTest/
 
@@ -43,4 +45,14 @@ app/src/main/jniLibs/
 
 
 
-docs/verification/*/
+.tooling/
+
+/docs/verification/*
+!/docs/verification/*.json
+
+# Local scratch notes, shell artifacts and throwaway difftest output
+/OMO
+
+/local.properties.bak-*
+/scripts/__pycache__/
+

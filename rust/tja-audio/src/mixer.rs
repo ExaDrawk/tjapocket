@@ -4,13 +4,24 @@
 use crate::wav::DecodedAudio;
 use std::sync::Arc;
 
+const MAX_SE_VOICES: usize = 32;
+
 /// One shots-style sound effect scheduled relative to the BGM playhead.
 pub struct SeVoice {
     audio: Arc<DecodedAudio>,
     /// Volume multiplier (SEVOL × per-sound gain).
     gain: f32,
-    /// First frame of playback, in BGM frames from the current fill position.
+    /// First frame of playback on the continuous output PCM timeline.
     start_frame: u64,
+}
+
+struct BackgroundVoice {
+    intro: Option<Arc<DecodedAudio>>,
+    loop_audio: Option<Arc<DecodedAudio>>,
+    intro_frames: u64,
+    elapsed_frames: u64,
+    start_frame: u64,
+    gain: f32,
 }
 
 pub struct Mixer {
@@ -19,10 +30,15 @@ pub struct Mixer {
     bgm_frame: u64,
     output_frame: u64,
     voices: Vec<SeVoice>,
+    background_voice: Option<BackgroundVoice>,
     se_mixed_frames: u64,
 }
 
 impl Mixer {
+    pub fn set_music_gain(&mut self, chart_gain: f32, background_gain: f32) {
+        self.bgm_gain = chart_gain.clamp(0.0,1.0);
+        if let Some(voice) = self.background_voice.as_mut() { voice.gain = background_gain.clamp(0.0,1.0); }
+    }
     /// `bgm_gain` already folds SONGVOL × the user's music volume (0..=1).
     pub fn new(bgm: DecodedAudio, bgm_gain: f32) -> Mixer {
         Mixer {
@@ -32,7 +48,8 @@ impl Mixer {
             output_frame: 0,
             // Keep hit scheduling allocation-free through the bounded voice
             // budget, including dense drum rolls.
-            voices: Vec::with_capacity(32),
+            voices: Vec::with_capacity(MAX_SE_VOICES),
+            background_voice: None,
             se_mixed_frames: 0,
         }
     }
@@ -63,25 +80,58 @@ impl Mixer {
         self.bgm_frame = frame;
         self.output_frame = frame;
         self.voices.clear();
+        self.background_voice = None;
     }
 
     /// Schedule a hit sound. `offset_frames` counts from the NEXT fill call's
     /// first frame, so a callback hit sound never waits a whole buffer.
     pub fn play_se(&mut self, audio: Arc<DecodedAudio>, gain: f32, offset_frames: u64) {
+        // Drop before push: a temporary 33rd entry would grow the reserved Vec
+        // on the audio path, even though it was removed immediately afterward.
+        if self.voices.len() == MAX_SE_VOICES {
+            self.voices.remove(0);
+        }
         self.voices.push(SeVoice {
             audio,
             gain,
             start_frame: self.output_frame + offset_frames,
         });
-        // keep the voice budget bounded; oldest one-shots drop first
-        if self.voices.len() > 32 {
-            self.voices.remove(0);
-        }
+    }
+
+    /// Replace the chart WAVE with a stage intro followed by its looping BGM.
+    /// `None` assets are allowed so skins can provide either file independently.
+    pub fn play_background(
+        &mut self,
+        intro: Option<Arc<DecodedAudio>>,
+        loop_audio: Option<Arc<DecodedAudio>>,
+        gain: f32,
+    ) {
+        let intro_frames = intro.as_ref().map_or(0, |audio| {
+            (audio.samples.len() / usize::from(audio.channels.max(1))) as u64
+        });
+        let intro = intro.filter(|_| intro_frames > 0);
+        let loop_audio = loop_audio.filter(|audio| !audio.samples.is_empty() && audio.channels > 0);
+        self.bgm_frame = self.bgm_duration_frames();
+        self.background_voice =
+            (intro.is_some() || loop_audio.is_some()).then_some(BackgroundVoice {
+                intro,
+                loop_audio,
+                intro_frames,
+                elapsed_frames: 0,
+                start_frame: self.output_frame,
+                gain,
+            });
     }
 
     /// Mix the next `out.len()/2` stereo frames. Returns frames of BGM
     /// consumed (zero when the song has ended; the tail keeps draining SEs).
     pub fn fill(&mut self, out: &mut [f32]) -> usize {
+        self.fill_with_bgm_delay(out, 0)
+    }
+
+    /// Delay only the chart WAVE within this block. Drum/other stage sounds
+    /// still advance on every output frame, including the pre-song lead-in.
+    pub fn fill_with_bgm_delay(&mut self, out: &mut [f32], delay_frames: usize) -> usize {
         let channels = 2usize;
         let frame_count = out.len() / channels;
         out.fill(0.0);
@@ -89,7 +139,8 @@ impl Mixer {
 
         // BGM (mono sources duplicate into both channels).
         let remaining = self.bgm_duration_frames().saturating_sub(self.bgm_frame) as usize;
-        let bgm_frames = frame_count.min(remaining);
+        let delay_frames = delay_frames.min(frame_count);
+        let bgm_frames = (frame_count - delay_frames).min(remaining);
         if bgm_frames > 0 {
             let src = &self.bgm.samples[(self.bgm_frame as usize * self.bgm.channels as usize)..];
             let src_ch = self.bgm.channels as usize;
@@ -99,8 +150,8 @@ impl Mixer {
                     1 => (src[base], src[base]),
                     _ => (src[base], src[base + 1]),
                 };
-                out[f * 2] += l * self.bgm_gain;
-                out[f * 2 + 1] += r * self.bgm_gain;
+                out[(f + delay_frames) * 2] += l * self.bgm_gain;
+                out[(f + delay_frames) * 2 + 1] += r * self.bgm_gain;
             }
             self.bgm_frame += bgm_frames as u64;
         }
@@ -129,6 +180,48 @@ impl Mixer {
                 out[(begin + f) * 2] += sl * voice.gain * 0.5;
                 out[(begin + f) * 2 + 1] += sr * voice.gain * 0.5;
             }
+        }
+        let mut background_ended = false;
+        if let Some(voice) = self.background_voice.as_mut() {
+            for output_offset in 0..frame_count {
+                if fill_start + (output_offset as u64) < voice.start_frame {
+                    continue;
+                }
+                let (audio, frame) = if voice.elapsed_frames < voice.intro_frames {
+                    let Some(intro) = voice.intro.as_ref() else {
+                        voice.elapsed_frames = voice.intro_frames;
+                        continue;
+                    };
+                    (intro, voice.elapsed_frames as usize)
+                } else if let Some(loop_audio) = voice.loop_audio.as_ref() {
+                    let channels = usize::from(loop_audio.channels.max(1));
+                    let frames = loop_audio.samples.len() / channels;
+                    if frames == 0 {
+                        background_ended = true;
+                        break;
+                    }
+                    (
+                        loop_audio,
+                        ((voice.elapsed_frames - voice.intro_frames) as usize) % frames,
+                    )
+                } else {
+                    background_ended = true;
+                    break;
+                };
+                let channels = usize::from(audio.channels.max(1));
+                let source = frame * channels;
+                let (left, right) = if channels == 1 {
+                    (audio.samples[source], audio.samples[source])
+                } else {
+                    (audio.samples[source], audio.samples[source + 1])
+                };
+                out[output_offset * 2] += left * voice.gain;
+                out[output_offset * 2 + 1] += right * voice.gain;
+                voice.elapsed_frames += 1;
+            }
+        }
+        if background_ended {
+            self.background_voice = None;
         }
         // Retain in place: this does not allocate on the mixer hot path.
         let next_frame = self.output_frame;
@@ -169,6 +262,32 @@ mod tests {
         assert_eq!(mixer.bgm_frame(), 1);
         assert_eq!(mixer.output_frame(), 6);
         assert_eq!(mixer.se_mixed_frames(), 4);
+    }
+
+    #[test]
+    fn bgm_delay_preserves_scheduled_se_across_the_song_start_boundary() {
+        let mut mixer = Mixer::new(DecodedAudio {
+            samples: vec![0.1,0.2,0.3], channels:1, sample_rate:48000,
+        }, 1.0);
+        mixer.play_se(Arc::new(DecodedAudio {
+            samples: vec![1.0,0.5,-0.5,-1.0,0.25], channels:1, sample_rate:48000,
+        }), 1.0, 1);
+        let mut block = [0.0;8];
+        assert_eq!(mixer.fill_with_bgm_delay(&mut block, 2), 2);
+        for (actual, expected) in block.iter().zip([0.0,0.0,0.5,0.5,0.35,0.35,-0.05,-0.05]) {
+            assert!((actual-expected).abs() < 0.000001);
+        }
+        assert_eq!(mixer.output_frame(),4);
+        assert_eq!(mixer.bgm_frame(),2);
+        let mut tail = [0.0;4];
+        assert_eq!(mixer.fill(&mut tail),1);
+        for (actual, expected) in tail.iter().zip([-0.2,-0.2,0.125,0.125]) {
+            assert!((actual-expected).abs() < 0.000001);
+        }
+        assert_eq!(mixer.output_frame(),6);
+        assert_eq!(mixer.bgm_frame(),3);
+        assert_eq!(mixer.se_mixed_frames(),5);
+        assert!(mixer.voices.is_empty());
     }
 
     #[test]
@@ -215,7 +334,42 @@ mod tests {
             channels: 1,
             sample_rate: 48000,
         };
-        let mixer = Mixer::new(bgm, 1.0);
+        let mut mixer = Mixer::new(bgm, 1.0);
         assert_eq!(mixer.voices.capacity(), 32);
+        let se = Arc::new(DecodedAudio {
+            samples: vec![0.25; 64], channels: 1, sample_rate: 48000,
+        });
+        for hit in 0..1024 {
+            mixer.play_se(Arc::clone(&se), hit as f32, 0);
+            assert_eq!(mixer.voices.capacity(), 32, "voice allocation grew at hit {hit}");
+        }
+        assert_eq!(mixer.voices.len(), 32);
+        assert_eq!(mixer.voices.first().unwrap().gain, 992.0);
+        assert_eq!(mixer.voices.last().unwrap().gain, 1023.0);
+    }
+
+    #[test]
+    fn stage_background_replaces_chart_wave_and_loops_after_intro() {
+        let bgm = DecodedAudio {
+            samples: vec![0.25; 4],
+            channels: 1,
+            sample_rate: 48000,
+        };
+        let intro = Arc::new(DecodedAudio {
+            samples: vec![0.5],
+            channels: 1,
+            sample_rate: 48000,
+        });
+        let loop_audio = Arc::new(DecodedAudio {
+            samples: vec![0.1, 0.2],
+            channels: 1,
+            sample_rate: 48000,
+        });
+        let mut mixer = Mixer::new(bgm, 1.0);
+        mixer.play_background(Some(intro), Some(loop_audio), 1.0);
+        let mut out = [0.0; 8];
+        mixer.fill(&mut out);
+        assert_eq!(out, [0.5, 0.5, 0.1, 0.1, 0.2, 0.2, 0.1, 0.1]);
+        assert_eq!(mixer.bgm_frame(), 4);
     }
 }

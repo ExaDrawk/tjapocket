@@ -2,6 +2,7 @@
 //! skin loader. The shell only forwards navigation input and blits frames.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::collections::HashMap;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -64,6 +65,7 @@ impl SelectSessionSlot {
 
 #[derive(Clone, Debug)]
 pub struct SelectEntry {
+    pub metadata: tja_core::model::SongMetadata,
     pub title: String,
     pub genre: String,
     pub level: i32,
@@ -71,10 +73,38 @@ pub struct SelectEntry {
     pub course: String,
     pub path: String,
     pub audio: Option<String>,
+    pub preimage: Option<String>,
     pub subtitle: String,
     pub levels: [i32; 5],
-    pub bpm: i32,
+    /// Base/min/max BPM from the library scan.
+    pub bpms: [i32; 3],
+    /// Per-course Gen4 rank ceilings; zero means unavailable/legacy metadata.
+    pub rank_ceilings: [i64; 5],
     pub maker: String,
+    pub dan_songs: Vec<tja_core::DanSong>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectFilter {
+    #[default]
+    All,
+    Recent,
+    Dan,
+    Tower,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SelectSort {
+    #[default]
+    PathAscending,
+    PathDescending,
+    TitleAscending,
+    TitleDescending,
+    SubtitleAscending,
+    SubtitleDescending,
+    LevelAscending,
+    LevelDescending,
+    RecentDescending,
 }
 
 pub fn format_scan_issue_summary(failures: &[tja_library::ScanFailure]) -> String {
@@ -107,8 +137,12 @@ fn sanitize_scan_message(value: &str) -> String {
 }
 
 pub struct SelectSession {
+    search_context: Option<[i32;3]>,
+    text_search: Option<usize>,
+    difficulty_search: Option<(usize,i32)>,
     skin: SelectSkin,
     entries: Vec<SelectEntry>,
+    preview_selection_cache: Option<Arc<crate::menu_audio::PreviewSelection>>,
     folders: Vec<tja_library::BoxRecord>,
     folder_indices: HashMap<PathBuf, usize>,
     current_folder: Option<PathBuf>,
@@ -116,6 +150,10 @@ pub struct SelectSession {
     nodes: Vec<SelectNode>,
     songs: Vec<SongBar>,
     cursor: usize,
+    query: String,
+    filter: SelectFilter,
+    sort: SelectSort,
+    dan_challenge_choice: Option<usize>,
     scroll_animation: Option<ScrollAnimation>,
     center_open_animation: Option<CenterOpenAnimation>,
     box_animation: Option<BoxAnimation>,
@@ -123,7 +161,7 @@ pub struct SelectSession {
     score_frame_anime: Option<ScoreFrameAnimation>,
     random_choice: Cell<Option<usize>>,
     save: Option<SharedScoreStore>,
-    hud_counts: HudCounts,
+    hud_counts: [HudCounts; 6],
 }
 
 /// The list swap performed halfway through OpenTaiko's ctBoxOpen flight.
@@ -210,6 +248,7 @@ impl SelectSession {
         let mut session = SelectSession {
             skin,
             entries,
+            preview_selection_cache: None,
             folders,
             folder_indices,
             current_folder: None,
@@ -217,6 +256,11 @@ impl SelectSession {
             nodes: Vec::new(),
             songs: Vec::new(),
             cursor: 0,
+            search_context:None, text_search:None, difficulty_search:None,
+            query: String::new(),
+            filter: SelectFilter::All,
+            sort: SelectSort::PathAscending,
+            dan_challenge_choice: None,
             scroll_animation: None,
             center_open_animation: Some(CenterOpenAnimation::pending()),
             box_animation: None,
@@ -224,13 +268,23 @@ impl SelectSession {
             score_frame_anime: None,
             random_choice: Cell::new(None),
             save: None,
-            hud_counts: HudCounts::default(),
+            hud_counts: [HudCounts::default(); 6],
         };
         session.rebuild_visible_items();
         session
     }
 
     pub fn move_cursor(&mut self, delta: i32) {
+        if let Some(state)=self.search_context.as_mut(){
+            let index=state[2] as usize;
+            state[index]=(state[index]+delta).clamp(if index==0 {0}else{1},if index==0 {3}else{13});return;
+        }
+        if let Some(choice) = self.dan_challenge_choice.as_mut() {
+            if delta != 0 {
+                *choice = (*choice as i32 + delta).rem_euclid(3) as usize;
+            }
+            return;
+        }
         if self.nodes.is_empty()
             || self.scroll_animation.is_some()
             || self.box_animation.is_some()
@@ -266,16 +320,173 @@ impl SelectSession {
         self.cursor
     }
 
+    pub fn configure_play_options(&mut self,options:&tja_skin::play_options::PlayOptions){self.skin.configure_play_options(options);}
+
+    pub fn text_search_folder(&self)->bool {
+        matches!(self.nodes.get(self.cursor),Some(SelectNode::Box(index)) if self.folders.get(*index).is_some_and(|folder|folder.genre=="SearchT"))
+    }
+    pub fn set_text_search(&mut self, query:&str, field:usize) {
+        self.text_search=Some(field.min(2));self.query.clear();self.set_search_query(query);
+    }
+    pub fn set_search_query(&mut self, query: &str) {
+        let query = query.trim().chars().take(128).collect::<String>();
+        if self.query == query {
+            return;
+        }
+        self.query = query;
+        self.rebuild_preserving_selection();
+    }
+
+    pub fn set_filter(&mut self, filter: SelectFilter) {
+        if self.filter == filter {
+            return;
+        }
+        self.dan_challenge_choice = None;
+        self.filter = filter;
+        self.rebuild_preserving_selection();
+    }
+
+    pub fn set_sort(&mut self, sort: SelectSort) {
+        if self.sort == sort {
+            return;
+        }
+        self.sort = sort;
+        self.rebuild_preserving_selection();
+    }
+
+    pub fn filter(&self) -> SelectFilter {
+        self.filter
+    }
+
+    pub fn sort(&self) -> SelectSort {
+        self.sort
+    }
+
+    pub fn selected_detail(&self) -> Option<String> {
+        let SelectNode::Song(index) = self.nodes.get(self.cursor)? else {
+            return None;
+        };
+        let entry = self.entries.get(*index)?;
+        let mut detail = format!(
+            "{}\n{}\n{}\nBPM {}\n{}",
+            entry.title, entry.subtitle, entry.genre, entry.bpms[0], entry.maker,
+        );
+        let labels = ["EASY", "NORMAL", "HARD", "ONI", "URA"];
+        for (course, level) in entry.levels.iter().enumerate() {
+            if *level >= 0 {
+                detail.push_str(&format!("\n{}: Lv{}", labels[course], level));
+            }
+        }
+        if let Some(store) = &self.save {
+            let store = store.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(courses) = store.course_bests(&entry.path) {
+                for (course, best) in courses.iter().enumerate() {
+                    let Some(best) = best else { continue };
+                    let clear = match best.clear {
+                        tja_library::score_store::CLEAR_PERFECT => "全良",
+                        tja_library::score_store::CLEAR_FULL_COMBO => "フルコンボ",
+                        tja_library::score_store::CLEAR_CLEARED => "クリア",
+                        tja_library::score_store::CLEAR_ASSISTED => "アシスト",
+                        _ => "未クリア",
+                    };
+                    let rank = if best.rank < 0 {
+                        "ランク未到達".to_string()
+                    } else {
+                        format!("ランク{}", best.rank + 1)
+                    };
+                    detail.push_str(&format!(
+                        "\n{}記録: {}点 / {}回 / {} / {}",
+                        labels[course], best.score, best.play_count, clear, rank
+                    ));
+                }
+            }
+        }
+        Some(detail.trim().to_string())
+    }
+
+    pub fn view_summary(&self) -> String {
+        let filter = match self.filter {
+            SelectFilter::All => "すべて",
+            SelectFilter::Recent => "最近遊んだ曲",
+            SelectFilter::Dan => "段位道場",
+            SelectFilter::Tower => "太鼓タワー",
+        };
+        let sort = match self.sort {
+            SelectSort::PathAscending => "パス昇順",
+            SelectSort::PathDescending => "パス降順",
+            SelectSort::TitleAscending => "曲名昇順",
+            SelectSort::TitleDescending => "曲名降順",
+            SelectSort::SubtitleAscending => "副題昇順",
+            SelectSort::SubtitleDescending => "副題降順",
+            SelectSort::LevelAscending => "難易度昇順",
+            SelectSort::LevelDescending => "難易度降順",
+            SelectSort::RecentDescending => "最近遊んだ順",
+        };
+        format!(
+            "{filter}\t{sort}\t{} / {}",
+            self.cursor + 1,
+            self.nodes.len()
+        )
+    }
+
+    pub fn navigation_locked(&self) -> bool {
+        self.scroll_animation.is_some() || self.box_animation.is_some()
+    }
+
+    pub fn preview_ready(&self) -> bool {
+        // CActSelectPresound gates on CStageSongSelect.bCurrentlyScrolling,
+        // which only reads ctScrollCounter; ctBarOpen is independent.
+        self.scroll_animation.is_none()
+    }
+
+    pub fn preview_selection(&mut self) -> Option<Arc<crate::menu_audio::PreviewSelection>> {
+        if self.search_context.is_some(){return None;}
+        // RANDOM is not previewed until its chart is actually decided.
+        let SelectNode::Song(index) = self.nodes.get(self.cursor)? else {
+            return None;
+        };
+        self.preview_selection_for(*index)
+    }
+
+    pub fn decided_preview_selection(&mut self) -> Option<Arc<crate::menu_audio::PreviewSelection>> {
+        self.preview_selection_for(self.selected_chart_index()?)
+    }
+
+    fn preview_selection_for(&mut self, index: usize) -> Option<Arc<crate::menu_audio::PreviewSelection>> {
+        let entry = self.entries.get(index)?;
+        let audio = entry.audio.as_ref()?;
+        if let Some(cached) = &self.preview_selection_cache {
+            if cached.chart == entry.path && cached.audio == *audio {
+                return Some(Arc::clone(cached));
+            }
+        }
+        let selected = Arc::new(crate::menu_audio::PreviewSelection {
+            chart: entry.path.clone(),
+            audio: audio.clone(),
+        });
+        self.preview_selection_cache = Some(Arc::clone(&selected));
+        Some(selected)
+    }
+
     pub fn menu_character_epoch_ms(&self) -> Option<f64> {
         self.skin.menu_character_epoch_ms()
     }
 
+    fn menu_character_cue(&self, now_ms: f64, cue: Option<tja_skin::MenuCharacterCue>) -> tja_skin::MenuCharacterCue {
+        if let Some(cue @ tja_skin::MenuCharacterCue::Jump { .. }) = cue { return cue; }
+        self.bar_flash.as_ref().and_then(|flash| flash.started_at_ms)
+            .map_or(tja_skin::MenuCharacterCue::Loop, |start| tja_skin::MenuCharacterCue::Select {
+                elapsed_ms: (now_ms - start).max(0.0),
+            })
+    }
+
     /// Preserve ctBarFlash's song-decide epoch through asynchronous setup.
     pub fn begin_difficulty(&mut self, now_ms: f64) {
-        self.bar_flash = Some(BarFlashAnimation {
+        let flash = self.bar_flash.get_or_insert(BarFlashAnimation {
             started_at_ms: Some(now_ms),
             last_frame_ms: now_ms,
         });
+        flash.started_at_ms.get_or_insert(now_ms);
     }
 
     pub fn resolution(&self) -> (usize, usize) {
@@ -296,14 +507,13 @@ impl SelectSession {
     /// Attach the persistent save file; the HUD (including the bar crown and
     /// score rank marks) immediately reflects it.
     pub fn attach_save(&mut self, store: SharedScoreStore) {
-        self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
         self.save = Some(store);
-        self.rebuild_visible_items();
+        self.refresh_hud_counts();
     }
 
     /// Debug visibility: cached vs live store HUD state.
     pub fn hud_debug(&self) -> String {
-        let cached = self.hud_counts.medals;
+        let cached = self.hud_counts[0].medals;
         match &self.save {
             Some(store) => {
                 let store = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -322,26 +532,68 @@ impl SelectSession {
     /// them (OpenTaiko refills stバー情報 from `tGetSongSelectTableEntry`).
     pub fn refresh_hud_counts(&mut self) {
         if let Some(store) = &self.save {
-            self.hud_counts = store.lock().unwrap_or_else(|e| e.into_inner()).hud_counts();
+            {
+                let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in &self.entries {
+                    store.reconcile_rank_ceilings(&entry.path, &entry.rank_ceilings);
+                }
+                self.hud_counts = std::array::from_fn(|table| store.hud_counts(table));
+            }
             self.rebuild_visible_items();
         }
     }
 
-    fn selected_high_score(&self) -> Option<(usize, i32)> {
-        let store = self.save.as_ref()?;
+    fn selected_high_score(&self, selected_course: Option<usize>) -> Option<(usize, i32)> {
         let index = match self.nodes.get(self.cursor)? {
             SelectNode::Song(index) => *index,
             _ => return None,
         };
-        let path = self.entries.get(index)?.path.clone();
-        let store = store.lock().unwrap_or_else(|e| e.into_inner());
-        store
-            .high_score(&path)
-            .map(|(course, score)| (course, score.min(i32::MAX as i64) as i32))
+        let path = &self.entries.get(index)?.path;
+        let pad = self.skin.hud_table_index(selected_course);
+        // The combined Oni/Ura pad uses the chart nearest the Normal anchor.
+        // Individual pads, including difficulty selection, read that course
+        // even when it has no saved record (CStageSongSelect's HiScore plate).
+        let course = if pad == 5 {
+            selected_course.filter(|course| *course < 5).unwrap_or(tja_skin::select::nearest_score_course(
+                self.songs.get(self.cursor)?,
+            ))
+        } else {
+            pad
+        };
+        let score = self.save.as_ref().and_then(|store| {
+            let store = store.lock().unwrap_or_else(|e| e.into_inner());
+            store.course_bests(path)?[course.min(4)].as_ref().map(|record| record.score)
+        }).unwrap_or(0);
+        Some((course.min(4), score.min(i32::MAX as i64) as i32))
     }
 
     /// Chart path of the selected song.
+    pub fn search_active(&self)->bool{self.search_context.is_some()}
+    pub fn cancel_search(&mut self)->bool {
+        if self.search_context.take().is_some(){return true;}
+        if self.difficulty_search.take().is_some(){self.rebuild_visible_items();return true;}
+        if self.text_search.take().is_some(){self.query.clear();self.rebuild_visible_items();return true;}
+        false
+    }
     pub fn decide(&mut self) -> Option<String> {
+        if let Some(mut state)=self.search_context {
+            if state[2]==0 {state[2]=1;state[1]=[1,3,6,8][state[0] as usize];self.search_context=Some(state);}
+            else {self.search_context=None;self.difficulty_search=Some((state[0] as usize,state[1]));self.rebuild_visible_items();}
+            return None;
+        }
+        if self.scroll_animation.is_some() || self.box_animation.is_some() {
+            return None;
+        }
+        if self.filter == SelectFilter::Dan {
+            if let Some(choice) = self.dan_challenge_choice.take() {
+                if choice != 1 {
+                    return None;
+                }
+            } else {
+                self.dan_challenge_choice = Some(0);
+                return None;
+            }
+        }
         if self.scroll_animation.is_some() || self.box_animation.is_some() {
             return None;
         }
@@ -356,7 +608,12 @@ impl SelectSession {
                     .and_then(|index| self.entries.get(index).map(|entry| entry.path.clone()))
             }
             SelectNode::Box(index) => {
+                if self.folders.get(index)?.genre=="SearchD" {self.search_context=Some([3,8,0]);return None;}
                 let folder = self.folders.get(index)?.path.clone();
+                if !self.skin.box_animation_enabled {
+                    self.run_box_action(BoxAction::Enter(folder));
+                    return None;
+                }
                 self.start_bar_flash();
                 self.box_animation = Some(BoxAnimation {
                     started_at_ms: None,
@@ -368,6 +625,12 @@ impl SelectSession {
                 None
             }
             SelectNode::BackBox => {
+                if self.difficulty_search.take().is_some(){self.rebuild_visible_items();return None;}
+                if self.text_search.take().is_some(){self.query.clear();self.rebuild_visible_items();return None;}
+                if !self.skin.box_animation_enabled {
+                    self.run_box_action(BoxAction::Exit);
+                    return None;
+                }
                 self.start_bar_flash();
                 self.box_animation = Some(BoxAnimation {
                     started_at_ms: None,
@@ -435,7 +698,8 @@ impl SelectSession {
             };
             animation.last_frame_ms = now_ms;
             let started = *animation.started_at_ms.get_or_insert(now_ms);
-            animation.value = BoxTransition::value_at(now_ms - started);
+            animation.value =
+                BoxTransition::value_at_interval(now_ms - started, self.skin.box_opening_interval());
         }
         if self.box_animation.as_ref()?.value >= BoxTransition::SWAP_VALUE {
             let animation = self.box_animation.as_mut().unwrap();
@@ -489,17 +753,97 @@ impl SelectSession {
         }))
     }
 
+    fn selected_node_path(&self) -> Option<PathBuf> {
+        match self.nodes.get(self.cursor)? {
+            SelectNode::Song(index) => self
+                .entries
+                .get(*index)
+                .map(|entry| PathBuf::from(&entry.path)),
+            SelectNode::Box(index) => self.folders.get(*index).map(|folder| folder.path.clone()),
+            SelectNode::BackBox | SelectNode::Random(_) => None,
+        }
+    }
+
+    fn rebuild_preserving_selection(&mut self) {
+        let selected = self.selected_node_path();
+        self.rebuild_visible_items();
+        if let Some(path) = selected {
+            if let Some(cursor) = self.nodes.iter().position(|node| match node {
+                SelectNode::Song(index) => self
+                    .entries
+                    .get(*index)
+                    .is_some_and(|entry| Path::new(&entry.path) == path),
+                SelectNode::Box(index) => self
+                    .folders
+                    .get(*index)
+                    .is_some_and(|folder| folder.path == path),
+                SelectNode::BackBox | SelectNode::Random(_) => false,
+            }) {
+                self.cursor = cursor;
+            }
+        }
+    }
+
     fn rebuild_visible_items(&mut self) {
+        let filtered_view = !self.query.is_empty() || self.filter != SelectFilter::All || self.difficulty_search.is_some() || self.text_search.is_some();
+        let query = self.query.to_lowercase();
+        let recent_played = self.save.as_ref().map_or_else(HashMap::new, |store| {
+            let store = store.lock().unwrap_or_else(|error| error.into_inner());
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    store
+                        .course_bests(&entry.path)
+                        .and_then(|courses| {
+                            courses
+                                .iter()
+                                .flatten()
+                                .map(|best| best.last_played_ms)
+                                .max()
+                        })
+                        .filter(|played_at| *played_at > 0)
+                        .map(|played_at| (index, played_at))
+                })
+                .collect::<HashMap<_, _>>()
+        });
         let current_box = self
             .current_folder
             .as_ref()
             .and_then(|path| self.folder_indices.get(path).copied());
         let mut visible = Vec::new();
         for (index, entry) in self.entries.iter().enumerate() {
+            let matches_view = match self.filter {
+                SelectFilter::All => (0..=4).contains(&entry.course_index),
+                SelectFilter::Recent => {
+                    (0..=4).contains(&entry.course_index) && recent_played.contains_key(&index)
+                }
+                SelectFilter::Dan => entry.course_index == 5,
+                SelectFilter::Tower => entry.course_index == 6,
+            };
+            let matches_query = query.is_empty()
+                || (if let Some(field)=self.text_search {
+                    [entry.title.as_str(),entry.subtitle.as_str(),entry.maker.as_str()][field].to_lowercase().contains(&query)
+                } else {[
+                    entry.title.as_str(),
+                    entry.subtitle.as_str(),
+                    entry.genre.as_str(),
+                    entry.maker.as_str(),
+                    entry.course.as_str(),
+                    entry.path.as_str(),
+                ]
+                .into_iter()
+                .any(|value| value.to_lowercase().contains(&query))});
+            let matches_level=self.difficulty_search.is_none_or(|(course,level)|{
+                if course==3 {entry.levels[3]==level || entry.levels[4]==level} else {entry.levels[course]==level}
+            });
+            if !matches_view || !matches_query || !matches_level {
+                continue;
+            }
             let Some(parent) = Path::new(&entry.path).parent() else {
                 continue;
             };
-            if nearest_box_index(parent, &self.folder_indices) == current_box {
+            if filtered_view || nearest_box_index(parent, &self.folder_indices) == current_box {
                 visible.push((
                     PathBuf::from(&entry.path),
                     SelectNode::Song(index),
@@ -512,6 +856,9 @@ impl SelectSession {
             }
         }
         for (index, folder) in self.folders.iter().enumerate() {
+            if filtered_view {
+                break;
+            }
             let Some(parent) = folder.path.parent() else {
                 continue;
             };
@@ -527,22 +874,77 @@ impl SelectSession {
                 ));
             }
         }
-        if !self.folders.is_empty() {
-            visible.sort_by(|left, right| left.0.cmp(&right.0));
-        }
-        let candidate_indices = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                let chart = Path::new(&entry.path);
-                let inside = self
-                    .current_folder
-                    .as_ref()
-                    .is_none_or(|folder| chart.starts_with(folder));
-                (inside && (0..=4).contains(&entry.course_index)).then_some(index)
-            })
-            .collect::<Vec<_>>();
+        visible.sort_by(|left, right| {
+            let path_order = left.0.cmp(&right.0);
+            let title_order = left
+                .2
+                .title
+                .to_lowercase()
+                .cmp(&right.2.title.to_lowercase());
+            let subtitle_order = left
+                .2
+                .subtitle
+                .to_lowercase()
+                .cmp(&right.2.subtitle.to_lowercase());
+            let level_order = left.2.level.cmp(&right.2.level);
+            let recent_order = || {
+                let time = |node: &SelectNode| match node {
+                    SelectNode::Song(index) => recent_played.get(index).copied().unwrap_or(0),
+                    _ => 0,
+                };
+                time(&right.1).cmp(&time(&left.1)).then(path_order)
+            };
+            match self.sort {
+                SelectSort::PathAscending => path_order,
+                SelectSort::PathDescending => path_order.reverse(),
+                SelectSort::TitleAscending => title_order.then(path_order),
+                SelectSort::TitleDescending => title_order.reverse().then(path_order),
+                SelectSort::SubtitleAscending => subtitle_order.then(path_order),
+                SelectSort::SubtitleDescending => subtitle_order.reverse().then(path_order),
+                SelectSort::LevelAscending => level_order.then(title_order).then(path_order),
+                SelectSort::LevelDescending => {
+                    level_order.reverse().then(title_order).then(path_order)
+                }
+                SelectSort::RecentDescending => recent_order(),
+            }
+        });
+        let candidate_indices = if filtered_view {
+            visible
+                .iter()
+                .filter_map(|(_, node, _)| match node {
+                    SelectNode::Song(index)
+                        if matches!(self.filter, SelectFilter::Dan)
+                            && self.entries[*index].course_index == 5
+                            || matches!(self.filter, SelectFilter::Tower)
+                                && self.entries[*index].course_index == 6
+                            || !matches!(self.filter, SelectFilter::Dan | SelectFilter::Tower)
+                                && (0..=4).contains(&self.entries[*index].course_index) =>
+                    {
+                        Some(*index)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| {
+                    let chart = Path::new(&entry.path);
+                    let inside = self
+                        .current_folder
+                        .as_ref()
+                        .is_none_or(|folder| chart.starts_with(folder));
+                    (inside
+                        && match self.filter {
+                            SelectFilter::Dan => entry.course_index == 5,
+                            SelectFilter::Tower => entry.course_index == 6,
+                            _ => (0..=4).contains(&entry.course_index),
+                        })
+                    .then_some(index)
+                })
+                .collect::<Vec<_>>()
+        };
         let item_count = visible.len();
         self.nodes = visible.iter().map(|item| item.1.clone()).collect();
         self.songs = visible.into_iter().map(|item| item.2).collect();
@@ -558,19 +960,20 @@ impl SelectSession {
                     continue;
                 };
                 let (clears, ranks) = song_table_state(&store, &entry.path);
+                song.favorite = store.is_favorite(&entry.path);
                 song.clears = clears;
                 song.ranks = ranks;
             }
         }
-        if self.current_folder.is_some() {
-            let back_count = item_count / 7 + 1;
+        if (self.current_folder.is_some() && !filtered_view) || self.difficulty_search.is_some() || self.text_search.is_some() {
+            let back_count = if self.skin.list_wrap { item_count / 7 + 1 } else { 1 };
             for page in 0..back_count {
                 let index = (page * 8).min(self.nodes.len());
                 self.nodes.insert(index, SelectNode::BackBox);
                 self.songs.insert(index, back_box_bar());
             }
         }
-        if item_count > 0 {
+        if !candidate_indices.is_empty() {
             self.nodes.push(SelectNode::Random(candidate_indices));
             self.songs.push(random_bar());
         }
@@ -633,7 +1036,8 @@ impl SelectSession {
         }
         let gs =
             (width as f32 / self.skin.resolution.0).min(height as f32 / self.skin.resolution.1);
-        let selected_score = self.selected_high_score().or(Some((course, 0)));
+        let selected_score = self.selected_high_score(Some(course));
+        let cue = self.menu_character_cue(now_ms, Some(cue));
         self.skin.draw_foreground(
             &mut tja_render::Frame::new(pixels, width, height),
             gs,
@@ -641,6 +1045,7 @@ impl SelectSession {
             cue,
             course,
             selected_score,
+            true,
         );
     }
 
@@ -656,29 +1061,56 @@ impl SelectSession {
         let gs =
             (width as f32 / self.skin.resolution.0).min(height as f32 / self.skin.resolution.1);
         let mut frame = tja_render::Frame::new(pixels, width, height);
-        frame.fill(0xFF10_1010);
         let scroll = self.scroll_animation_progress(now_ms);
         let center_open = self.center_open_progress(now_ms);
         let box_transition = self.box_animation_progress(now_ms);
         let bar_flash = self.bar_flash_progress(now_ms);
         let score_frame_anime = self.score_frame_progress(now_ms);
-        let menu_character = self
-            .bar_flash
-            .as_ref()
-            .and_then(|flash| flash.started_at_ms)
-            .map_or(tja_skin::MenuCharacterCue::Loop, |start| {
-                tja_skin::MenuCharacterCue::Select {
-                    elapsed_ms: (now_ms - start).max(0.0),
-                }
-            });
+        let menu_character = self.menu_character_cue(now_ms, difficulty.map(|state| state.1));
+        let table = self.skin.hud_table_index(difficulty.map(|state| state.2));
+        let counts = self.hud_counts[table];
         self.skin.set_hud_stats(SelectionHudStats {
-            score_rank_counts: self.hud_counts.score_rank_counts,
-            crown_counts: self.hud_counts.crown_counts,
-            medals: self.hud_counts.medals.min(i32::MAX as i64) as i32,
+            score_rank_counts: counts.score_rank_counts,
+            crown_counts: counts.crown_counts,
+            medals: counts.medals.min(i32::MAX as i64) as i32,
         });
         self.skin
-            .set_selected_high_score(self.selected_high_score());
-        self.skin.draw_animated(
+            .set_selected_high_score(self.selected_high_score(difficulty.map(|state| state.2)));
+        let selected_preimage = match self.nodes.get(self.cursor) {
+            Some(SelectNode::Song(index)) => self
+                .entries
+                .get(*index)
+                .and_then(|entry| entry.preimage.as_deref())
+                .map(Path::new),
+            _ => None,
+        };
+        let selected_dan_songs = match self.nodes.get(self.cursor) {
+            Some(SelectNode::Song(index)) => self
+                .entries
+                .get(*index)
+                .map(|entry| entry.dan_songs.as_slice())
+                .unwrap_or_default(),
+            _ => &[],
+        };
+        if let Some(mode) = match self.filter {
+            SelectFilter::Dan => Some(tja_skin::SpecialSelectMode::Dan),
+            SelectFilter::Tower => Some(tja_skin::SpecialSelectMode::Tower),
+            _ => None,
+        } {
+            frame.fill(0xFF10_1010);
+            self.skin.draw_special_stage(
+                &mut frame,
+                gs,
+                &self.songs,
+                self.cursor,
+                mode,
+                now_ms,
+                self.dan_challenge_choice,
+                selected_dan_songs,
+            );
+            return;
+        }
+        self.skin.draw_animated_with_preimage(
             &mut frame,
             gs,
             &self.songs,
@@ -688,14 +1120,16 @@ impl SelectSession {
                 omit_foreground: difficulty.is_some() && self.skin.legacy_foreground_on_top(),
                 difficulty_counter: difficulty.map(|state| state.0),
                 selected_course: difficulty.map(|state| state.2),
-                menu_character: difficulty.map_or(menu_character, |state| state.1),
+                menu_character,
                 scroll,
                 center_open,
                 box_transition,
                 bar_flash,
                 score_frame_anime,
             },
+            selected_preimage,
         );
+        if let Some(state)=self.search_context{self.skin.draw_difficulty_search(&mut frame,gs,state);}
     }
 
     fn scroll_animation_progress(&mut self, now_ms: f64) -> Option<SongScroll> {
@@ -788,6 +1222,9 @@ fn nearest_box_index(mut directory: &Path, folders: &HashMap<PathBuf, usize>) ->
 
 fn song_bar(entry: &SelectEntry, background_type: usize, text_colors: (u32, u32)) -> SongBar {
     SongBar {
+            favorite: false,
+            box_character: "0".into(),
+            metadata: entry.metadata.clone(),
         kind: SongBarKind::Song,
         title: entry.title.clone(),
         subtitle: entry.subtitle.clone(),
@@ -796,7 +1233,7 @@ fn song_bar(entry: &SelectEntry, background_type: usize, text_colors: (u32, u32)
         course_index: entry.course_index,
         course: entry.course.clone(),
         levels: entry.levels,
-        bpm: entry.bpm,
+        bpms: entry.bpms,
         maker: entry.maker.clone(),
         background_type,
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
@@ -813,7 +1250,7 @@ fn song_bar(entry: &SelectEntry, background_type: usize, text_colors: (u32, u32)
 fn song_table_state(store: &ScoreStore, path: &str) -> ([i32; 5], [i32; 5]) {
     let mut clears = [0i32; 5];
     let mut ranks = [0i32; 5];
-    if let Some(slots) = store.songs.get(path) {
+    if let Some(slots) = store.course_bests(path) {
         for (course, best) in slots.iter().enumerate() {
             if let Some(best) = best {
                 clears[course] = best.clear + 1;
@@ -830,6 +1267,9 @@ fn box_bar(
     text_colors: (u32, u32),
 ) -> SongBar {
     SongBar {
+            favorite: false,
+            box_character: folder.box_character.clone(),
+            metadata: Default::default(),
         kind: SongBarKind::Box,
         title: folder.title.clone(),
         subtitle: String::new(),
@@ -838,7 +1278,7 @@ fn box_bar(
         course_index: 0,
         course: String::new(),
         levels: [-1; 5],
-        bpm: 0,
+        bpms: [0; 3],
         maker: String::new(),
         background_type,
         background_color: folder.background_color,
@@ -851,6 +1291,9 @@ fn box_bar(
 
 fn back_box_bar() -> SongBar {
     SongBar {
+            favorite: false,
+            box_character: "0".into(),
+            metadata: Default::default(),
         kind: SongBarKind::BackBox,
         title: "戻る".into(),
         subtitle: String::new(),
@@ -859,7 +1302,7 @@ fn back_box_bar() -> SongBar {
         course_index: 0,
         course: String::new(),
         levels: [-1; 5],
-        bpm: 0,
+        bpms: [0; 3],
         maker: String::new(),
         background_type: CUSTOM_CHARTS_BACKGROUND_TYPE,
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
@@ -872,6 +1315,9 @@ fn back_box_bar() -> SongBar {
 
 fn random_bar() -> SongBar {
     SongBar {
+            favorite: false,
+            box_character: "0".into(),
+            metadata: Default::default(),
         kind: SongBarKind::Random,
         title: "Random Song".into(),
         subtitle: String::new(),
@@ -880,7 +1326,7 @@ fn random_bar() -> SongBar {
         course_index: 0,
         course: String::new(),
         levels: [-1; 5],
-        bpm: 0,
+        bpms: [0; 3],
         maker: String::new(),
         background_type: CUSTOM_CHARTS_BACKGROUND_TYPE,
         background_color: CUSTOM_CHARTS_BACKGROUND_COLOR,
@@ -893,6 +1339,22 @@ fn random_bar() -> SongBar {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_searchd_folder_drives_difficulty_level_filter_and_back(){
+        let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let mut song=entry_at("/songs/chart.tja","Search target","");song.levels[2]=8;song.levels[3]=10;
+        let folder=tja_library::BoxRecord{box_character:"0".into(),path:"/songs/search".into(),title:"Search".into(),genre:"SearchD".into(),
+            background_type:None,background_color:0xffffffff,bar_color:0xffffffff};
+        let mut select=SelectSession::new_with_boxes(&root,vec![song],vec![folder]);
+        select.cursor=select.nodes.iter().position(|node|matches!(node,super::SelectNode::Box(_))).unwrap();
+        assert!(select.decide().is_none());assert_eq!(select.search_context,Some([3,8,0]));
+        select.move_cursor(-1);select.decide();assert_eq!(select.search_context,Some([2,6,1]));
+        select.move_cursor(2);select.decide();assert_eq!(select.difficulty_search,Some((2,8)));
+        assert!(select.nodes.iter().any(|node|matches!(node,super::SelectNode::Song(0))));
+        select.cursor=0;assert!(matches!(select.nodes[0],super::SelectNode::BackBox));select.decide();
+        assert!(select.difficulty_search.is_none());assert!(select.nodes.iter().any(|node|matches!(node,super::SelectNode::Box(_))));
+    }
+
     #[test]
     fn menu_raster_resolution_is_the_authored_skin_canvas_not_a_fixed_1080p_value() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -908,8 +1370,8 @@ mod tests {
         assert_eq!(simple.resolution(), (1920, 1080));
     }
     use super::{
-        format_scan_issue_summary, song_table_state, SelectEntry, SelectSession, SelectSessionSlot,
-        SharedScoreStore, CUSTOM_CHARTS_BACKGROUND_TYPE,
+        format_scan_issue_summary, song_table_state, SelectEntry, SelectFilter, SelectSession,
+        SelectSessionSlot, SharedScoreStore, CUSTOM_CHARTS_BACKGROUND_TYPE,
     };
     use std::path::Path;
     use tja_library::score_store::ScoreStore;
@@ -917,6 +1379,7 @@ mod tests {
 
     fn entry(chart: &str, audio: &str) -> SelectEntry {
         SelectEntry {
+            metadata: Default::default(),
             title: chart.into(),
             genre: String::new(),
             level: 1,
@@ -924,15 +1387,81 @@ mod tests {
             course: "NORMAL".into(),
             path: format!("/songs/{chart}.tja"),
             audio: Some(format!("/songs/{audio}.ogg")),
+            preimage: None,
             subtitle: String::new(),
             levels: [-1, 1, -1, -1, -1],
-            bpm: 120,
+            bpms: [120; 3],
+            rank_ceilings: [0; 5],
             maker: String::new(),
+            dan_songs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn dan_and_tower_filters_expose_only_their_selected_course_entries() {
+        let root = Path::new("__missing_select_skin__");
+        let normal = entry("normal", "normal");
+        let mut dan = entry("dan", "dan");
+        dan.course_index = 5;
+        dan.course = "DAN".into();
+        let mut tower = entry("tower", "tower");
+        tower.course_index = 6;
+        tower.course = "TOWER".into();
+        let mut session = SelectSession::new(root, vec![normal, dan, tower]);
+
+        session.set_filter(SelectFilter::Dan);
+        assert_eq!(
+            session
+                .songs
+                .iter()
+                .filter(|bar| bar.kind == SongBarKind::Song)
+                .map(|bar| bar.course_index)
+                .collect::<Vec<_>>(),
+            vec![5]
+        );
+        session.set_filter(SelectFilter::Tower);
+        assert_eq!(
+            session
+                .songs
+                .iter()
+                .filter(|bar| bar.kind == SongBarKind::Song)
+                .map(|bar| bar.course_index)
+                .collect::<Vec<_>>(),
+            vec![6]
+        );
+        session.set_filter(SelectFilter::All);
+        assert_eq!(
+            session
+                .songs
+                .iter()
+                .filter(|bar| bar.kind == SongBarKind::Song)
+                .map(|bar| bar.course_index)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+    }
+
+    #[test]
+    fn dan_select_requires_challenge_confirmation_and_back_cancels_it() {
+        let mut dan = entry("dan", "dan");
+        dan.course_index = 5;
+        dan.course = "DAN".into();
+        let mut session = SelectSession::new(Path::new("__missing_select_skin__"), vec![dan]);
+        session.set_filter(SelectFilter::Dan);
+
+        assert_eq!(session.decide(), None);
+        assert_eq!(session.dan_challenge_choice, Some(0));
+        assert_eq!(session.decide(), None);
+        assert_eq!(session.dan_challenge_choice, None);
+        assert_eq!(session.decide(), None);
+        session.move_cursor(1);
+        assert_eq!(session.dan_challenge_choice, Some(1));
+        assert_eq!(session.decide(), Some("/songs/dan.tja".into()));
     }
 
     fn entry_at(path: &str, title: &str, audio: &str) -> SelectEntry {
         SelectEntry {
+            metadata: Default::default(),
             title: title.into(),
             genre: "Anime".into(),
             level: 1,
@@ -940,10 +1469,13 @@ mod tests {
             course: "ONI".into(),
             path: path.into(),
             audio: Some(audio.into()),
+            preimage: None,
             subtitle: String::new(),
             levels: [-1, -1, -1, 1, -1],
-            bpm: 120,
+            bpms: [120; 3],
+            rank_ceilings: [0; 5],
             maker: String::new(),
+            dan_songs: Vec::new(),
         }
     }
 
@@ -979,6 +1511,7 @@ mod tests {
     fn folder_decide_flies_bars_and_swaps_halfway_through_ctboxopen() {
         let outer = std::path::PathBuf::from("/songs/box");
         let folders = vec![tja_library::BoxRecord {
+            box_character: "0".into(),
             path: outer.clone(),
             title: "Folder".into(),
             genre: "Anime".into(),
@@ -1045,6 +1578,7 @@ mod tests {
         let nested = outer.join("nested");
         let folders = vec![
             tja_library::BoxRecord {
+            box_character: "0".into(),
                 path: outer.clone(),
                 title: "Folder".into(),
                 genre: "Anime".into(),
@@ -1053,6 +1587,7 @@ mod tests {
                 bar_color: 0xFFFF_FFFF,
             },
             tja_library::BoxRecord {
+            box_character: "0".into(),
                 path: nested.clone(),
                 title: "Nested".into(),
                 genre: "Variety".into(),
@@ -1118,21 +1653,22 @@ mod tests {
         let mut session = SelectSession::new(
             Path::new("__missing_select_skin__"),
             vec![
-                entry("shortened_chart", "Original Wave"),
                 entry("second", "second"),
+                entry("shortened_chart", "Original Wave"),
             ],
         );
+        // Songs render in the default PathAscending order, so "second" sorts
+        // ahead of "shortened_chart" regardless of the insertion order.
+        assert_eq!(session.decide(), Some("/songs/second.tja".into()));
+        assert_eq!(session.decide_audio(), Some("/songs/second.ogg".into()));
 
+        session.move_cursor(1);
+        finish_scroll(&mut session, 0.0);
         assert_eq!(session.decide(), Some("/songs/shortened_chart.tja".into()));
         assert_eq!(
             session.decide_audio(),
             Some("/songs/Original Wave.ogg".into())
         );
-
-        session.move_cursor(1);
-        finish_scroll(&mut session, 0.0);
-        assert_eq!(session.decide(), Some("/songs/second.tja".into()));
-        assert_eq!(session.decide_audio(), Some("/songs/second.ogg".into()));
     }
 
     #[test]
@@ -1206,6 +1742,57 @@ mod tests {
     }
 
     #[test]
+    fn retained_menu_foreground_uses_the_song_decision_epoch() {
+        use tja_skin::MenuCharacterCue as Cue;
+        let mut session = SelectSession::new(Path::new("__missing_select_skin__"), vec![entry("first", "first")]);
+        session.begin_difficulty(1000.0);
+        assert_eq!(session.menu_character_cue(1350.0, Some(Cue::Select {elapsed_ms: 0.0})),
+            Cue::Select {elapsed_ms: 350.0});
+        assert_eq!(session.menu_character_cue(1400.0, Some(Cue::Jump {elapsed_ms: 20.0})),
+            Cue::Jump {elapsed_ms: 20.0});
+    }
+
+    #[test]
+    fn preview_cache_reuses_one_selection_and_replaces_changed_chart_or_audio() {
+        let mut session=SelectSession::new(Path::new("__missing_select_skin__"),vec![entry("first","first")]);
+        let first=session.preview_selection_for(0).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first,&session.preview_selection_for(0).unwrap()));
+        session.entries[0].audio=Some("/songs/replaced.ogg".into());
+        let replaced_audio=session.preview_selection_for(0).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first,&replaced_audio));
+        assert_eq!(replaced_audio.audio,"/songs/replaced.ogg");
+        assert_eq!(first.audio,"/songs/first.ogg","an in-flight decoder keeps its immutable selection");
+        session.entries[0].path="/songs/replaced.tja".into();
+        let replaced_chart=session.preview_selection_for(0).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&replaced_audio,&replaced_chart));
+        assert_eq!(replaced_chart.chart,"/songs/replaced.tja");
+        session.entries[0].audio=None;
+        assert!(session.preview_selection_for(0).is_none());
+    }
+
+    #[test]
+    fn song_preview_waits_for_list_scroll_but_not_center_bar_opening() {
+        let mut session = SelectSession::new(
+            Path::new("__missing_select_skin__"),
+            vec![entry("first", "first"),entry("second","second")],
+        );
+
+        assert!(session.preview_ready());
+        assert_eq!(center_open_sample(&mut session, 1_000.0), Some(0));
+        assert!(session.preview_ready(),"opening the centre bar must not add a second preview wait");
+        assert_eq!(center_open_sample(&mut session, 1_520.0), None);
+        assert!(session.preview_ready());
+        session.move_cursor(1);
+        assert!(!session.preview_ready(),"a pending scroll blocks preview immediately");
+        assert!(scroll_sample(&mut session,2_000.0).is_some());
+        assert!(!session.preview_ready());
+        assert!(scroll_sample(&mut session,2_120.0).is_none());
+        assert!(session.preview_ready(),"the completed scroll releases preview independently of ctBarOpen");
+        assert!(center_open_sample(&mut session,2_120.0).is_some());
+        assert!(session.preview_ready());
+    }
+
+    #[test]
     fn decide_starts_and_completes_ctbarflash() {
         let mut session = SelectSession::new(
             Path::new("__missing_select_skin__"),
@@ -1253,6 +1840,7 @@ mod tests {
     fn box_decide_flashes_the_selection_frame_too() {
         let outer = std::path::PathBuf::from("/songs/box");
         let folders = vec![tja_library::BoxRecord {
+            box_character: "0".into(),
             path: outer.clone(),
             title: "Folder".into(),
             genre: "Anime".into(),
@@ -1288,11 +1876,11 @@ mod tests {
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/first.tja", 3, 10, 1_000_000, 999, 0, 0, true, false);
+            .record_result("/songs/first.tja", 3, 10, 1_000_000, 999, 0, 0, 0, true, false, 1_000_000);
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/second.tja", 0, 3, 400_000, 30, 0, 5, true, false);
+            .record_result("/songs/second.tja", 0, 3, 400_000, 30, 0, 5, 0, true, false, 1_000_000);
 
         let mut session = SelectSession::new(
             Path::new("__missing_select_skin__"),
@@ -1303,6 +1891,8 @@ mod tests {
         // SaveFile.cs L362-363: table value = EClearStatus + 1 / rank + 1.
         assert_eq!(session.songs[0].clears, [0, 0, 0, 4, 0], "all perfect");
         assert_eq!(session.songs[0].ranks, [0, 0, 0, 7, 0], "1M rank tier");
+        assert_eq!(session.hud_counts[1].score_rank_counts, [0; 7]);
+        assert_eq!(session.hud_counts[5].score_rank_counts, [0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(
             session.songs[1].clears,
             [2, 0, 0, 0, 0],
@@ -1314,8 +1904,10 @@ mod tests {
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/second.tja", 0, 3, 700_000, 80, 0, 0, true, false);
+            .record_result("/songs/second.tja", 0, 3, 700_000, 80, 0, 0, 0, true, false, 1_000_000);
         session.refresh_hud_counts();
+        assert_eq!(session.hud_counts[0].score_rank_counts, [0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(session.hud_counts[5].score_rank_counts, [0, 0, 0, 0, 0, 0, 1]);
         assert_eq!(
             session.songs[1].clears,
             [4, 0, 0, 0, 0],
@@ -1329,10 +1921,47 @@ mod tests {
     }
 
     #[test]
+    fn indexed_ceiling_repairs_legacy_ranks_before_caching_the_select_board() {
+        let path=std::env::temp_dir().join(format!("select-rank-migrate-{}.dat",std::process::id()));
+        std::fs::write(&path,"medals=42\nsong\t/songs/ceiling.tja\ncourse\t3\t1000000\t6\t3\t8\t99\n").unwrap();
+        let mut chart=entry("ceiling","ceiling");
+        chart.course_index=3;
+        chart.levels=[-1,-1,-1,5,-1];
+        chart.rank_ceilings=[0,0,0,1_000_020,0];
+        let store=std::sync::Arc::new(std::sync::Mutex::new(ScoreStore::load(&path)));
+        let mut select=SelectSession::new(Path::new("__missing_select_skin__"),vec![chart]);
+        select.attach_save(std::sync::Arc::clone(&store));
+        assert_eq!(select.hud_counts[5].score_rank_counts,[0,0,0,0,0,1,0]);
+        assert_eq!(select.songs[0].ranks[3],6,"source table encodes rank + 1");
+        assert_eq!(select.songs[0].clears[3],4);
+        let store=store.lock().unwrap();
+        let best=store.course_bests("/songs/ceiling.tja").unwrap()[3].unwrap();
+        assert_eq!((best.score,best.play_count,best.last_played_ms),(1_000_000,8,99));
+        assert_eq!(store.medals,42);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn profile_high_score_follows_selected_course_and_does_not_borrow_another_record() {
+        let mut chart = entry("ranks", "ranks");
+        chart.levels = [1, 2, 3, 4, 5];
+        let mut session = SelectSession::new(Path::new("__missing_select_skin__"), vec![chart]);
+        let mut store = ScoreStore::default();
+        for (course, score) in [(0, 500_000), (2, 700_000), (3, 900_000), (4, 1_000_000)] {
+            store.record_result("/songs/ranks.tja", course, 5, score, 100, 0, 0, 0, true, false, 1_000_000);
+        }
+        session.attach_save(std::sync::Arc::new(std::sync::Mutex::new(store)));
+        assert_eq!(session.selected_high_score(None), Some((1, 0)), "unplayed Normal must not borrow Easy");
+        for (course, score) in [(0, 500_000), (1, 0), (2, 700_000), (3, 900_000), (4, 1_000_000)] {
+            assert_eq!(session.selected_high_score(Some(course)), Some((course, score)));
+        }
+    }
+
+    #[test]
     fn song_table_state_maps_the_store_records_to_table_values() {
         let mut store = ScoreStore::default();
-        store.record_result("/a.tja", 2, 5, 800_000, 50, 0, 0, true, false);
-        store.record_result("/missing-path.tja", 1, 5, 600_000, 20, 5, 0, true, false);
+        store.record_result("/a.tja", 2, 5, 800_000, 50, 0, 0, 0, true, false, 1_000_000);
+        store.record_result("/missing-path.tja", 1, 5, 600_000, 20, 5, 0, 0, true, false, 1_000_000);
         let (clears, ranks) = song_table_state(&store, "/a.tja");
         assert_eq!(clears, [0, 0, 4, 0, 0], "no-miss clear records all perfect");
         assert_eq!(ranks, [0, 0, 4, 0, 0], "800k is the 4th tier");

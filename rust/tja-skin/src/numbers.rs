@@ -27,8 +27,8 @@ pub(crate) fn draw_number(
     );
 }
 
-/// OpenTaiko's select board numbers place the least-significant digit at the
-/// configured anchor and step left/up for each more-significant digit.
+/// OpenTaiko's board uses `j - digit_count / 2.0` for the least-significant
+/// first digit positions (CStageSongSelect.tBoardNumberDraw).
 pub(crate) fn draw_number_with_offsets(
     texture: &Texture,
     frame: &mut Frame,
@@ -38,11 +38,33 @@ pub(crate) fn draw_number_with_offsets(
     interval: (f32, f32),
     scale: f32,
 ) {
+    let mut digits = [0u8; 20];
+    let count = decimal_digits(value.max(0) as u64, &mut digits) as f32;
+    draw_number_from_right(
+        texture,
+        frame,
+        value,
+        (x + interval.0 * count / 2.0, y + interval.1 * count / 2.0),
+        interval,
+        scale,
+    );
+}
+
+/// CActSelectSongInfo: draw the units digit at the configured origin, then
+/// step left/up by SongSelect_Bpm_Interval for each higher decimal place.
+pub(crate) fn draw_number_from_right(
+    texture: &Texture,
+    frame: &mut Frame,
+    value: i32,
+    position: (f32, f32),
+    interval: (f32, f32),
+    scale: f32,
+) {
     draw_digits(
         texture,
         frame,
         value,
-        (x, y),
+        position,
         (-interval.0, -interval.1),
         scale,
         0xFFFF_FFFF,
@@ -131,19 +153,8 @@ pub(crate) fn draw_outlined_text(
     outline: u32,
     radius: f32,
 ) {
-    for (dx, dy) in [
-        (-radius, -radius),
-        (0.0, -radius),
-        (radius, -radius),
-        (-radius, 0.0),
-        (radius, 0.0),
-        (-radius, radius),
-        (0.0, radius),
-        (radius, radius),
-    ] {
-        font.draw_text_centered(frame, text, center_x + dx, top_y + dy, size, outline);
-    }
-    font.draw_text_centered(frame, text, center_x, top_y, size, fill);
+    let text_left = center_x - font.measure_text(text, size) / 2.0;
+    font.draw_outlined_text(frame, text, text_left, top_y, size, fill, outline, radius);
 }
 
 #[cfg(test)]
@@ -152,17 +163,18 @@ mod tests {
     use tja_render::{Frame, Texture};
 
     #[test]
-    fn board_numbers_anchor_the_ones_digit_and_step_left() {
+    fn board_numbers_follow_open_taiko_count_centering_and_step_left() {
         let pixels = (0..10)
             .map(|digit| 0xFF00_0000 | (digit as u32 + 1))
             .collect();
         let sheet = Texture::from_argb(10, 1, pixels);
-        let mut output = vec![0; 16];
+        let mut output = vec![0; 32];
         {
-            let mut frame = Frame::new(&mut output, 16, 1);
+            let mut frame = Frame::new(&mut output, 32, 1);
             draw_number_with_offsets(&sheet, &mut frame, 21, 10.0, 0.0, (8.0, 0.0), 1.0);
         }
-        assert_eq!(output[10], 0xFF00_0002);
-        assert_eq!(output[2], 0xFF00_0003);
+        assert_eq!(output[10], 0xFF00_0003);
+        assert_eq!(output[18], 0xFF00_0002);
+        assert_eq!(output[2], 0);
     }
 }

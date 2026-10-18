@@ -257,9 +257,25 @@ pub struct DanSong {
     pub score_init: i32,
     pub score_diff: i32,
     pub level: i32,
+    pub difficulty: i32,
+    pub title_show: bool,
     pub exams: Vec<DanExam>,
     pub start_time_ms: f64,
     pub end_time_ms: f64,
+}
+
+/// OpenTaiko Dan-result counters for one `#NEXTSONG` medley segment.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DanSongResult {
+    pub title: String,
+    pub difficulty: i32,
+    pub level: i32,
+    pub score: i64,
+    pub perfect: i64,
+    pub good: i64,
+    pub bad: i64,
+    pub roll_hits: i64,
+    pub max_combo: i64,
 }
 
 /// Live/final counter snapshot fed into Dan-i exam evaluation.
@@ -308,6 +324,7 @@ pub enum DanExamStatus {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DanExamResult {
     pub exam: DanExam,
+    pub song_index: usize,
     pub song_title: String,
     pub value: f64,
     pub status: DanExamStatus,
@@ -543,10 +560,22 @@ pub struct TjaScrollPoint {
     pub branch: i32,
 }
 
+/// Explicit tempo command; independent of the next note/scroll sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TjaTempo {
+    pub time_ms: f64,
+    pub bpm: f64,
+    pub branch: i32,
+    pub segment_index: i32,
+}
+
 /// A branch decision point. cond type: p=accuracy c=perfect% r=rolls s=score b=balloon hits
 #[derive(Clone, Debug, PartialEq)]
 pub struct BranchPoint {
     pub time_ms: f64,
+    /// CTja's 0xDE decision chip, normally the preceding measure line.
+    /// `time_ms` remains the actual start of the branch's note timeline.
+    pub judge_time_ms: f64,
     pub cond_type: String,
     pub threshold_normal: f64,
     pub threshold_expert: f64,
@@ -595,6 +624,7 @@ pub struct TjaCourse {
     pub jpos_scrolls: Vec<JPosScroll>,
     /// Per-character musical clock samples, including common and branch paths.
     pub scroll_points: Vec<TjaScrollPoint>,
+    pub tempo_changes: Vec<TjaTempo>,
     pub bpm: f64,
     /// OpenTaiko .FORCEGAUGE metadata.
     pub gauge_type: GaugeType,
@@ -625,6 +655,8 @@ impl TjaCourse {
     /// Fill the derived scroll-clock views. Call once after constructing the
     /// course (the parser does this; JSON-fixture loading must too).
     pub fn init_derived(&mut self) {
+        // Stable order keeps the last command at an identical timestamp active.
+        self.tempo_changes.sort_by(|a,b| a.time_ms.total_cmp(&b.time_ms));
         for (branch, out) in self.scroll_points_by_branch.iter_mut().enumerate() {
             out.clear();
             out.extend(
@@ -708,13 +740,24 @@ impl TjaCourse {
 }
 
 /// A whole .tja file: metadata + courses.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SongMetadata {
+    pub level_icons: [Option<u8>;5],
+    pub branches: [bool;5],
+    pub explicit: bool,
+    pub movie: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TjaSong {
+    pub metadata: SongMetadata,
     pub title: String,
     pub subtitle: String,
     pub maker: String,
     pub bpm: f64,
     pub wave: Option<String>,
+    /// Optional song-select preview image from the TJA PREIMAGE header.
+    pub preimage: Option<String>,
     pub offset_ms: f64,
     pub demo_start_ms: Option<f64>,
     pub genre: Option<String>,
@@ -727,6 +770,7 @@ pub struct TjaSong {
     /// Initial horizontal scroll multiplier from OpenTaiko's HEADSCROLL header.
     pub head_scroll: f32,
     /// Localized TITLE headers preserved for the active locale.
+    pub scene_presets: Vec<String>,
     pub localized_titles: Vec<(String, String)>,
     /// Localized SUBTITLE headers preserved for the active locale.
     pub localized_subtitles: Vec<(String, String)>,
@@ -741,13 +785,30 @@ pub struct UnsupportedTjaCommand {
 }
 
 impl TjaSong {
+    /// Select-panel base/min/max BPM, truncated like CActSelectSongInfo.
+    /// CSong管理 scans CTja with difficulty 0 (or the first available course)
+    /// and copies that chart's range into every difficulty's metadata.
+    pub fn select_bpms(&self) -> [i32; 3] {
+        let mut min = self.bpm;
+        let mut max = self.bpm;
+        if let Some(course) = self.courses.iter().min_by_key(|course| course.course.index) {
+            for event in &course.tempo_changes {
+                min = min.min(event.bpm);
+                max = max.max(event.bpm);
+            }
+        }
+        [self.bpm, min, max].map(|bpm| bpm.max(0.0) as i32)
+    }
+
     pub fn new(source_path: &str) -> TjaSong {
         TjaSong {
+            metadata: Default::default(),
             title: String::new(),
             subtitle: String::new(),
             maker: String::new(),
             bpm: 120.0,
             wave: None,
+            preimage: None,
             offset_ms: 0.0,
             demo_start_ms: None,
             genre: None,
@@ -756,6 +817,7 @@ impl TjaSong {
             song_volume: 100,
             se_volume: 100,
             head_scroll: 1.0,
+            scene_presets: Vec::new(),
             localized_titles: Vec::new(),
             localized_subtitles: Vec::new(),
             unsupported_commands: Vec::new(),
@@ -767,6 +829,8 @@ impl TjaSong {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayResultTja {
     pub score: i64,
+    /// Per-chart Gen4 ceiling used by gameplay, result badges and saved rank.
+    pub rank_ceiling: i64,
     pub perfect: i64,
     pub good: i64,
     pub bad: i64,
@@ -780,6 +844,7 @@ pub struct PlayResultTja {
     pub branch: i32,
     pub full_combo: bool,
     pub all_perfect: bool,
+    pub dan_song_results: Vec<DanSongResult>,
     pub dan_exam_results: Vec<DanExamResult>,
     /// Segment index whose exam made the run unqualifiable; -1 while alive.
     pub dan_failed_segment: i32,
@@ -792,21 +857,61 @@ pub struct PlayResultTja {
     pub tower_lives_max: i64,
 }
 
-/// OpenTaiko CActImplScoreRank's normal Gen4 thresholds, shared by HUD and results.
+/// First six source thresholds, plus the minimum possible Gen4 ceiling.
 pub const RANK_THRESHOLDS: [i64; 7] = [
     500_000, 600_000, 700_000, 800_000, 900_000, 950_000, 1_000_000,
 ];
 
 pub fn score_rank(score: i64) -> i32 {
-    RANK_THRESHOLDS
+    score_rank_with_ceiling(score, RANK_THRESHOLDS[6])
+}
+
+pub fn score_rank_with_ceiling(score: i64, ceiling: i64) -> i32 {
+    score_rank_thresholds(ceiling)
         .iter()
         .rposition(|threshold| score >= *threshold)
         .map_or(-1, |index| index as i32)
 }
 
+pub fn score_rank_thresholds(ceiling: i64) -> [i64; 7] {
+    let mut thresholds = RANK_THRESHOLDS;
+    thresholds[6] = ceiling.max(RANK_THRESHOLDS[6]);
+    thresholds
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn select_bpms(chart: &str) -> [i32; 3] {
+        crate::parse_with(chart, crate::ParseOptions::new("bpm-panel.tja"))
+            .expect("valid BPM fixture")
+            .select_bpms()
+    }
+
+    #[test]
+    fn select_bpms_truncate_constant_metadata_and_handle_missing_courses() {
+        assert_eq!(TjaSong::new("empty.tja").select_bpms(), [120; 3]);
+        assert_eq!(select_bpms("BPM:199.9\nCOURSE:Oni\n#START\n0,\n#END"), [199; 3]);
+    }
+
+    #[test]
+    fn select_bpms_use_the_first_available_difficulty_not_file_order_or_all_courses() {
+        let chart = "BPM:120.9\nCOURSE:Oni\n#START\n#BPMCHANGE 400\n0,\n#END\n\
+                     COURSE:Easy\n#START\n#BPMCHANGE 90.7\n0,\n#BPMCHANGE 150.9\n#END";
+        assert_eq!(select_bpms(chart), [120, 90, 150]);
+    }
+
+    #[test]
+    fn select_bpms_include_every_branch_and_commands_without_following_notes() {
+        let chart = "BPM:120.9\nCOURSE:Oni\n#START\n#BPMCHANGE 999\n0,\n#END\n\
+                     COURSE:Normal\n#START\n#BRANCHSTART p,50,80\n\
+                     #N\n#BPMCHANGE 60.4\n0,\n\
+                     #E\n#BPMCHANGE 300.8\n0,\n\
+                     #M\n#BPMCHANGE 90.3\n0,\n\
+                     #BRANCHEND\n#BPMCHANGE 400.9\n#END";
+        assert_eq!(select_bpms(chart), [120, 60, 400]);
+    }
 
     #[test]
     fn course_id_parse_matches_kotlin_oracle() {

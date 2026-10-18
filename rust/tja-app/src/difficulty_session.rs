@@ -2,14 +2,19 @@
 
 use crate::select_session::{SharedScoreStore, SharedSelectSession};
 use tja_library::score_store::ScoreStore;
+use tja_skin::play_options::{PlayOptionSkin, PlayOptions};
 use tja_skin::{DifficultyBar, DifficultySkin};
 
 pub struct DifficultySession {
     skin: DifficultySkin,
+    option_skin: PlayOptionSkin,
+    options: PlayOptions,
     title: String,
     subtitle: String,
     bars: Vec<DifficultyBar>,
+    /// OpenTaiko rows: 0 = close, 1 = play options, 2..6 = courses.
     cursor: usize,
+    special_course: Option<i32>,
     show_ura: bool,
     /// Save file backing the Difficulty_Crown/ScoreRank marks; `chart_key` is
     /// the TJA path the store is keyed by.
@@ -24,7 +29,7 @@ pub struct DifficultySession {
 fn table_state(store: &ScoreStore, chart_key: &str) -> ([i32; 5], [i32; 5]) {
     let mut clears = [0i32; 5];
     let mut ranks = [0i32; 5];
-    if let Some(slots) = store.songs.get(chart_key) {
+    if let Some(slots) = store.course_bests(chart_key) {
         for (course, best) in slots.iter().enumerate() {
             if let Some(best) = best {
                 clears[course] = best.clear + 1;
@@ -63,18 +68,25 @@ impl DifficultySession {
         let has_oni = bars.iter().any(|bar| bar.index == 3);
         let has_ura = bars.iter().any(|bar| bar.index == 4);
         let show_ura = has_ura && !has_oni;
-        let cursor = default_cursor(&bars);
+        let cursor = 0;
         let mut skin = DifficultySkin::load(skin_dir).unwrap_or_else(|error| {
             eprintln!("tja-skin difficulty: {error}");
             DifficultySkin::empty()
         });
         skin.set_genre(genre);
+        skin.prewarm_title_glyphs(&title, &subtitle);
+        let option_skin = PlayOptionSkin::load(skin_dir);
+        let mut options = PlayOptions::new(option_skin.legacy());
+        options.load_hit_sounds(skin_dir);
         Self {
             skin,
+            option_skin,
+            options,
             title,
             subtitle,
             bars,
             cursor,
+            special_course: None,
             // OpenTaiko enters the裏 page only when Edit exists without Oni.
             // When both exist, Oni is the initial page and Edit is reached by
             // moving right from Oni.
@@ -90,80 +102,124 @@ impl DifficultySession {
     /// 難易度選択画面 L364-399) from the chart's best records.
     pub fn attach_save(&mut self, store: SharedScoreStore, chart_key: &str) {
         self.chart_key = chart_key.to_string();
+        if let Ok(bytes)=std::fs::read(chart_key) {
+            if let Ok(song)=tja_core::parse_with(&tja_core::decode(&bytes),tja_core::ParseOptions::new(chart_key)) {
+                self.skin.set_metadata(song.metadata);
+            }
+        }
         self.save = Some(store);
     }
 
     pub fn move_cursor(&mut self, delta: i32, now_ms: f64) {
+        self.options.update(now_ms);
+        if self.options.active() {
+            return;
+        }
         if !now_ms.is_finite() || now_ms < tja_skin::difficulty::DIFFICULTY_CARD_ENTRY_COMPLETE_MS {
             return;
         }
-        let mut visible_courses = [0; 5];
-        let visible_len = self.visible_courses(&mut visible_courses);
-        if visible_len == 0 {
-            return;
-        }
-        if delta > 0
-            && !self.show_ura
-            && self.has_course(3)
-            && self.has_course(4)
-            && self.current_course() == Some(3)
-        {
-            self.show_ura = true;
-            self.cursor = self
+        if let Some(current) = self.special_course {
+            let available = self
                 .bars
                 .iter()
-                .position(|bar| bar.index == 4)
-                .unwrap_or(self.cursor);
-            self.skin.play_transition(3, 4, now_ms);
-            self.skin.start_bar_sway(now_ms);
-            return;
-        }
-        if delta < 0 && self.show_ura && self.has_course(3) && self.current_course() == Some(4) {
-            self.show_ura = false;
-            self.cursor = self
-                .bars
+                .filter(|bar| bar.index >= 5)
+                .map(|bar| bar.index)
+                .collect::<Vec<_>>();
+            if available.len() < 2 {
+                return;
+            }
+            let current = available
                 .iter()
-                .position(|bar| bar.index == 3)
-                .unwrap_or(self.cursor);
-            self.skin.play_transition(4, 3, now_ms);
-            self.skin.start_bar_sway(now_ms);
+                .position(|course| *course == current)
+                .unwrap_or(0);
+            let next = (current as i32 + delta).rem_euclid(available.len() as i32) as usize;
+            self.special_course = Some(available[next]);
             return;
         }
-        let from_course = self.bars.get(self.cursor).map(|bar| bar.index);
-        let len = visible_len as i32;
-        let current_visible = visible_courses[..visible_len]
-            .iter()
-            .position(|index| *index == from_course.unwrap_or(-1))
-            .unwrap_or(0);
-        let next_visible = (((current_visible as i32 + delta) % len) + len) % len;
-        self.cursor = self
-            .bars
-            .iter()
-            .position(|bar| bar.index == visible_courses[next_visible as usize])
-            .unwrap_or(self.cursor);
-        if let (Some(from_course), Some(to_course)) =
-            (from_course, self.bars.get(self.cursor).map(|bar| bar.index))
-        {
-            self.skin.play_transition(from_course, to_course, now_ms);
+        let from_course = self.current_course();
+        let previous = self.cursor;
+        if delta > 0 {
+            if self.cursor < 5 {
+                self.cursor += if self.cursor == 4 && self.show_ura {
+                    2
+                } else {
+                    1
+                };
+            } else if self.has_course(3) && self.has_course(4) {
+                self.show_ura = !self.show_ura;
+                self.cursor = if self.show_ura { 6 } else { 5 };
+            }
+        } else if delta < 0 && self.cursor > 0 {
+            self.cursor -= if self.cursor == 6 { 2 } else { 1 };
+        }
+        if previous == self.cursor {
+            return;
+        }
+        if let (Some(from), Some(to)) = (from_course, self.current_course()) {
+            self.skin.play_transition(from, to, now_ms);
         }
         self.skin.start_bar_sway(now_ms);
     }
 
+    /// Action ids stay separate from TJA course ids across JNI.
+    pub fn selection(&self) -> i32 {
+        self.special_course.unwrap_or(match self.cursor {
+            0 => -2,
+            1 => -3,
+            row => row as i32 - 2,
+        })
+    }
+
     pub fn decide(&self) -> Option<i32> {
-        self.bars.get(self.cursor).map(|bar| bar.index)
+        let item = self.selection();
+        (item < 0 || self.course_level(item) >= 0).then_some(item)
     }
 
     pub fn begin_decision(&mut self, now_ms: f64) -> Option<i32> {
+        self.options.update(now_ms);
+        if self.options.active() {
+            return None;
+        }
         if !now_ms.is_finite() || now_ms < tja_skin::difficulty::DIFFICULTY_CARD_ENTRY_COMPLETE_MS {
             return None;
         }
-        let course = self.decide()?;
-        self.skin.begin_menu_decision(now_ms);
-        Some(course)
+        let item = self.decide()?;
+        if item >= 0 {
+            self.skin.begin_menu_decision(now_ms);
+        }
+        Some(item)
     }
 
     pub fn set_menu_loop_offset(&mut self, elapsed_ms: f64) {
         self.skin.set_menu_loop_offset(elapsed_ms);
+    }
+
+    pub fn restore_play_options(&mut self, encoded: &str) -> bool {
+        if self.options.active() {
+            return false;
+        }
+        self.options.restore(encoded)
+    }
+
+    pub fn play_options_input(&mut self, command: i32, now_ms: f64) -> bool {
+        if command == 6 {
+            if now_ms < tja_skin::difficulty::DIFFICULTY_CARD_ENTRY_COMPLETE_MS {
+                return false;
+            }
+            self.options.update(now_ms);
+            self.options.open(now_ms)
+        } else {
+            self.options.input(command, now_ms)
+        }
+    }
+
+    pub fn play_options_state(&mut self, now_ms: f64) -> String {
+        self.options.update(now_ms);
+        format!(
+            "{};{}",
+            i32::from(self.options.active()),
+            self.options.encode()
+        )
     }
 
     pub fn resolution(&self) -> (usize, usize) {
@@ -203,22 +259,24 @@ impl DifficultySession {
     }
 
     pub fn select_course(&mut self, course_index: i32, now_ms: f64) {
-        if course_index == 4 && self.has_course(4) {
+        if !self.has_course(course_index) {
+            return;
+        }
+        let previous = self.current_course();
+        self.special_course = (course_index >= 5).then_some(course_index);
+        if course_index >= 5 {
+            return;
+        }
+        if course_index == 4 {
             self.show_ura = true;
         } else if course_index == 3 {
             self.show_ura = false;
         }
-        let Some(next) = cursor_for_course(&self.bars, course_index) else {
-            return;
-        };
-        if let (Some(from), Some(to)) = (
-            self.bars.get(self.cursor).map(|bar| bar.index),
-            self.bars.get(next).map(|bar| bar.index),
-        ) {
-            self.skin.play_transition(from, to, now_ms);
+        if let Some(from) = previous {
+            self.skin.play_transition(from, course_index, now_ms);
         }
         self.skin.start_bar_sway(now_ms);
-        self.cursor = next;
+        self.cursor = course_index as usize + 2;
     }
 
     pub fn render(
@@ -232,6 +290,14 @@ impl DifficultySession {
             (width as f32 / self.skin.resolution.0).min(height as f32 / self.skin.resolution.1);
         let mut frame = tja_render::Frame::new(pixels, width, height);
         frame.fill(0xFF10_1010);
+        self.options.update(transition_elapsed_ms);
+        if let Some(course) = self.special_course {
+            self.skin
+                .draw_special_course(&mut frame, gs, &self.title, &self.subtitle, course);
+            self.option_skin
+                .draw(&mut frame, gs, &self.options, transition_elapsed_ms);
+            return;
+        }
         // CActSelect難易度選択画面 L336-360 walks every cell of the current
         // page and gray-tints the ones without a chart.
         let mut page = [DifficultyBar {
@@ -241,10 +307,21 @@ impl DifficultySession {
             rank: 0,
         }; 5];
         let page_len = self.visible_page(&mut page);
-        let cursor = page[..page_len]
-            .iter()
-            .position(|bar| bar.index == self.current_course().unwrap_or(-1))
-            .unwrap_or(0);
+        let mut items = [DifficultyBar {
+            index: -2,
+            level: -1,
+            clear: 0,
+            rank: 0,
+        }; 7];
+        items[1].index = -1;
+        items[2..2 + page_len].copy_from_slice(&page[..page_len]);
+        let cursor = match self.cursor {
+            0 | 1 => self.cursor,
+            _ => page[..page_len]
+                .iter()
+                .position(|bar| Some(bar.index) == self.current_course())
+                .map_or(0, |index| index + 2),
+        };
         if let Some((select, epoch_ms)) = &self.select_stage {
             let mut select = select.lock().unwrap_or_else(|e| e.into_inner());
             let cue = self.skin.menu_character_cue(transition_elapsed_ms);
@@ -264,7 +341,7 @@ impl DifficultySession {
                 gs,
                 &self.title,
                 &self.subtitle,
-                &page[..page_len],
+                &items[..2 + page_len],
                 cursor,
                 transition_elapsed_ms,
             );
@@ -275,11 +352,13 @@ impl DifficultySession {
                 gs,
                 &self.title,
                 &self.subtitle,
-                &page[..page_len],
+                &items[..2 + page_len],
                 cursor,
                 transition_elapsed_ms,
             );
         }
+        self.option_skin
+            .draw(&mut frame, gs, &self.options, transition_elapsed_ms);
     }
 
     fn has_course(&self, index: i32) -> bool {
@@ -287,7 +366,8 @@ impl DifficultySession {
     }
 
     fn current_course(&self) -> Option<i32> {
-        self.bars.get(self.cursor).map(|bar| bar.index)
+        let item = self.selection();
+        (item >= 0).then_some(item)
     }
 
     fn visible_course(&self, index: i32) -> bool {
@@ -296,17 +376,6 @@ impl DifficultySession {
             3 => !self.show_ura,
             index => (0..=2).contains(&index),
         }
-    }
-
-    fn visible_courses(&self, out: &mut [i32; 5]) -> usize {
-        let mut len = 0;
-        for bar in &self.bars {
-            if self.visible_course(bar.index) {
-                out[len] = bar.index;
-                len += 1;
-            }
-        }
-        len
     }
 
     /// Every cell of the current Oni/Ura page, with `level = -1` for courses
@@ -336,22 +405,41 @@ impl DifficultySession {
     }
 }
 
-fn default_cursor(bars: &[DifficultyBar]) -> usize {
-    bars.iter()
-        .position(|bar| bar.index == 0)
-        .or_else(|| bars.iter().position(|bar| bar.index == 1))
-        .or_else(|| (!bars.is_empty()).then_some(0))
-        .unwrap_or(0)
-}
-
-fn cursor_for_course(bars: &[DifficultyBar], course_index: i32) -> Option<usize> {
-    bars.iter().position(|bar| bar.index == course_index)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{cursor_for_course, default_cursor, DifficultyBar, DifficultySession};
+    use super::{DifficultyBar, DifficultySession};
     use std::path::Path;
+
+    #[test]
+    fn play_options_own_input_until_source_close_counter_finishes() {
+        let mut session = DifficultySession::new_with_genre(
+            Path::new("__missing_skin__"),
+            String::new(),
+            String::new(),
+            "3\t7",
+            "",
+        );
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), -3);
+        assert!(session.play_options_input(6, 2100.0));
+        session.move_cursor(1, 2400.0);
+        assert_eq!(session.selection(), -3);
+        assert_eq!(session.begin_decision(2400.0), None);
+        for _ in 0..8 {
+            assert!(session.play_options_input(4, 2400.0));
+        }
+        assert!(session.play_options_input(1, 2401.0));
+        assert_eq!(
+            session.play_options_state(2401.0),
+            "1;1,0,0,0,2,0,0,0,1,5,0,0,1"
+        );
+        assert!(session.play_options_input(5, 2402.0));
+        assert!(session.play_options_state(2701.0).starts_with("1;"));
+        assert!(session.play_options_state(2702.0).starts_with("0;"));
+        assert_eq!(session.begin_decision(2703.0), Some(-3));
+        assert!(session.play_options_input(6, 2800.0));
+        assert_eq!(session.options.values[8], 1);
+    }
 
     #[test]
     fn retained_select_stage_rejects_invalid_epochs_and_keeps_the_valid_link() {
@@ -387,11 +475,29 @@ mod tests {
         );
         for now_ms in [0.0, 1255.0, 1510.0, 1934.999, f64::NAN] {
             session.move_cursor(1, now_ms);
-            assert_eq!(session.decide(), Some(0));
+            assert_eq!(session.decide(), Some(-2));
             assert_eq!(session.begin_decision(now_ms), None);
         }
         session.move_cursor(1, 1935.0);
-        assert_eq!(session.begin_decision(1935.0), Some(1));
+        assert_eq!(session.begin_decision(1935.0), Some(-3));
+    }
+
+    #[test]
+    fn dan_and_tower_courses_use_a_nonblank_dedicated_stage_and_keep_course_selection() {
+        let mut session = DifficultySession::new_with_genre(
+            Path::new("__missing_select_skin__"),
+            "Course stage".into(),
+            "Special course".into(),
+            "1\t3\n5\t10\n6\t8",
+            "",
+        );
+        for course in [5, 6] {
+            session.select_course(course, 0.0);
+            assert_eq!(session.decide(), Some(course));
+            let mut pixels = vec![0; 128 * 72];
+            session.render(&mut pixels, 128, 72, 2_000.0);
+            assert!(pixels.iter().any(|pixel| *pixel != 0));
+        }
     }
 
     #[test]
@@ -401,6 +507,7 @@ mod tests {
         let select = std::sync::Arc::new(std::sync::Mutex::new(crate::SelectSession::new(
             &root,
             vec![crate::select_session::SelectEntry {
+            metadata: Default::default(),
                 title: "Live Select Stage".into(),
                 genre: "Namco Original".into(),
                 level: 3,
@@ -408,10 +515,13 @@ mod tests {
                 course: "NORMAL".into(),
                 path: "/songs/live.tja".into(),
                 audio: None,
+                preimage: None,
                 subtitle: String::new(),
                 levels: [-1, 3, -1, -1, -1],
-                bpm: 120,
+                bpms: [120; 3],
+            rank_ceilings: [0; 5],
                 maker: String::new(),
+                dan_songs: Vec::new(),
             }],
         )));
         let mut before = vec![0; 1280 * 720];
@@ -456,77 +566,61 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_open_taiko_easy_course_or_first_available_course() {
-        assert_eq!(default_cursor(&[]), 0);
-        assert_eq!(
-            default_cursor(&[
-                DifficultyBar {
-                    index: 0,
-                    level: 3,
-                    clear: 0,
-                    rank: 0
-                },
-                DifficultyBar {
-                    index: 1,
-                    level: 5,
-                    clear: 0,
-                    rank: 0
-                },
-                DifficultyBar {
-                    index: 3,
-                    level: 10,
-                    clear: 0,
-                    rank: 0,
-                },
-            ]),
-            0
+    fn source_rows_include_close_options_and_unavailable_courses_without_wrapping() {
+        let mut session = DifficultySession::new_with_genre(
+            Path::new("__missing_select_skin__"),
+            String::new(),
+            String::new(),
+            "1\t5\n3\t10\n4\t9",
+            "",
         );
-        assert_eq!(
-            default_cursor(&[
-                DifficultyBar {
-                    index: 3,
-                    level: 10,
-                    clear: 0,
-                    rank: 0,
-                },
-                DifficultyBar {
-                    index: 1,
-                    level: 5,
-                    clear: 0,
-                    rank: 0
-                },
-            ]),
-            1
-        );
-        assert_eq!(
-            default_cursor(&[DifficultyBar {
-                index: 3,
-                level: 10,
-                clear: 0,
-                rank: 0,
-            }]),
-            0
-        );
+        assert_eq!(session.begin_decision(2000.0), Some(-2));
+        session.move_cursor(-1, 2000.0);
+        assert_eq!(session.selection(), -2, "close clamps at the left edge");
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.begin_decision(2000.0), Some(-3));
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), 0, "missing Easy remains navigable");
+        assert_eq!(session.begin_decision(2000.0), None);
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.begin_decision(2000.0), Some(1));
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), 2);
+        assert_eq!(session.begin_decision(2000.0), None);
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), 3);
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), 4);
+        session.move_cursor(1, 2000.0);
+        assert_eq!(session.selection(), 3, "right toggles Ura back to Oni");
+        session.move_cursor(1, 2000.0);
+        session.move_cursor(-1, 2000.0);
+        assert_eq!(session.selection(), 2, "left from Ura selects Hard");
+        session.move_cursor(-1, 2000.0);
+        session.move_cursor(-1, 2000.0);
+        session.move_cursor(-1, 2000.0);
+        assert_eq!(session.begin_decision(2000.0), Some(-3));
+        session.move_cursor(-1, 2000.0);
+        assert_eq!(session.begin_decision(2000.0), Some(-2));
     }
 
     #[test]
-    fn selects_requested_course_without_reordering_bars() {
-        let bars = [
-            DifficultyBar {
-                index: 0,
-                level: 3,
-                clear: 0,
-                rank: 0,
-            },
-            DifficultyBar {
-                index: 3,
-                level: 9,
-                clear: 0,
-                rank: 0,
-            },
-        ];
-        assert_eq!(cursor_for_course(&bars, 3), Some(1));
-        assert_eq!(cursor_for_course(&bars, 1), None);
+    fn source_rows_stop_at_oni_without_ura_and_enter_ura_only_pages() {
+        for (entries, last_course) in [("3\t10", 3), ("4\t9", 4)] {
+            let mut session = DifficultySession::new_with_genre(
+                Path::new("__missing_select_skin__"),
+                String::new(),
+                String::new(),
+                entries,
+                "",
+            );
+            for _ in 0..8 {
+                session.move_cursor(1, 2000.0);
+            }
+            assert_eq!(session.selection(), last_course);
+            session.move_cursor(-1, 2000.0);
+            assert_eq!(session.selection(), 2);
+        }
     }
 
     #[test]
@@ -619,7 +713,8 @@ mod tests {
             .iter()
             .position(|bar| bar.index == session.decide().unwrap_or(-1))
             .unwrap_or(0);
-        assert_eq!(cursor, 0, "the cursor resolves over the gray page");
+        assert_eq!(cursor, 0, "course-page fallback is Easy");
+        assert_eq!(session.selection(), -2, "actual initial selection is Close");
     }
 
     #[test]
@@ -710,12 +805,12 @@ mod tests {
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/mada.tja", 3, 10, 1_000_000, 999, 0, 0, true, false);
+            .record_result("/songs/mada.tja", 3, 10, 1_000_000, 999, 0, 0, 0, true, false, 1_000_000);
         // Normal cleared with misses at 800k: table clear 2, rank 4.
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/mada.tja", 1, 5, 800_000, 50, 0, 5, true, false);
+            .record_result("/songs/mada.tja", 1, 5, 800_000, 50, 0, 5, 0, true, false, 1_000_000);
 
         let mut session = DifficultySession::new_with_genre(
             Path::new("__missing_select_skin__"),

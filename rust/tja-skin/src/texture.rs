@@ -3,10 +3,39 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::RwLock;
 
 use tja_render::{Texture, TextureStorage};
 
 static FILE_TEXTURES: OnceLock<Mutex<HashMap<PathBuf, Weak<TextureStorage>>>> = OnceLock::new();
+static ASSET_LOCALE: OnceLock<RwLock<String>> = OnceLock::new();
+
+pub fn set_asset_locale(locale: &str) {
+    let language=locale.split(['-','_']).next().unwrap_or("ja").to_ascii_lowercase();
+    if !language.is_empty() && language.chars().all(|c|c.is_ascii_alphabetic()) {
+        *ASSET_LOCALE.get_or_init(||RwLock::new("ja".into())).write().unwrap_or_else(|e|e.into_inner())=language;
+    }
+}
+
+pub fn asset_locale() -> String {
+    ASSET_LOCALE.get_or_init(||RwLock::new("ja".into())).read().unwrap_or_else(|e|e.into_inner()).clone()
+}
+
+/// HLocalizedPath.GetAvailableLocalizedPath, shared by pixels and Android uploads.
+pub fn localized_path(path: &Path) -> PathBuf {
+    let language=ASSET_LOCALE.get_or_init(||RwLock::new("ja".into())).read().unwrap_or_else(|e|e.into_inner());
+    let (Some(stem),Some(ext))=(path.file_stem(),path.extension()) else {return path.into()};
+    let candidate=path.with_file_name(format!("{}_{}.{}",stem.to_string_lossy(),language,ext.to_string_lossy()));
+    if candidate.is_file() {candidate} else {path.into()}
+}
+
+/// CTexture's integer-byte opacity, normalized for the CPU/GPU draw APIs.
+pub(crate) fn normalize_opacity(value: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    (value.trunc() / 255.0).clamp(0.0, 1.0)
+}
 
 #[derive(Debug)]
 pub struct LoadError(pub String);
@@ -19,7 +48,19 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+/// Read PNG geometry without allocating or decompressing its pixel buffer.
+pub(crate) fn dimensions(path: &Path) -> Result<(usize, usize), LoadError> {
+    let resolved=localized_path(path); let path=resolved.as_path();
+    let file = std::fs::File::open(path)
+        .map_err(|error| LoadError(format!("{}: {error}", path.display())))?;
+    let reader = png::Decoder::new(std::io::BufReader::new(file))
+        .read_info()
+        .map_err(|error| LoadError(format!("{}: {error}", path.display())))?;
+    Ok((reader.info().width as usize, reader.info().height as usize))
+}
+
 pub fn from_file(path: &Path) -> Result<Texture, LoadError> {
+    let resolved=localized_path(path); let path=resolved.as_path();
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let cache = FILE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(storage) = cache

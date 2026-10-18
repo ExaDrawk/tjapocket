@@ -1,0 +1,724 @@
+use super::{
+    config::SkinFormat, load_numbered_frames, parse_f32_list, parse_f32_single,
+    static_gameplay_sprite, GameplaySpriteDraw, GameplaySpriteTexture, SkinConfig,
+};
+use std::path::Path;
+use tja_core::NoteType;
+use tja_render::{BalloonActorDraw, BlendMode, RollHudDraw, Texture};
+
+pub(crate) struct RollSkin {
+    // TextureLoader reads these, but the reference has no 1P draw caller.
+    _combo: Option<Texture>,
+    _combo_number: Option<Texture>,
+    pub fireworks: Option<Texture>,
+    pub fireworks_cell: (usize, usize, usize),
+    pub fireworks_blend: BlendMode,
+    pub fireworks_timer: f32,
+    pub fireworks_timing: usize,
+    pub rainbow: Option<Texture>,
+    roll_characters: Vec<Texture>,
+    particles: Vec<(usize, f64, f32, f32, f32, f32)>,
+    rng: u64,
+    particle_x: Vec<f32>,
+    particle_y: Vec<f32>,
+    particle_vx: Vec<f32>,
+    particle_vy: Vec<f32>,
+    rainbow_pos: (f32, f32),
+    rainbow_timer: f32,
+    pub frame: Option<Texture>,
+    pub balloon: Option<Texture>,
+    pub number: Option<Texture>,
+    pub fuse_frame: Option<Texture>,
+    pub fuse_number: Option<Texture>,
+    pub kusudama_number: Option<Texture>,
+    pub breaking: Vec<Option<Texture>>,
+    pub actor: [Vec<Texture>; 3],
+    pub kusudama_actor: [Vec<Texture>; 4],
+    kusudama_actor_pos: (f32, f32),
+    roll_pos: (f32, f32),
+    roll_number: (f32, f32),
+    balloon_pos: (f32, f32),
+    balloon_frame: (f32, f32),
+    balloon_number: (f32, f32),
+    kusudama_number_pos: (f32, f32),
+    number_interval: (f32, f32),
+    number_centered: bool,
+    roll_scale: f32,
+    balloon_scale: f32,
+    actor_pos: (f32, f32),
+    actor_resolution: (f32, f32),
+    actor_timer: f32,
+    actor_current: bool,
+    actor_delay: f32,
+    actor_bounds: Option<(u32,u32,u32,u32)>,
+}
+impl RollSkin {
+    pub fn load(dir: &Path, config: &SkinConfig) -> Self {
+        let texture = |name: &str| {
+            super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon").join(name)).ok()
+        };
+        let pos = |prefix: &str, x: f32, y: f32| {
+            (
+                config.int2(&format!("{prefix}_X"), x as i32) as f32,
+                config.int2(&format!("{prefix}_Y"), y as i32) as f32,
+            )
+        };
+        let root = config.character_directory(dir);
+        let cfg = config.character_values(dir);
+        let first = |key: &str, default: f32| {
+            parse_f32_list(cfg.get(key).map(String::as_str), &[default])
+                .first()
+                .copied()
+                .unwrap_or(default)
+        };
+        Self {
+            _combo: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Combo_1P.png")).ok(),
+            _combo_number: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Number_Combo.png")).ok(),
+            fireworks: super::texture::from_file(
+                &dir.join("Graphics/5_Game/10_Effects/Hit/FireWorks.png"),
+            )
+            .ok(),
+            fireworks_cell: {
+                let v = parse_f32_list(config.get("Game_Effect_FireWorks"), &[180.0, 180.0, 30.0]);
+                (
+                    v.first().copied().unwrap_or(180.0) as usize,
+                    v.get(1).copied().unwrap_or(180.0) as usize,
+                    v.get(2).copied().unwrap_or(30.0) as usize,
+                )
+            },
+            fireworks_blend: super::configured_blend_mode(
+                config.get("Game_Effect_FireWorks_AddBlend"),
+            ),
+            fireworks_timer: config.int2("Game_Effect_FireWorks_Timer", 5).max(1) as f32,
+            fireworks_timing: config.int2("Game_Effect_FireWorks_Timing", 8).max(1) as usize,
+            rainbow: super::texture::from_file(&dir.join("Graphics/5_Game/10_Effects/Rainbow.png"))
+                .ok(),
+            roll_characters: load_numbered_frames(&dir.join("Graphics/5_Game/10_Effects/Roll")),
+            particles: Vec::with_capacity(128),
+            rng: 0x7F4A7C15D9E3779B,
+            particle_x: parse_f32_list(
+                config.get("Game_Effect_Roll_StartPoint_X"),
+                &[
+                    56.0, -10.0, 200.0, 345.0, 100.0, 451.0, 600.0, 260.0, -30.0, 534.0, 156.0,
+                    363.0,
+                ],
+            ),
+            particle_y: parse_f32_list(config.get("Game_Effect_Roll_StartPoint_Y"), &[720.0]),
+            particle_vx: parse_f32_list(config.get("Game_Effect_Roll_Speed_X"), &[0.6]),
+            particle_vy: parse_f32_list(config.get("Game_Effect_Roll_Speed_Y"), &[-0.6]),
+            rainbow_pos: pos("Game_Effect_Rainbow", 360.0, -100.0),
+            rainbow_timer: config.int2("Game_Effect_Rainbow_Timer", 8).max(1) as f32,
+            frame: texture("Roll.png"),
+            balloon: texture("Balloon.png"),
+            number: texture("Number_Roll.png"),
+            fuse_frame: texture("Fuseroll/Fuse.png"),
+            fuse_number: texture("Fuseroll/Number_Fuse.png"),
+            kusudama_number: texture("Kusudama/Kusudama_Number.png"),
+            breaking: (0..6)
+                .map(|i| texture(&format!("Breaking_{i}.png")))
+                .collect(),
+            actor: ["Balloon_Breaking", "Balloon_Broke", "Balloon_Miss"]
+                .map(|name| load_numbered_frames(&root.join(name))),
+            kusudama_actor: ["Kusudama_Breaking", "Kusudama_Broke", "Kusudama_Miss", "Kusudama_Idle"]
+                .map(|name| load_numbered_frames(&root.join(name))),
+            kusudama_actor_pos: (first("Game_Chara_Kusudama_X", 290.0), first("Game_Chara_Kusudama_Y", 420.0)),
+            roll_pos: pos("Game_Balloon_Roll_Frame", 218.0, -3.0),
+            roll_number: pos("Game_Balloon_Roll_Number", 313.0, 122.0),
+            number_centered: config.get("Game_Balloon_Number_Centered") == Some("1"),
+            balloon_pos: pos("Game_Balloon_Balloon", 382.0, 115.0),
+            balloon_frame: pos("Game_Balloon_Balloon_Frame", 382.0, 80.0),
+            balloon_number: pos("Game_Balloon_Balloon_Number", 423.0, 187.0),
+            kusudama_number_pos: pos("Game_Kusudama_Number", 960.0, 530.0),
+            number_interval: {
+                let (x, y) = config.size2("Game_Balloon_Number_Interval", (55, 0));
+                (x as f32, y as f32)
+            },
+            roll_scale: parse_f32_single(config.get("Game_Balloon_Roll_Number_Scale"), 1.0),
+            balloon_scale: parse_f32_single(config.get("Game_Balloon_Balloon_Number_Scale"), 0.879),
+            actor_pos: (
+                first("Game_Chara_Balloon_X", 0.0),
+                first("Game_Chara_Balloon_Y", 0.0),
+            ),
+            actor_resolution: {
+                let r = parse_f32_list(
+                    cfg.get("Chara_Resolution").map(String::as_str),
+                    &[1280.0, 720.0],
+                );
+                (
+                    r.first().copied().unwrap_or(1280.0).max(1.0),
+                    r.get(1).copied().unwrap_or(720.0).max(1.0),
+                )
+            },
+            actor_timer: first("Game_Chara_Balloon_Timer", 16.0).max(1.0),
+            actor_current: config.character_format(dir) == SkinFormat::Current,
+            actor_delay: first("Game_Chara_Balloon_Delay", 500.0).max(0.0),
+            actor_bounds: config.get("Game_Chara_Bounds").map(|_|config.rect4("Game_Chara_Bounds",(0,0,0,0)))
+                .filter(|r|r.2>0 && r.3>0),
+        }
+    }
+    pub fn start_particle(&mut self, now: f64) {
+        if self.roll_characters.is_empty() || self.particles.len() >= 128 {
+            return;
+        }
+        let mut next = |len: usize| {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            self.rng as usize % len.max(1)
+        };
+        let (x, y, vx, vy) = (
+            self.particle_x
+                .get(next(self.particle_x.len()))
+                .copied()
+                .unwrap_or(0.0),
+            self.particle_y
+                .get(next(self.particle_y.len()))
+                .copied()
+                .unwrap_or(720.0),
+            self.particle_vx
+                .get(next(self.particle_vx.len()))
+                .copied()
+                .unwrap_or(0.6),
+            self.particle_vy
+                .get(next(self.particle_vy.len()))
+                .copied()
+                .unwrap_or(-0.6),
+        );
+        self.particles
+            .push((next(self.roll_characters.len()), now, x, y, vx, vy));
+    }
+    pub fn draw_particles(
+        &mut self,
+        frame: &mut tja_render::Frame,
+        now: f64,
+        resolution: (f32, f32),
+        gs: f32,
+    ) {
+        self.particles.retain(|&(index, start, x, y, vx, vy)| {
+            let age = (now - start).max(0.0) as f32;
+            let tex = &self.roll_characters[index];
+            let (x, y) = (x + vx * age, y + vy * age);
+            if age >= 5000.0
+                || x < -(tex.width as f32)
+                || x > resolution.0
+                || y < -(tex.height as f32)
+                || y > resolution.1
+            {
+                return false;
+            }
+            tex.blit(
+                frame,
+                0,
+                0,
+                tex.width,
+                tex.height,
+                x * gs,
+                y * gs,
+                tex.width as f32 * gs,
+                tex.height as f32 * gs,
+            );
+            true
+        });
+    }
+    pub fn rainbow_sprite(&self, elapsed: f32, gs: f32) -> Option<GameplaySpriteDraw> {
+        let tex = self.rainbow.as_ref()?;
+        let counter = (elapsed / self.rainbow_timer) as usize;
+        if elapsed < 0.0 || counter >= 164 {
+            return None;
+        }
+        let crop = if counter < 82 {
+            counter * tex.width / 85
+        } else {
+            (counter - 82) * tex.width / 85
+        };
+        let (sx, w) = if counter < 82 {
+            (0, crop)
+        } else {
+            (crop, tex.width.saturating_sub(crop))
+        };
+        (w > 0).then(|| {
+            static_gameplay_sprite(
+                GameplaySpriteTexture::BalloonRainbow,
+                (sx, 0, w, tex.height),
+                (
+                    (self.rainbow_pos.0 + sx as f32) * gs,
+                    self.rainbow_pos.1 * gs,
+                    w as f32 * gs,
+                    tex.height as f32 * gs,
+                ),
+                1.0,
+            )
+        })
+    }
+    pub fn actor_active(&self, actor: BalloonActorDraw) -> bool {
+        if actor.kind == NoteType::Kusudama {
+            return match actor.phase {
+                1 => actor.elapsed_ms < 1000.0,
+                2 => actor.elapsed_ms < 500.0,
+                _ => true,
+            };
+        }
+        let frames = &self.actor[actor.phase.min(2)];
+        !frames.is_empty()
+            && (actor.phase == 0
+                || actor.elapsed_ms
+                    < self.actor_duration(frames.len()).max(self.actor_delay))
+    }
+    fn actor_duration(&self, frames: usize) -> f32 {
+        if self.actor_current { 200.0 } else { frames.saturating_sub(1) as f32 * self.actor_timer }
+    }
+    pub fn visit_actor(
+        &self,
+        actor: BalloonActorDraw,
+        resolution: (f32, f32),
+        gs: f32,
+        visit: &mut impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        if actor.kind == NoteType::Kusudama {
+            return self.visit_kusudama_actor(actor, resolution, gs, visit);
+        }
+        let phase = actor.phase.min(2);
+        let frames = &self.actor[phase];
+        if frames.is_empty() || !self.actor_active(actor) {
+            return true;
+        }
+        // Current OpenTaiko's updateBalloon advances the whole animation in
+        // 0.2 seconds. The legacy timer is milliseconds per image instead.
+        let interval = if self.actor_current { 200.0 / frames.len() as f32 } else { self.actor_timer };
+        let index = (actor.elapsed_ms / interval) as usize;
+        let index = index.min(frames.len() - 1);
+        let tex = &frames[index];
+        let ratio_x = resolution.0 / self.actor_resolution.0;
+        let ratio_y = resolution.1 / self.actor_resolution.1;
+        let (x,y,w,h) = if let Some(bounds) = self.actor_bounds {
+            super::fitted_actor_rect(tex,bounds,gs)
+        } else {
+            (self.actor_pos.0*ratio_x*gs,self.actor_pos.1*ratio_y*gs,
+                tex.width as f32*ratio_y*gs,tex.height as f32*ratio_y*gs)
+        };
+        let mut command = static_gameplay_sprite(
+            GameplaySpriteTexture::BalloonChara,
+            (0, 0, tex.width, tex.height),
+            (
+                x + actor.position_offset.0,
+                y + actor.position_offset.1,
+                w,
+                h,
+            ),
+            1.0,
+        );
+        command.dynamic_texture_index = Some((phase * 128 + index) as u16);
+        visit(command)
+    }
+    fn visit_kusudama_actor(
+        &self,
+        actor: BalloonActorDraw,
+        resolution: (f32, f32),
+        gs: f32,
+        visit: &mut impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        let phase = actor.phase.min(3);
+        let frames = &self.kusudama_actor[phase];
+        if frames.is_empty() || !self.actor_active(actor) {
+            return true;
+        }
+        let duration = [200.0, 1000.0, 500.0, 400.0][phase];
+        let progress = if phase == 3 { actor.elapsed_ms.rem_euclid(duration) / duration }
+            else { (actor.elapsed_ms / duration).clamp(0.0, 1.0) };
+        let speed = if phase == 2 { 2.0 } else { 1.0 };
+        let index = ((progress * speed * frames.len() as f32) as usize).min(frames.len() - 1);
+        let tex = &frames[index];
+        let rx = resolution.0 / self.actor_resolution.0;
+        let ry = resolution.1 / self.actor_resolution.1;
+        let pi = std::f32::consts::PI;
+        let (x, y) = match phase {
+            1 => (
+                self.kusudama_actor_pos.0 * rx - (1.0 - (progress * pi).cos()) * resolution.0 / 2.0 * rx,
+                self.kusudama_actor_pos.1 * ry - (progress * pi / 2.0).sin() * resolution.1 / 2.0 * ry,
+            ),
+            2 => (self.kusudama_actor_pos.0 * rx, self.kusudama_actor_pos.1 * ry + (progress - 0.5).max(0.0) * resolution.1 * 2.0 * ry),
+            _ => {
+                let counter = (actor.entry_elapsed_ms / 0.4).floor().clamp(0.0, 1000.0);
+                (
+                    self.kusudama_actor_pos.0 * rx - (1.0 - (counter / 2000.0 * pi).sin()) * resolution.0 / 2.0 * rx,
+                    self.kusudama_actor_pos.1 * ry - (counter / 1000.0 * pi / 2.0).cos() * resolution.1 / 2.0 * ry,
+                )
+            }
+        };
+        let texture = [GameplaySpriteTexture::KusudamaCharaBreaking, GameplaySpriteTexture::KusudamaCharaBroke,
+            GameplaySpriteTexture::KusudamaCharaMiss, GameplaySpriteTexture::KusudamaCharaIdle][phase];
+        let mut command = static_gameplay_sprite(texture,
+            (0, 0, tex.width, tex.height), (x * gs, y * gs, tex.width as f32 * ry * gs, tex.height as f32 * ry * gs), 1.0);
+        command.dynamic_texture_index = Some(index as u16);
+        visit(command)
+    }
+    pub fn visit_hud(
+        &self,
+        hud: RollHudDraw,
+        gs: f32,
+        visit: &mut impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        let mut number_opacity = 1.0;
+        let balloon = hud.kind.is_balloon();
+        let kusudama = hud.kind == NoteType::Kusudama;
+        let (number_texture, number_slot) = match hud.kind {
+            NoteType::FuseRoll => (self.fuse_number.as_ref(), GameplaySpriteTexture::FuseBalloonNumber),
+            NoteType::Kusudama => (self.kusudama_number.as_ref(), GameplaySpriteTexture::KusudamaNumber),
+            _ => (self.number.as_ref(), GameplaySpriteTexture::RollNumber),
+        };
+        let (number, pos, number_scale) = if balloon {
+            let remaining = (hud.total as i64 - hud.hits).max(0);
+            if remaining == 0 {
+                return true;
+            }
+            let thresholds = if hud.total < 5 {
+                [4, 3, 2, 1, 0]
+            } else {
+                let fifth = hud.total / 5;
+                [fifth * 4, fifth * 3, fifth * 2, fifth, 0]
+            };
+            let phase = thresholds
+                .iter()
+                .position(|limit| (*limit as i64) < remaining)
+                .unwrap_or(4);
+            if let Some(tex) = self.breaking[phase].as_ref().filter(|_| hud.kind == NoteType::Balloon) {
+                let offset = if (hud.frame_elapsed_ms / 100.0) as usize % 2 == 1 {
+                    3.0
+                } else {
+                    0.0
+                };
+                let mut cmd = static_gameplay_sprite(
+                    GameplaySpriteTexture::BalloonBreaking,
+                    (0, 0, tex.width, tex.height),
+                    (
+                        (self.balloon_pos.0 + offset + hud.position_offset.0) * gs,
+                        (self.balloon_pos.1 + hud.position_offset.1) * gs,
+                        tex.width as f32 * gs,
+                        tex.height as f32 * gs,
+                    ),
+                    1.0,
+                );
+                cmd.dynamic_texture_index = Some(phase as u16);
+                if !visit(cmd) {
+                    return false;
+                }
+            }
+            let (frame_texture, frame_slot) = match hud.kind {
+                NoteType::Balloon => (self.balloon.as_ref(), GameplaySpriteTexture::BalloonFrame),
+                NoteType::FuseRoll => (self.fuse_frame.as_ref(), GameplaySpriteTexture::FuseBalloonFrame),
+                _ => (None, GameplaySpriteTexture::BalloonFrame),
+            };
+            if let Some(tex) = frame_texture {
+                if !visit(static_gameplay_sprite(
+                    frame_slot,
+                    (0, 0, tex.width, tex.height),
+                    (
+                        (self.balloon_frame.0 + hud.position_offset.0) * gs,
+                        (self.balloon_frame.1 + hud.position_offset.1) * gs,
+                        tex.width as f32 * gs,
+                        tex.height as f32 * gs,
+                    ),
+                    1.0,
+                )) {
+                    return false;
+                }
+            }
+            let pos = if kusudama { self.kusudama_number_pos } else {
+                (self.balloon_number.0 + hud.position_offset.0, self.balloon_number.1 + hud.position_offset.1)
+            };
+            (remaining, pos, self.balloon_scale)
+        } else {
+            let counter = (hud.frame_elapsed_ms / 40.0) as usize;
+            if counter >= 60 {
+                return true;
+            }
+            let phase = match counter {
+                0..=3 => counter,
+                57 => 3,
+                58 => 2,
+                59 => 1,
+                _ => 4,
+            };
+            number_opacity = match phase {
+                0 => 64.0 / 255.0,
+                1 => 128.0 / 255.0,
+                2 => 192.0 / 255.0,
+                _ => 1.0,
+            };
+            if let Some(tex) = self.frame.as_ref() {
+                let width = tex.width / 5;
+                if !visit(static_gameplay_sprite(
+                    GameplaySpriteTexture::RollFrame,
+                    (phase * width, 0, width, tex.height),
+                    (
+                        self.roll_pos.0 * gs,
+                        self.roll_pos.1 * gs,
+                        width as f32 * gs,
+                        tex.height as f32 * gs,
+                    ),
+                    1.0,
+                )) {
+                    return false;
+                }
+            }
+            (hud.hits, self.roll_number, self.roll_scale)
+        };
+        if let Some(tex) = number_texture {
+            let digits = open_taiko_digit_order(number);
+            let count = digits.len();
+            // CActImplRoll derives cells from the actual sheet, not the INI.
+            let (cw, ch) = (tex.width as f32 / 10.0, tex.height);
+            if cw < 1.0 || ch == 0 { return true; }
+            let bump = if kusudama { 0.0 } else { [
+                0.0, 0.123, 0.164, 0.164, 0.164, 0.137, 0.110, 0.082, 0.055, 0.0,
+            ][((hud.hit_elapsed_ms / 14.0) as usize).min(9)] };
+            for (index, byte) in digits.bytes().enumerate() {
+                let digit = (byte - b'0') as f32;
+                let sx = (digit * cw).floor() as usize;
+                let source_width = ((digit + 1.0) * cw).floor() as usize - sx;
+                if sx + source_width > tex.width || ch > tex.height {
+                    continue;
+                }
+                let offset = index as f32 - (count as f32 - if kusudama { 2.0 } else { 0.0 }) / 2.0;
+                let interval = if kusudama { (cw, 0.0) } else { self.number_interval };
+                let x = if self.number_centered && !kusudama && hud.kind != NoteType::FuseRoll {
+                    pos.0 + interval.0 * ((count as f32 - 1.0) / 2.0 - index as f32)
+                        - cw * number_scale / 2.0
+                } else { pos.0 - interval.0 * offset };
+                let y = pos.1 - interval.1 * offset;
+                let height = ch as f32 * (number_scale + bump);
+                if !visit(static_gameplay_sprite(
+                    number_slot,
+                    (sx, 0, source_width, ch),
+                    (
+                        x * gs,
+                        (y - height) * gs,
+                        cw * number_scale * gs,
+                        height * gs,
+                    ),
+                    number_opacity,
+                )) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// OpenTaiko `_nbDisplay` iterates `CConversion.SeparateDigits` output —
+/// least significant digit first — through `x - interval * (i - count / 2)`,
+/// which places the low digit at the base X and reads the value normally
+/// left to right. Return the digits in that draw order; a forward
+/// most-significant-first iteration mirrors multi-digit values.
+fn open_taiko_digit_order(number: i64) -> String {
+    number.max(0).to_string().chars().rev().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn current_balloon_character_uses_source_two_tenths_of_a_second() {
+        let dir = Path::new("../../app/src/main/assets/skins/pocket-simple");
+        let skin = RollSkin::load(dir, &SkinConfig::load(dir).unwrap());
+        assert!(skin.actor_current);
+        assert_eq!(skin.actor_duration(12), 200.0);
+        let actor = BalloonActorDraw { kind: NoteType::Balloon, phase: 0,
+            elapsed_ms: 100.0, entry_elapsed_ms: 500.0, position_offset: (0.0,0.0) };
+        let mut index = None;
+        skin.visit_actor(actor,(1280.0,720.0),1.0,&mut |draw| {index=draw.dynamic_texture_index;true});
+        assert_eq!(index,Some(6));
+    }
+    #[test]
+    fn simplestyle_roll_digits_use_actual_sheet_dimensions() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+        let skin = RollSkin::load(&dir, &SkinConfig::load(&dir).unwrap());
+        let hud = RollHudDraw { kind: NoteType::Roll, hits: 123, total: 0,
+            frame_elapsed_ms: 400.0, hit_elapsed_ms: 200.0, position_offset: (0.0,0.0) };
+        let mut count = 0;
+        skin.visit_hud(hud, 1.0, &mut |draw| {
+            if draw.texture == GameplaySpriteTexture::RollNumber { count += 1; assert_eq!(draw.source.3,112); }
+            true
+        });
+        assert_eq!(count,3);
+    }
+    #[test]
+    fn centered_roll_digits_keep_the_same_center_for_every_digit_count() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../app/src/main/assets/skins/pocket-simple");
+        let config = SkinConfig::load(&dir).unwrap();
+        let skin = RollSkin::load(&dir, &config);
+        for hits in [1, 12, 123, 1234] {
+            let hud = RollHudDraw { kind: NoteType::Roll, hits, total: 0,
+                frame_elapsed_ms: 400.0, hit_elapsed_ms: 200.0, position_offset: (0.0, 0.0) };
+            let mut digits = Vec::new();
+            skin.visit_hud(hud, 1.0, &mut |draw| {
+                if draw.texture == GameplaySpriteTexture::RollNumber { digits.push(draw.destination); }
+                true
+            });
+            let left = digits.iter().map(|d|d.0).fold(f32::INFINITY, f32::min);
+            let right = digits.iter().map(|d|d.0+d.2).fold(f32::NEG_INFINITY, f32::max);
+            assert!(((left+right)/2.0 - 357.0).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn kusudama_character_uses_dedicated_phases_and_reference_entry_exit_motion() {
+        let mut skin = RollSkin::load(Path::new("__missing_skin__"), &SkinConfig::default());
+        skin.actor = std::array::from_fn(|_| vec![Texture::solid(2, 2, 0xFFFF0000)]);
+        skin.kusudama_actor = std::array::from_fn(|phase| (0..4).map(|frame|
+            Texture::solid(2, 2, 0xFF000000 | (phase * 4 + frame + 1) as u32)).collect());
+        skin.kusudama_actor_pos = (400.0, 420.0);
+        let mut actor = BalloonActorDraw { kind: NoteType::Kusudama, phase: 3, elapsed_ms: 200.0,
+            entry_elapsed_ms: 400.0, position_offset: (300.0, 200.0) };
+        let draw = |actor| {
+            let mut draws = Vec::new();
+            assert!(skin.visit_actor(actor, (1280.0,720.0), 1.0, &mut |draw| { draws.push(draw); true }));
+            assert_eq!(draws.len(), 1);
+            draws[0]
+        };
+        let idle = draw(actor);
+        assert_eq!(idle.texture, GameplaySpriteTexture::KusudamaCharaIdle);
+        assert_eq!(idle.dynamic_texture_index, Some(2));
+        assert!((idle.destination.0 - 400.0).abs() < 0.001);
+        assert!((idle.destination.1 - 420.0).abs() < 0.001, "Kusudama must ignore JPOS");
+        actor.entry_elapsed_ms = 0.0;
+        let entering = draw(actor);
+        assert_eq!(entering.destination, (-240.0, 60.0, 2.0, 2.0));
+        actor.phase = 0;
+        actor.elapsed_ms = 100.0;
+        assert_eq!(draw(actor).dynamic_texture_index, Some(2));
+        actor.entry_elapsed_ms = 200.0;
+        let entry_tick = draw(actor);
+        actor.entry_elapsed_ms = 200.3;
+        assert_eq!(draw(actor).destination, entry_tick.destination, "entry keeps CCounter's 0.4ms integer ticks");
+        actor.phase = 1;
+        actor.elapsed_ms = 500.0;
+        let broke = draw(actor);
+        assert_eq!(broke.texture, GameplaySpriteTexture::KusudamaCharaBroke);
+        assert_eq!(broke.dynamic_texture_index, Some(2));
+        assert!((broke.destination.0 + 240.0).abs() < 0.001);
+        assert!((broke.destination.1 - (420.0 - 360.0 * std::f32::consts::FRAC_1_SQRT_2)).abs() < 0.001);
+        actor.phase = 2;
+        actor.elapsed_ms = 375.0;
+        let miss = draw(actor);
+        assert_eq!(miss.texture, GameplaySpriteTexture::KusudamaCharaMiss);
+        assert_eq!(miss.dynamic_texture_index, Some(3), "miss frames advance at twice the counter");
+        assert_eq!(miss.destination, (400.0, 780.0, 2.0, 2.0));
+        actor.elapsed_ms = 500.0;
+        assert!(!skin.actor_active(actor));
+        let mut count = 0;
+        assert!(skin.visit_actor(actor, (1280.0,720.0), 1.0, &mut |_| { count += 1; true }));
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn missing_kusudama_images_do_not_substitute_ordinary_balloon_characters() {
+        let mut skin = RollSkin::load(Path::new("__missing_skin__"), &SkinConfig::default());
+        skin.actor = std::array::from_fn(|_| vec![Texture::solid(2,2,0xFFFF0000)]);
+        let actor = BalloonActorDraw { kind: NoteType::Kusudama, phase: 3, elapsed_ms: 100.0,
+            entry_elapsed_ms: 400.0, position_offset: (0.0,0.0) };
+        assert!(skin.actor_active(actor), "the normal character stays hidden even without dedicated frames");
+        let mut count = 0;
+        skin.visit_actor(actor, (1280.0,720.0), 1.0, &mut |_| { count += 1; true });
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn kusudama_phase_commands_draw_the_same_pixels_and_long_strips_remain_cpu_renderable() {
+        let root = Path::new("../../app/src/main/assets/skins/pocket-simple");
+        let mut game = super::super::GameSkin::load(root).unwrap();
+        game.roll_skin.kusudama_actor_pos = (20.0,20.0);
+        game.roll_skin.kusudama_actor = std::array::from_fn(|phase|
+            (0..130).map(|index| Texture::solid(2,2,0xFF000000 | (phase * 130 + index + 1) as u32)).collect());
+        for (phase, elapsed, index) in [(0,0.0,0), (1,0.0,0), (2,0.0,0), (3,0.0,0), (3,399.0,129)] {
+            let actor = BalloonActorDraw { kind: NoteType::Kusudama, phase, elapsed_ms: elapsed,
+                entry_elapsed_ms: 400.0, position_offset: (100.0,100.0) };
+            let mut cpu = vec![0; 64*64];
+            game.draw_balloon_actor(&mut tja_render::Frame::new(&mut cpu,64,64),actor,1.0);
+            let mut commands = vec![0;64*64];
+            game.visit_balloon_actor(actor,1.0,&mut |draw| {
+                game.draw_gameplay_sprite(&mut tja_render::Frame::new(&mut commands,64,64),draw); true
+            });
+            assert_eq!(cpu,commands);
+            assert_eq!(cpu.iter().filter(|pixel| **pixel != 0).count(),4);
+            assert_eq!(cpu[20*64+20],0xFF000000 | (phase * 130 + index + 1) as u32);
+        }
+    }
+
+    #[test]
+    fn fuse_and_kusudama_hud_use_dedicated_sheets_and_reference_number_geometry() {
+        let root = Path::new("../../app/src/main/assets/skins/pocket-simple");
+        let config = SkinConfig::load(root).unwrap();
+        let mut skin = RollSkin::load(root, &config);
+        skin.balloon = Some(Texture::solid(20, 20, 0xFF112233));
+        skin.breaking = (0..6).map(|_|Some(Texture::solid(20,20,0xFF112233))).collect();
+        skin.fuse_frame = Some(Texture::solid(20,30,0xFFFF0000));
+        skin.fuse_number = Some(Texture::solid(100,20,0xFFFF0000));
+        skin.kusudama_number = Some(Texture::solid(100,20,0xFF00FF00));
+        skin.balloon_frame=(50.0,60.0);
+        skin.balloon_number=(70.0,100.0);
+        skin.kusudama_number_pos=(200.0,300.0);
+        skin.number_interval=(9.0,0.0);
+        skin.balloon_scale=0.5;
+        let mut hud = RollHudDraw { kind:NoteType::FuseRoll,hits:3,total:15,
+            frame_elapsed_ms:500.0,hit_elapsed_ms:28.0,position_offset:(7.0,11.0) };
+        let mut draws=Vec::new();
+        assert!(skin.visit_hud(hud,1.0,&mut |draw| { draws.push(draw);true }));
+        assert_eq!(draws.len(),3);
+        assert_eq!(draws[0].texture,GameplaySpriteTexture::FuseBalloonFrame);
+        assert_eq!(draws[0].destination,(57.0,71.0,20.0,30.0));
+        assert_eq!(draws[1].texture,GameplaySpriteTexture::FuseBalloonNumber);
+        assert_eq!(draws[1].source,(20,0,10,20)); // low digit 2 of remaining 12
+        assert_eq!(draws[1].destination.0,86.0);
+        assert!((draws[1].destination.1-97.72).abs()<0.001);
+        assert!((draws[1].destination.3-13.28).abs()<0.001);
+        assert_eq!(draws[2].source,(10,0,10,20));
+        hud.kind=NoteType::Kusudama;
+        draws.clear();
+        assert!(skin.visit_hud(hud,1.0,&mut |draw| { draws.push(draw);true }));
+        assert_eq!(draws.len(),2,"kusudama draws neither balloon frame nor breaking images");
+        assert!(draws.iter().all(|draw|draw.texture==GameplaySpriteTexture::KusudamaNumber));
+        assert_eq!(draws[0].destination,(200.0,290.0,5.0,10.0));
+        assert_eq!(draws[1].destination,(190.0,290.0,5.0,10.0));
+        hud.hits=15;
+        draws.clear();
+        assert!(skin.visit_hud(hud,1.0,&mut |draw| { draws.push(draw);true }));
+        assert!(draws.is_empty(),"completed count must disappear");
+    }
+
+    /// Mirrors the visit_hud number loop geometry: the draw-order digits from
+    /// `open_taiko_digit_order` through the OpenTaiko _nbDisplay offset
+    /// formula. Reading the placed digits left-to-right must spell the number
+    /// normally.
+    fn rendered_left_to_right(number: i64, interval: f32) -> String {
+        let digits = open_taiko_digit_order(number);
+        let anchor = 100.0_f32;
+        let mut placed: Vec<(f32, char)> = digits
+            .bytes()
+            .enumerate()
+            .map(|(index, byte)| {
+                let offset = index as f32 - digits.len() as f32 / 2.0;
+                (anchor - interval * offset, byte as char)
+            })
+            .collect();
+        placed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        placed.into_iter().map(|(_, digit)| digit).collect()
+    }
+
+    #[test]
+    fn digits_draw_least_significant_first() {
+        assert_eq!(open_taiko_digit_order(12), "21");
+        assert_eq!(open_taiko_digit_order(7), "7");
+        assert_eq!(open_taiko_digit_order(-3), "0");
+    }
+
+    #[test]
+    fn multi_digit_balloon_numbers_read_left_to_right() {
+        assert_eq!(rendered_left_to_right(12, 55.0), "12");
+        assert_eq!(rendered_left_to_right(10, 55.0), "10");
+        assert_eq!(rendered_left_to_right(123, 55.0), "123");
+        assert_eq!(rendered_left_to_right(7, 55.0), "7");
+    }
+}

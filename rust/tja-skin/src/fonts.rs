@@ -6,6 +6,16 @@ use tja_render::font::GlyphFont;
 
 use crate::config::SkinConfig;
 
+/// CSkiaSharpTextRenderer.Initialize uses point size * 1.3, and the
+/// song-select actors draw a round stroke with edge_Ratio = 30.
+pub(crate) fn open_taiko_text_size(points: f32) -> f32 {
+    points * 1.3
+}
+
+pub(crate) fn open_taiko_outline_radius(pixel_size: f32) -> f32 {
+    pixel_size * 4.0 / 30.0
+}
+
 #[derive(Default)]
 pub struct SkinFonts {
     pub main: Option<GlyphFont>,
@@ -13,6 +23,13 @@ pub struct SkinFonts {
 }
 
 impl SkinFonts {
+    pub fn configured_main(dir: &Path, config: &SkinConfig) -> Option<GlyphFont> {
+        let overlay = read_overlay(dir);
+        let language = language_code(overlay.get("font_locale").map(String::as_str).unwrap_or("ja"));
+        load_configured_font(dir, config, overlay.get("font_main").map(String::as_str),
+            &format!("FontName{language}"), "FontName")
+    }
+
     pub fn load(dir: &Path, config: &SkinConfig) -> SkinFonts {
         let overlay = read_overlay(dir);
         let locale = overlay
@@ -64,23 +81,81 @@ fn load_font(
     generic_key: &str,
     fallbacks: &[&str],
 ) -> Option<GlyphFont> {
-    let configured = overlay_path
-        .into_iter()
-        .chain(config.get(localized_key))
-        .chain(config.get(generic_key));
-    for relative in configured {
+    if let Some(font) = load_selected_font(dir) { return Some(font); }
+    if let Some(font) = load_configured_font(dir, config, overlay_path, localized_key, generic_key) {
+        return Some(font);
+    }
+    for relative in fallbacks {
         if let Some(font) = load_skin_file(dir, relative) {
             return Some(font);
         }
     }
+    for path in skin_font_files(dir) {
+        if let Ok(font) = GlyphFont::from_file(&path) { return Some(font); }
+    }
     for relative in fallbacks {
-        if let Some(font) =
-            load_skin_file(dir, relative).or_else(|| load_bundled_asset_sibling(dir, relative))
-        {
+        if let Some(font) = load_bundled_asset_sibling(dir, relative) { return Some(font); }
+    }
+    load_default_font(dir)
+}
+
+fn load_configured_font(dir: &Path, config: &SkinConfig, overlay_path: Option<&str>,
+    localized_key: &str, generic_key: &str) -> Option<GlyphFont> {
+    let configured = config.get(localized_key).into_iter()
+        .chain(config.get(generic_key)).chain(overlay_path);
+    for relative in configured {
+        if let Some(font) = load_skin_file(dir, relative).or_else(|| load_named_skin_font(dir, relative)) {
             return Some(font);
         }
     }
     None
+}
+
+fn skin_font_files(dir: &Path) -> Vec<PathBuf> {
+    fn collect(root: &Path, path: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+        if depth == 0 { return; }
+        let Ok(entries) = std::fs::read_dir(path) else { return; };
+        for entry in entries.filter_map(Result::ok) {
+            let Ok(path) = entry.path().canonicalize() else { continue; };
+            if !path.starts_with(root) { continue; }
+            if path.is_dir() { collect(root,&path,depth-1,files); }
+            else if path.extension().and_then(|s|s.to_str()).is_some_and(|s|
+                ["ttf","otf","ttc"].iter().any(|ext|s.eq_ignore_ascii_case(ext))) { files.push(path); }
+        }
+    }
+    let Ok(root) = dir.canonicalize() else { return Vec::new(); };
+    let mut files=Vec::new();
+    collect(&root,&root.join("Fonts"),3,&mut files);
+    collect(&root,&root.join("fonts"),3,&mut files);
+    files.sort(); files.dedup(); files
+}
+
+fn load_named_skin_font(dir: &Path, name: &str) -> Option<GlyphFont> {
+    if name.contains(['/', '\\']) || name.contains("..") { return None; }
+    let files=skin_font_files(dir);
+    for path in &files {
+        if path.file_name().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(name))
+            || path.file_stem().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case(name)) {
+            if let Ok(font)=GlyphFont::from_file(path) { return Some(font); }
+        }
+    }
+    files.iter().find_map(|path| {
+        let font=GlyphFont::from_file(path).ok()?;
+        font.name().is_some_and(|s|s.eq_ignore_ascii_case(name)).then_some(font)
+    })
+}
+
+fn load_selected_font(dir: &Path) -> Option<GlyphFont> {
+    let root=dir.ancestors().find(|root| root.join(".tjapocket-content.ini").is_file())?;
+    let values=crate::read_kv_ini(&root.join(".tjapocket-content.ini"));
+    let relative=values.get("Font").filter(|s|!s.is_empty())?;
+    if let Some(path) = relative.strip_prefix("@system") {
+        let path = Path::new(path).canonicalize().ok()?;
+        if !["/system", "/product", "/system_ext", "/apex", "/data/fonts"].iter().any(|root| path.starts_with(root))
+            || !path.is_file() { return None; }
+        return GlyphFont::from_file(&path).ok();
+    }
+    load_skin_file(root,relative)
 }
 
 fn load_skin_file(dir: &Path, relative: &str) -> Option<GlyphFont> {
@@ -124,6 +199,19 @@ fn load_bundled_asset_sibling(dir: &Path, relative: &str) -> Option<GlyphFont> {
         return None;
     }
     GlyphFont::from_file(&candidate).ok()
+}
+
+/// Bundled Japanese default, staged once by NativeSkin so installed skins can use it too.
+fn load_default_font(dir: &Path) -> Option<GlyphFont> {
+    let file_name = "NotoSansJP-Medium.ttf";
+    let parent = dir.parent()?;
+    let candidates = [
+        parent.join("_defaults/Fonts").join(file_name),
+        parent.join("skins/_defaults/Fonts").join(file_name),
+    ];
+    candidates
+        .iter()
+        .find_map(|candidate| GlyphFont::from_file(candidate).ok())
 }
 
 fn language_code(locale: &str) -> String {
@@ -176,13 +264,13 @@ mod tests {
 
     fn bundle_font(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/src/main/assets/fonts")
+            .join("../../app/src/main/assets/skins/jpn-nijiiro/Fonts")
             .join(name)
     }
 
     fn bundled_japanese_font(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/src/main/assets/fonts/ja")
+            .join("../../app/src/main/assets/skins/jpn-nijiiro/Fonts")
             .join(name)
     }
 
@@ -205,8 +293,8 @@ mod tests {
         .unwrap();
         let config = SkinConfig::load(&dir).unwrap();
         let fonts = SkinFonts::load(&dir, &config);
-        let configured_main = GlyphFont::from_file(&dir.join("Fonts/box.ttf")).unwrap();
-        let configured_box = GlyphFont::from_file(&dir.join("Fonts/main.ttf")).unwrap();
+        let configured_main = GlyphFont::from_file(&dir.join("Fonts/main.ttf")).unwrap();
+        let configured_box = GlyphFont::from_file(&dir.join("Fonts/box.ttf")).unwrap();
         let default_main = GlyphFont::from_file(&bundled_japanese_font("NotoSansJP-Medium.ttf"))
             .expect("OpenTaiko Japanese language fallback font");
 
@@ -227,6 +315,12 @@ mod tests {
             default_main.measure_text("まださいたま2000", 33.0),
             "the custom OpenTaiko font overrides the language fallback"
         );
+        std::fs::write(dir.join(".tjapocket-content.ini"),"Font=Fonts/box.ttf").unwrap();
+        let selected=SkinFonts::load(&dir,&config);
+        for font in [selected.main,selected.boxed] {
+            assert!((font.unwrap().measure_text("まださいたま2000",33.)-configured_box.measure_text("まださいたま2000",33.)).abs()<0.01,
+                "the user selected font overrides both source faces");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

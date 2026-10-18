@@ -41,12 +41,31 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
 private const val BACKGROUND_SPRITE_FIRST_SLOT = 30
+private const val KUSUDAMA_LUA_FIRST_SLOT = 1139
 private const val MAX_BACKGROUND_SPRITE_TEXTURES = 128
 private const val MAX_BACKGROUND_SPRITE_PIXELS = 8_000_000L
+private const val MAX_BACKGROUND_SPRITE_SOURCE_PIXELS = 512_000_000L
+
+internal fun canPublishForegroundFrame(renderingResult: Boolean, resultReady: Boolean): Boolean =
+    renderingResult || !resultReady
 
 internal fun isBackgroundSpriteSlot(slot: Int, textureCount: Int): Boolean =
     textureCount > 0 && slot >= BACKGROUND_SPRITE_FIRST_SLOT &&
         slot < BACKGROUND_SPRITE_FIRST_SLOT + textureCount
+
+/** Shared uploaded PNG catalog; foreground Lua must stay out of the backdrop pass. */
+internal fun gameplayCatalogTextureIndex(slot: Int, textureCount: Int): Int = when {
+    isBackgroundSpriteSlot(slot, textureCount) -> slot - BACKGROUND_SPRITE_FIRST_SLOT
+    slot >= KUSUDAMA_LUA_FIRST_SLOT && slot < KUSUDAMA_LUA_FIRST_SLOT + textureCount ->
+        slot - KUSUDAMA_LUA_FIRST_SLOT
+    else -> -1
+}
+
+/** Character raster follows the complete Mtaiko pass, including lit pads. */
+internal fun isGameplayCharacterBoundary(slot: Int, nextSlot: Int): Boolean =
+    (slot == 228 || slot in 10..11) && nextSlot !in 10..11
+
+internal fun isGameplayLaneUnderlaySlot(slot: Int): Boolean = slot == 5 || slot in 1267..1273 || slot in 1600..1605
 
 /** Scan the fixed sprite buffer without allocating an IntRange/iterator per frame. */
 internal fun containsBackgroundSprite(
@@ -126,6 +145,12 @@ internal fun accumulateSpriteNoteSourceRects(
 internal fun isHardwareBackgroundBlendCodeSupported(code: Int): Boolean =
     code == 0 || code == 1 || code == 2 || code == 4
 
+internal fun gameplaySpriteBlendCode(flags: Int, isBackground: Boolean): Int =
+    if (isBackground) flags and 7 else flags ushr 1
+
+internal fun gameplaySpriteFlipX(flags: Int, isBackground: Boolean): Boolean =
+    flags and (if (isBackground) 8 else 1) != 0
+
 /** Triple-buffered, single-reader handoff for sprites prepared off the UI thread. */
 internal class HardwareSpriteFramePool(capacity: Int, bufferCount: Int = 3) {
     internal class Slot(capacity: Int) {
@@ -160,6 +185,8 @@ internal class HardwareSpriteFramePool(capacity: Int, bufferCount: Int = 3) {
         published?.takeIf { it.readers == 0 }?.apply { readers = 1 }
     }
 
+    fun hasPublishedFrame(): Boolean = synchronized(lock) { published?.count?.let { it > 0 } == true }
+
     fun release(slot: Slot) = synchronized(lock) {
         if (slot in slots && slot.readers > 0) {
             slot.readers--
@@ -190,6 +217,11 @@ internal fun hardwareSpriteModeEnabled(
     runtimeFallbackRequired: Boolean,
 ): Boolean = texturesAvailable && skinHealthy && !runtimeFallbackRequired
 
+internal fun hardwareBackgroundSpriteModeEnabled(
+    texturesAvailable: Boolean,
+    skinHealthy: Boolean,
+): Boolean = texturesAvailable && skinHealthy
+
 internal class RenderWorkerEpoch {
     @Volatile private var generation = 0L
 
@@ -207,6 +239,8 @@ internal class RenderWorkerEpoch {
 class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var handle = 0L
     @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var drumAudio: NativeDrumAudio? = null
+    private val uiDrumCommands = FloatArray(256)
     private val audioHeadClock = AudioHeadClock()
     @Volatile private var audioHeadBaseFrames = 0L
     @Volatile private var playing = false
@@ -218,17 +252,26 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var hasAudioFocus = false
     private var pauseOverlay: PauseOverlayView? = null
     private var resultActions: ResultActionView? = null
+    private var settingsChrome: android.view.View? = null
+    private var pauseChrome: android.view.View? = null
     private var pauseButton: PauseButtonView? = null
     private var touchDrum: TouchDrumView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loadingTransitionFrame: MenuTransitionFrame? = null
+    private var retryLoadingFrame: MenuTransitionFrame? = null
+    private var presentedGogoSplashMask = 0
     private var loadingTransitionView: ImageView? = null
+    private var loadingTransitionReleasePending = false
+    private var resultTransitionCover: ImageView? = null
     @Volatile private var activityDestroyed = false
     private var audioRate = 0
+    private var audioWriteBlockFrames = AUDIO_BLOCK_FRAMES
     private var audioMinBuffer = 0
     private var frameBitmaps: Array<Bitmap>? = null
     private var laneBitmaps: Array<Bitmap>? = null
     private var backgroundSpriteBitmaps: Array<Bitmap?> = emptyArray()
+    private var backgroundSpriteSourceScaleX = FloatArray(0)
+    private var backgroundSpriteSourceScaleY = FloatArray(0)
     private val spriteYellowTint = PorterDuffColorFilter(
         0xFFFFFF00.toInt(),
         PorterDuff.Mode.MULTIPLY,
@@ -244,11 +287,53 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         PorterDuffXfermode(PorterDuff.Mode.SCREEN),
     )
     private var notesBitmap: Bitmap? = null
+    private var endingSpriteBitmaps = emptyArray<Bitmap>()
+    @Volatile private var gpuEndingEnabled = false
     private var senoteBitmap: Bitmap? = null
     private var senoteExtensionBitmap: Bitmap? = null
     private var soulExplosionBitmap: Bitmap? = null
+    private var hitExplosionBitmap: Bitmap? = null
+    private var hitExplosionBigBitmap: Bitmap? = null
+    private var gogoFireBitmap: Bitmap? = null
+    private var gaugeSoulFireBitmap: Bitmap? = null
+    private var gaugeRainbowBitmaps = emptyArray<Bitmap>()
+    private var gaugeLineBitmap: Bitmap? = null
+    private var gogoSplashBitmap: Bitmap? = null
+    private var scoreRankPopupBitmap: Bitmap? = null
+    private var hitFaceBitmaps: Array<Bitmap?> = emptyArray()
+    private var presentedHitFaceMask = 0
+    private var presentedJudgeRowMask = 0
+    private var panelLabelsBitmap: Bitmap? = null
+    private var taikoHudBitmap: Bitmap? = null
+    private var taikoLabelsBitmap: Bitmap? = null
+    private var rollFrameBitmap: Bitmap? = null
+    private val presentedGaugeWidths = HashSet<Int>()
+    private val presentedRollSlots = HashSet<Int>()
+    private var fireworksBitmap: Bitmap? = null
+    private var balloonRainbowBitmap: Bitmap? = null
+    private var balloonFrameBitmap: Bitmap? = null
+    private var rollNumberBitmap: Bitmap? = null
+    private var balloonPuchiBitmap: Bitmap? = null
+    private var fuseBalloonFrameBitmap: Bitmap? = null
+    private var fuseBalloonNumberBitmap: Bitmap? = null
+    private var kusudamaNumberBitmap: Bitmap? = null
+    private var balloonBreakingBitmaps: Array<Bitmap?> = emptyArray()
+    private var balloonCharaBitmaps: Array<Bitmap?> = emptyArray()
+    private var kusudamaCharaBitmaps: Array<Bitmap?> = emptyArray()
+    @Volatile private var retainedGameplayStaticBitmap: Bitmap? = null
+    private var frameIsResult = BooleanArray(6)
+    private var frameIsEnding = BooleanArray(6)
+    private lateinit var endingBitmapView: EndingBitmapView
+    private var resultLayerRaised = false
     private var chipEffectBitmap: Bitmap? = null
     private var gogoLaneBitmap: Bitmap? = null
+    private var laneFlashBitmaps: Array<Bitmap?> = emptyArray()
+    private var laneFrameBitmap: Bitmap? = null
+    private var laneMainBitmap: Bitmap? = null
+    private var compatibilityBitmaps: Array<Bitmap?> = emptyArray()
+    private var branchBitmaps: Array<Bitmap?> = emptyArray()
+    private var presentedBranchRoute = -1
+    private var laneSubBitmap: Bitmap? = null
     private var gaugeBaseBitmap: Bitmap? = null
     private var gaugeFillBitmap: Bitmap? = null
     private var gaugeClearBitmap: Bitmap? = null
@@ -283,19 +368,27 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var fifoCharaBitmap: Bitmap? = null
     private var noteSpriteStride = 0
     private var laneNoteSprites = Array(3) { FloatArray(0) }
+    private var cachedBackgroundSpriteCommands = FloatArray(0)
+    private var cachedBackgroundSpriteCount = 0
     private var hardwareSpriteFrames: HardwareSpriteFramePool? = null
+    private var backgroundSpriteFrames: HardwareSpriteFramePool? = null
     private var pendingHardwareSpriteFrame: HardwareSpriteFramePool.Slot? = null
     @Volatile private var hardwareSpriteMode = false
+    @Volatile private var backgroundSpriteCollectionEnabled = false
     @Volatile private var gpuBackgroundMode = false
+    @Volatile private var gpuBackgroundModeRequested = false
     @Volatile private var gpuBackgroundModeKnown = false
     private var hardwareSpriteFallbackRequired = false
     @Volatile private var hardwareSpriteFailureLogged = false
     private val laneNoteCounts = IntArray(3)
     private var gpuNotesLogged = false
+    private var presentedHitEffectMask = 0
+    private var presentedGaugeFireMask = 0
+    private var presentedFifoMask = 0
     private var spriteDiagnosticsEnabled = false
     private val judgeBarDiagnosticCommands = FloatArray(64 * 16)
     private var lastJudgeBarDiagnosticNs = 0L
-    private val spriteTextureCounts = IntArray(30)
+    private val spriteTextureCounts = IntArray(168)
     private val noteSpriteSourceRects = if (BuildConfig.DEBUG) IntArray(64 * 4) else IntArray(0)
     private var noteSpriteSourceRectCount = 0
     private var spriteDiagnosticFrames = 0
@@ -318,6 +411,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     @Volatile private var rasterThread: Thread? = null
     @Volatile private var rasterActive = false
     private var backgroundBitmaps: Array<Bitmap>? = null
+    private var characterBitmaps: Array<Bitmap>? = null
+    @Volatile private var backgroundFallbackBitmap: Bitmap? = null
     @Volatile private var backgroundRasterThread: Thread? = null
     @Volatile private var backgroundRasterActive = false
     @Volatile private var laneRasterThread: Thread? = null
@@ -347,6 +442,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var resultRasterResizeGeneration = 0L
     private var backgroundDisplayedFrame = -1
     private var backgroundReadyFrame = -1
+    private val backgroundActorsOnly = BooleanArray(3)
     private var backgroundInFlightFrame = -1
     private var laneDisplayedFrame = -1
     private var laneReadyFrame = -1
@@ -363,6 +459,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private lateinit var laneBitmapView: LaneBitmapView
     private lateinit var laneTextureView: android.view.TextureView
     private lateinit var root: android.widget.FrameLayout
+    private lateinit var stageHost: NativeStageHost
 
     private var renderWidth = 1280
     private var renderHeight = 720
@@ -370,13 +467,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var configuredRenderHeight = renderHeight
     private val surfaceRasterViewport = FittedRasterViewport()
     private var sessionLeadInMs = 2000.0
+    private var sessionNoteOffsetMs = 0
     private var resolutionX = 1920f
     private var resolutionY = 1080f
-    // The lane plus OpenTaiko's live HUD occupy the upper 560 logical pixels.
-    // Keep the lower background on the retained base surface so score/gauge
-    // updates do not require a full 1080p upload.
+    // OpenTaiko actors may draw anywhere in the authored skin viewport.
     private val laneCropTopLogical = 0f
-    private val laneCropBottomLogical = 560f
+    private var laneCropBottomLogical = resolutionY
     // Both OpenTaiko Script.lua halves are animated. Keep the complete
     // background in its own normal View so the retained foreground surface
     // cannot freeze the upper scroll while the lower half keeps moving.
@@ -386,7 +482,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var drumRadius = 434.5f
     private var drumOpacity = 0.22f
     private var drumInnerRatio = 0.95f
-    private var touchDrumVisible = true
     private var backCallback: OnBackInvokedCallback? = null
 
     private fun renderScale(): Float = minOf(renderWidth / resolutionX, renderHeight / resolutionY)
@@ -402,16 +497,34 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private fun backgroundCropHeightPx(): Int =
         ((resolutionY - backgroundCropTopLogical) * renderScale()).roundToInt().coerceAtLeast(1)
 
+    private val backgroundRasterScale = 1f
+
+    private fun backgroundRasterPx(value: Int): Int =
+        if (value <= 0) 0 else (value * backgroundRasterScale).roundToInt().coerceAtLeast(1)
+
+    private fun backgroundRasterWidthPx(): Int = backgroundRasterPx(renderWidth)
+
+    private fun backgroundRasterLogicalHeightPx(): Int = backgroundRasterPx(renderHeight)
+
+    private fun backgroundRasterCropTopPx(): Int = backgroundRasterPx(backgroundCropTopPx())
+
+    private fun backgroundRasterCropHeightPx(): Int = backgroundRasterPx(backgroundCropHeightPx())
+
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasAudioFocus = false
                 pausedByFocus = true
+                if (resultShown) synchronized(audioTrackLock) { audioTrack?.pause() }
                 if (!paused && !resultShown) pausePlayback()
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
+                if (resultShown && pausedByFocus && !pausedByLifecycle) {
+                    pausedByFocus = false
+                    synchronized(audioTrackLock) { audioTrack?.play() }
+                }
                 if (pausedByFocus && !pausedByLifecycle && paused && !resultShown) {
                     pausedByFocus = false
                     resumePlayback()
@@ -481,22 +594,36 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 t.startsWith("touch_drum_radius=") -> drumRadius = t.substringAfter('=').trim().toFloatOrNull() ?: drumRadius
                 t.startsWith("touch_drum_opacity=") -> drumOpacity = t.substringAfter('=').trim().toFloatOrNull()?.coerceIn(0f, 1f) ?: drumOpacity
                 t.startsWith("touch_drum_inner_ratio=") -> drumInnerRatio = t.substringAfter('=').trim().toFloatOrNull()?.coerceIn(0.1f, 1f) ?: drumInnerRatio
-                t.startsWith("touch_drum_visible=") -> {
-                    val value = t.substringAfter('=').trim()
-                    touchDrumVisible = value == "1" || value.equals("true", ignoreCase = true)
-                }
             }
         }
     }
 
+    private fun applyGameplayDisplaySettings(sessionHandle: Long) {
+        val settings = FloatArray(6)
+        check(NativeBridge.nativeGameplayDisplaySettings(sessionHandle, settings))
+        check(settings.all { it.isFinite() } && settings[0] > 0f && settings[1] > 0f && settings[4] >= 0f)
+        resolutionX = settings[0]
+        resolutionY = settings[1]
+        laneCropBottomLogical = resolutionY
+        drumCx = settings[2]
+        drumCy = settings[3]
+        drumRadius = settings[4]
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NativeWindow.configureNoActivityTransitions(this)
         loadingTransitionFrame = MenuTransitionFrameStore.take()
+        if (BuildConfig.DEBUG && loadingTransitionFrame != null) {
+            android.util.Log.i("TjaStage","stage=loading titleFrame=true uptimeMs=${SystemClock.uptimeMillis()}")
+        }
         spriteDiagnosticsEnabled = BuildConfig.DEBUG && intent.getBooleanExtra(EXTRA_DEBUG_SPRITE_DIAGNOSTICS, false)
         noteSpriteStride = NativeBridge.nativeNoteSpriteFloatCount()
         check(noteSpriteStride >= 16) { "Rust note-sprite wire format is too small" }
+        cachedBackgroundSpriteCommands = FloatArray(MAX_NOTE_SPRITES * noteSpriteStride)
         laneNoteSprites = Array(3) { FloatArray(MAX_NOTE_SPRITES * noteSpriteStride) }
         hardwareSpriteFrames = HardwareSpriteFramePool(MAX_NOTE_SPRITES * noteSpriteStride)
+        backgroundSpriteFrames = HardwareSpriteFramePool(MAX_NOTE_SPRITES * noteSpriteStride)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         NativeWindow.enterFullscreen(window)
         window.setFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -566,6 +693,10 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        endingBitmapView = EndingBitmapView(this)
+        endingBitmapView.visibility = android.view.View.GONE
+        root.addView(endingBitmapView, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         // Android device composites a transparent SurfaceView as an opaque black
         // layer even with TRANSLUCENT/MediaOverlay. Keep the old callback
         // object unattached for compatibility; the lane is presented through
@@ -576,23 +707,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             holder.setFormat(android.graphics.PixelFormat.TRANSLUCENT)
             holder.addCallback(DynamicSurfaceCallback())
         }
-        // Reuse this UI-thread buffer; the overlay may redraw on every vsync.
-        val drumGeometry = FloatArray(7)
-        val drum = TouchDrumView(
-            this,
-            {
-                drumGeometry[0] = drumCx
-                drumGeometry[1] = drumCy
-                drumGeometry[2] = drumRadius
-                drumGeometry[3] = drumOpacity
-                drumGeometry[4] = drumInnerRatio
-                drumGeometry[5] = resolutionX
-                drumGeometry[6] = resolutionY
-                drumGeometry
-            },
-            ::onGameTouch,
-        )
-        drum.visibility = android.view.View.GONE
+        val drum = TouchDrumView(this, ::onGameTouch, null)
+        drum.visibility = android.view.View.VISIBLE
         touchDrum = drum
         root.addView(
             drum,
@@ -601,6 +717,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        gpuNotesView.bringToFront()
+        drum.bringToFront()
+        endingBitmapView.bringToFront()
         val button = PauseButtonView(this) {
             if (!paused && !resultShown) pausePlayback()
         }
@@ -619,7 +738,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         loadingTransitionFrame?.let { previous ->
             loadingTransitionView = ImageView(this).apply {
                 setImageBitmap(previous.bitmap)
-                scaleType = ImageView.ScaleType.FIT_CENTER
+                scaleType = if (NativeWindow.currentAspectMode() == StageAspectMode.STRETCH) {
+                    ImageView.ScaleType.FIT_XY
+                } else {
+                    ImageView.ScaleType.FIT_CENTER
+                }
                 importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }.also { image ->
                 root.addView(
@@ -630,8 +753,19 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     ),
                 )
             }
+            touchDrum?.bringToFront()
+            pauseButton?.visibility = android.view.View.INVISIBLE
         }
-        setContentView(root)
+        stageHost = NativeWindow.setStageContent(this, root)
+        stageHost.addWindowOverlay(drum)
+        val pauseLayer = android.widget.FrameLayout(this)
+        pauseChrome = pauseLayer
+        root.removeView(button)
+        pauseLayer.addView(button, buttonParams)
+        stageHost.addWindowOverlay(pauseLayer)
+        settingsChrome = NativeChrome.settings(this, stageHost) {
+            if (handle != 0L && (paused || resultShown || !playing)) startActivity(android.content.Intent(this, NativeSettingsActivity::class.java))
+        }
         // Orientation is applied after setContentView on Android. Re-read the
         // rotated display here; the early onCreate query can still describe
         // the portrait 60 Hz mode and accidentally pin the game there.
@@ -676,19 +810,76 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 val audio = audioPath?.let(::readOrNull)
                     ?: runCatching { File(getExternalFilesDir(null), "bench.wav").readBytes() }
                         .getOrDefault(ByteArray(0))
-                // The bundled SimpleStyle skin follows OpenTaiko's hit-sound
-                // layout; keep real Don/Ka assets on the ordinary play path.
+                // Use the selected skin's optional hit sounds on the ordinary play path.
                 val skinDir = ensureSkinExtracted()
-                val don = donPath?.let(::readOrNull) ?: readOrNull(File(skinDir, "Sounds/Taiko/dong.ogg").absolutePath) ?: ByteArray(0)
-                val kat = katPath?.let(::readOrNull) ?: readOrNull(File(skinDir, "Sounds/Taiko/ka.ogg").absolutePath) ?: ByteArray(0)
+                val endingPaths = NativeBridge.nativeEndingSpritePaths(skinDir, courseIndex).orEmpty()
+                val endingPixels = endingPaths.sumOf { path ->
+                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    decodeSkinFile(path, options)
+                    options.outWidth.coerceAtLeast(0).toLong() * options.outHeight.coerceAtLeast(0)
+                }
+                // Bounded by original full-resolution textures; unsupported or
+                // unusually large user scripts retain the existing CPU renderer.
+                if (endingPaths.isNotEmpty() && endingPixels <= 64_000_000L) {
+                    val decoded = endingPaths.map { path ->
+                        decodeSkinFile(path, BitmapFactory.Options().apply { inScaled = false })
+                            ?.apply { prepareToDraw() }
+                    }
+                    if (decoded.all { it != null }) {
+                        endingSpriteBitmaps = decoded.filterNotNull().toTypedArray()
+                        gpuEndingEnabled = true
+                    } else decoded.forEach { it?.recycle() }
+                }
+                if (BuildConfig.DEBUG) android.util.Log.i("TjaEndingGPU", "prepared textures=${endingSpriteBitmaps.size} pixels=$endingPixels enabled=$gpuEndingEnabled")
+                // Rust resolves the selected Global/HitSounds bank, with legacy skin fallback.
+                val don = donPath?.let(::readOrNull) ?: ByteArray(0)
+                val kat = katPath?.let(::readOrNull) ?: ByteArray(0)
                 android.util.Log.i(
                     "TjaSlice",
                     "inputBytes audio=${audio.size} don=${don.size} kat=${kat.size}",
                 )
-                if (BuildConfig.DEBUG) android.util.Log.i("TjaSkin", "screen=game id=${NativeSkin.selectedId(this)} path=$skinDir")
+                if (BuildConfig.DEBUG) android.util.Log.i("TjaSkin", "screen=game id=${NativeSkin.selectedId(this)} path=$skinDir hitSound=${NativeContent.selected(NativeContent.root(this), "HitSounds")}")
                 fun decode(relativePath: String) = loadSkinBitmap(skinDir, relativePath)
+                hitExplosionBitmap = decode("Graphics/5_Game/10_Effects/Hit/Explosion.png")
+                hitExplosionBigBitmap = decode("Graphics/5_Game/10_Effects/Hit/Explosion_Big.png")
+                gogoFireBitmap = decode("Graphics/5_Game/10_Effects/Fire.png")
+                gaugeSoulFireBitmap = decode("Graphics/5_Game/7_Gauge/Fire.png")
+                gaugeRainbowBitmaps = (0 until 128).asSequence()
+                    .map { File(skinDir, "Graphics/5_Game/7_Gauge/Rainbow/$it.png") }
+                    .takeWhile { it.isFile }.mapNotNull { decode(it.relativeTo(File(skinDir)).invariantSeparatorsPath) }.toList().toTypedArray()
+                gaugeLineBitmap = decode("Graphics/5_Game/7_Gauge/1P_Line.png")
+                gogoSplashBitmap = decode("Graphics/5_Game/10_Effects/GoGoSplash.png")
+                scoreRankPopupBitmap = decode("Graphics/5_Game/ScoreRank.png")
+                hitFaceBitmaps = arrayOf("Great", "Great_Big", "Good", "Good_Big").flatMap { kind ->
+                    (0..14).map { tick -> decode("Graphics/5_Game/10_Effects/Hit/$kind/$tick.png") }
+                }.toTypedArray()
+                rollFrameBitmap = decode("Graphics/5_Game/11_Balloon/Roll.png")
+                fireworksBitmap = decode("Graphics/5_Game/10_Effects/Hit/FireWorks.png")
+                balloonRainbowBitmap = decode("Graphics/5_Game/10_Effects/Rainbow.png")
+                balloonFrameBitmap = decode("Graphics/5_Game/11_Balloon/Balloon.png")
+                rollNumberBitmap = decode("Graphics/5_Game/11_Balloon/Number_Roll.png")
+                balloonPuchiBitmap = NativeBridge.nativePuchiPath(skinDir)?.let { decodeSkinFile(it) }
+                fuseBalloonFrameBitmap = decode("Graphics/5_Game/11_Balloon/Fuseroll/Fuse.png")
+                fuseBalloonNumberBitmap = decode("Graphics/5_Game/11_Balloon/Fuseroll/Number_Fuse.png")
+                kusudamaNumberBitmap = decode("Graphics/5_Game/11_Balloon/Kusudama/Kusudama_Number.png")
+                val characterRoot = checkNotNull(NativeBridge.nativeCharacterRelativeDirectory(skinDir)) {
+                    "Cannot resolve character assets from skin configuration"
+                }
+                balloonBreakingBitmaps = Array(6) { decode("Graphics/5_Game/11_Balloon/Breaking_$it.png") }
+                balloonCharaBitmaps = arrayOf("Balloon_Breaking","Balloon_Broke","Balloon_Miss").flatMap { kind ->
+                    (0 until 128).map { tick ->
+                        val path = "$characterRoot/$kind/$tick.png"
+                        if (File(skinDir,path).isFile) decode(path) else null
+                    }
+                }.toTypedArray()
+                kusudamaCharaBitmaps = arrayOf("Kusudama_Breaking", "Kusudama_Broke", "Kusudama_Miss", "Kusudama_Idle").flatMap { kind ->
+                    (0 until 128).map { tick ->
+                        val path = "$characterRoot/$kind/$tick.png"
+                        if (File(skinDir, path).isFile) decode(path) else null
+                    }
+                }.toTypedArray()
                 notesBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/Notes.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -697,7 +888,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
                 senoteBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/SENotes.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -706,7 +897,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
                 senoteExtensionBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/SENotes_Extension.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -715,7 +906,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
                 soulExplosionBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/7_Gauge/1P_Explosion.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -724,7 +915,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
                 chipEffectBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/ChipEffect.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -732,8 +923,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         },
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
+                laneFlashBitmaps = arrayOf("Red", "Blue", "Yellow").map { name ->
+                    decode("Graphics/5_Game/12_Lane/$name.png")
+                }.toTypedArray()
                 gogoLaneBitmap = runCatching {
-                    BitmapFactory.decodeFile(
+                    decodeSkinFile(
                         File(skinDir, "Graphics/5_Game/12_Lane/Background_GoGo.png").absolutePath,
                         BitmapFactory.Options().apply {
                             inScaled = false
@@ -741,6 +935,14 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         },
                     )
                 }.getOrNull()?.apply { prepareToDraw() }
+                laneFrameBitmap = (if (courseIndex == 6) decode("Graphics/5_Game/6_Taiko/Tower_Frame.png") else null)
+                    ?: decode("Graphics/5_Game/6_Taiko/1P_Frame.png")
+                laneMainBitmap = decode("Graphics/5_Game/12_Lane/Background_Main.png") ?: gogoLaneBitmap
+                laneSubBitmap = decode("Graphics/5_Game/12_Lane/Background_Sub.png")
+                branchBitmaps = arrayOf("Base_Normal", "Base_Expert", "Base_Master", "Text_Normal", "Text_Expert", "Text_Master")
+                    .map { decode("Graphics/5_Game/12_Lane/$it.png") }.toTypedArray()
+                compatibilityBitmaps = arrayOf("Bar_Branch", "6_Taiko/LevelUp", "6_Taiko/LevelDown", "7_Gauge/Norma_Base", "7_Gauge/Killzone", "10_Effects/Hit/Bomb")
+                    .map { decode("Graphics/5_Game/$it.png") }.toTypedArray() + arrayOf<Bitmap?>(null)
                 gaugeBaseBitmap = decode("Graphics/5_Game/7_Gauge/1P_Base.png")
                 gaugeFillBitmap = decode("Graphics/5_Game/7_Gauge/1P.png")
                 gaugeClearBitmap = decode("Graphics/5_Game/7_Gauge/Clear.png")
@@ -786,11 +988,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                             "judge=${judgePopupBitmap?.width ?: 0}x${judgePopupBitmap?.height ?: 0}",
                     )
                 }
-                val baseLayout = File(skinDir, "TjaPocketGameplay.ini").takeIf { it.isFile }?.readText()
-                    ?: assets.open("layout/gameplay.ini").bufferedReader().use { it.readText() }
+                val baseLayout = File(skinDir, "TjaPocketGameplay.ini")
+                    .takeIf { it.isFile }?.readText().orEmpty()
                 val overlay = File(skinDir, "TjaPocketConfig.ini").takeIf { it.isFile }
                     ?.runCatching { readText() }?.getOrNull().orEmpty()
-                layout = if (overlay.isBlank()) baseLayout else "$baseLayout\n$overlay"
+                sessionNoteOffsetMs = NativePlayerPreferences.noteOffset(this)
+                layout = (if (overlay.isBlank()) baseLayout else "$baseLayout\n$overlay") + NativePlayerPreferences.layoutSettings(this, sessionNoteOffsetMs) + (chartPath?.let { "\nchart_path=$it\n" } ?: "")
                 sessionLeadInMs = leadIn
                 android.util.Log.i("TjaSlice", "courseIndex=$courseIndex")
                 createdHandle = NativeBridge.nativeCreateSession(
@@ -803,14 +1006,45 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     autoPlay,
                     leadIn,
                     courseIndex,
+                    PlayOptionPreferences.options(this@NativeGameActivity, autoPlay),
+                    getSystemService(AudioManager::class.java)
+                        ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+                        ?.toIntOrNull()
+                        ?.takeIf { it in 8000..192000 } ?: 48000,
                 )
+                compatibilityBitmaps[6] = NativeBridge.nativeRunnerPath(createdHandle)?.let { decode(it) }
+                drumAudio = NativeDrumAudio.prepare(createdHandle)
                 NativeBridge.nativeUnsupportedCommands(createdHandle)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { commands ->
                         android.util.Log.w("TjaCompatibility", "OpenTaiko effects not implemented: $commands")
                     }
+                // Warm the result scene's glyph caches while the loading scene
+                // is still up; otherwise the ending→result swap hitches on
+                // first-use rasterization (measured ~550 ms on this device).
+                runCatching {
+                    val metrics = resources.displayMetrics
+                    val (warmWidth, warmHeight) = viewportRenderResolution(
+                        configuredRenderWidth,
+                        configuredRenderHeight,
+                        metrics.widthPixels,
+                        metrics.heightPixels,
+                    )
+                    NativeBridge.nativePrewarmResult(createdHandle, warmWidth, warmHeight)
+                }
                 val backgroundPaths = NativeBridge.nativeBackgroundSpritePaths(createdHandle).orEmpty()
-                backgroundSpriteBitmaps = loadBackgroundSpriteBitmaps(skinDir, backgroundPaths)
+                val displaySettings = FloatArray(6)
+                NativeBridge.nativeGameplayDisplaySettings(createdHandle, displaySettings)
+                val logicalWidth = displaySettings[0].takeIf { it.isFinite() && it > 0f } ?: resolutionX
+                val logicalHeight = displaySettings[1].takeIf { it.isFinite() && it > 0f } ?: resolutionY
+                backgroundSpriteBitmaps = loadBackgroundSpriteBitmaps(
+                    skinDir,
+                    backgroundPaths,
+                    renderWidth,
+                    renderHeight,
+                    logicalWidth,
+                    logicalHeight,
+                )
                 android.util.Log.i(
                     "TjaSlice",
                     "sessionHandle=$createdHandle surfaceValid=${surface.holder.surface.isValid}",
@@ -851,9 +1085,13 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         else -> {
                             handle = createdHandle
                             applyRenderSize(layout)
-                            touchDrum?.visibility =
-                                if (touchDrumVisible) android.view.View.VISIBLE else android.view.View.GONE
-                            pauseButton?.visibility = android.view.View.VISIBLE
+                            applyGameplayDisplaySettings(handle)
+                            stageHost.setDesignResolution(resolutionX.toInt(), resolutionY.toInt())
+                            // Keep the lower drum visible as the stage changes.
+                            touchDrum?.visibility = android.view.View.VISIBLE
+                            pauseButton?.visibility = if (loadingTransitionView == null) {
+                                android.view.View.VISIBLE
+                            } else android.view.View.INVISIBLE
                             accepted.set(true)
                             startWhenDisplayReady()
                         }
@@ -871,13 +1109,25 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun recycleUnstartedGameBitmaps() {
+        drumAudio?.close()
+        drumAudio = null
         listOfNotNull(
             notesBitmap,
             senoteBitmap,
             senoteExtensionBitmap,
             soulExplosionBitmap,
+            hitExplosionBitmap,
+            hitExplosionBigBitmap,
+            gogoFireBitmap,
+            gaugeSoulFireBitmap,
+            gaugeLineBitmap,
+            gogoSplashBitmap,
+            scoreRankPopupBitmap,
             chipEffectBitmap,
             gogoLaneBitmap,
+            laneFrameBitmap,
+            laneMainBitmap,
+            laneSubBitmap,
             gaugeBaseBitmap,
             gaugeFillBitmap,
             gaugeClearBitmap,
@@ -902,9 +1152,31 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             kusudamaBitmap,
             fuseRollBitmap,
             barBitmap,
+            fuseBalloonFrameBitmap,
+            fuseBalloonNumberBitmap,
+            kusudamaNumberBitmap,
+            balloonPuchiBitmap,
         ).forEach { runCatching { it.recycle() } }
+        gaugeRainbowBitmaps.forEach { runCatching { it.recycle() } }
+        gaugeRainbowBitmaps = emptyArray()
+        compatibilityBitmaps.forEach { runCatching { it?.recycle() } }
+        compatibilityBitmaps = emptyArray()
+        branchBitmaps.forEach { runCatching { it?.recycle() } }
+        branchBitmaps = emptyArray()
+        endingSpriteBitmaps.forEach { runCatching { it.recycle() } }
+        endingSpriteBitmaps = emptyArray()
         backgroundSpriteBitmaps.forEach { bitmap -> bitmap?.let { runCatching { it.recycle() } } }
         backgroundSpriteBitmaps = emptyArray()
+        backgroundSpriteSourceScaleX = FloatArray(0)
+        backgroundSpriteSourceScaleY = FloatArray(0)
+        hitFaceBitmaps.forEach { bitmap -> bitmap?.let { runCatching { it.recycle() } } }
+        hitFaceBitmaps = emptyArray()
+        balloonCharaBitmaps.forEach { bitmap -> bitmap?.let { runCatching { it.recycle() } } }
+        balloonCharaBitmaps = emptyArray()
+        laneFlashBitmaps.forEach { bitmap -> bitmap?.let { runCatching { it.recycle() } } }
+        laneFlashBitmaps = emptyArray()
+        kusudamaCharaBitmaps.forEach { bitmap -> bitmap?.let { runCatching { it.recycle() } } }
+        kusudamaCharaBitmaps = emptyArray()
     }
 
     /** Copies the bundled OpenTaiko skin assets to filesDir once. Extraction
@@ -914,21 +1186,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private fun gpuNoteTexturesAvailable(): Boolean =
         // Rust emits optional actors only when that skin supplies their assets.
-        // A missing modern-only image must not disable all legacy note sprites.
-        // Each submitted command still validates its actual bitmap; unsupported
-        // commands trigger the existing CPU fallback, never a silent skip.
+        // Each submitted command still validates its bitmap and falls back to
+        // raster rendering; unsupported sprites are never silently skipped.
         notesBitmap != null && barBitmap != null
 
     private fun gpuBackgroundTexturesAvailable(): Boolean =
         backgroundSpriteBitmaps.isNotEmpty() && backgroundSpriteBitmaps.all { it != null }
 
     private fun gameplaySpriteBitmap(slot: Int): Bitmap? = when (slot) {
+        in 1407 until (1407 + endingSpriteBitmaps.size) -> endingSpriteBitmaps[slot - 1407]
         0 -> notesBitmap
         1 -> senoteBitmap
         2 -> senoteExtensionBitmap
         3 -> soulExplosionBitmap
         4 -> chipEffectBitmap
         5 -> gogoLaneBitmap
+        in 1267..1269 -> laneFlashBitmaps.getOrNull(slot - 1267)
+        1270, 1273 -> laneFrameBitmap
+        in 1606..1612 -> compatibilityBitmaps.getOrNull(slot - 1606)
+        in 1600..1605 -> branchBitmaps.getOrNull(slot - 1600)
+        1271 -> laneMainBitmap
+        1272 -> laneSubBitmap
+        1274 -> gogoFireBitmap
+        1275 -> gogoSplashBitmap
+        1276 -> scoreRankPopupBitmap
+        1277 -> gaugeSoulFireBitmap
+        in 1278..1405 -> gaugeRainbowBitmaps.getOrNull(slot - 1278)
+        1406 -> gaugeLineBitmap
         6 -> gaugeBaseBitmap
         7 -> gaugeFillBitmap
         8 -> gaugeClearBitmap
@@ -960,8 +1244,27 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         162 -> fifoBgWaitBitmap
         163 -> fifoPlateBitmap
         164 -> fifoCharaBitmap
+        165 -> hitExplosionBitmap
+        166 -> hitExplosionBigBitmap
+        167 -> panelLabelsBitmap
+        228 -> taikoHudBitmap
+        229 -> rollFrameBitmap
+        230 -> balloonFrameBitmap
+        231 -> rollNumberBitmap
+        158 -> balloonPuchiBitmap
+        in 232..237 -> balloonBreakingBitmaps.getOrNull(slot - 232)
+        239 -> fireworksBitmap
+        238 -> balloonRainbowBitmap
+        in 240..623 -> balloonCharaBitmaps.getOrNull(slot - 240)
+        624 -> fuseBalloonFrameBitmap
+        625 -> fuseBalloonNumberBitmap
+        626 -> kusudamaNumberBitmap
+        in 627..1138 -> kusudamaCharaBitmaps.getOrNull(slot - 627)
+        in 168..227 -> hitFaceBitmaps.getOrNull(slot - 168)
         in BACKGROUND_SPRITE_FIRST_SLOT until BACKGROUND_SPRITE_FIRST_SLOT + backgroundSpriteBitmaps.size ->
             backgroundSpriteBitmaps[slot - BACKGROUND_SPRITE_FIRST_SLOT]
+        in KUSUDAMA_LUA_FIRST_SLOT until KUSUDAMA_LUA_FIRST_SLOT + backgroundSpriteBitmaps.size ->
+            backgroundSpriteBitmaps[slot - KUSUDAMA_LUA_FIRST_SLOT]
         else -> null
     }
 
@@ -974,7 +1277,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun drawHardwareSpriteCommand(
-        canvas: android.graphics.Canvas,
+        canvas: android.graphics.Canvas?,
         paint: Paint,
         source: Rect,
         destination: RectF,
@@ -984,8 +1287,10 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     ): Boolean {
         val slot = commands[base].roundToInt()
         val isBackground = isBackgroundSpriteSlot(slot, backgroundSpriteBitmaps.size)
-        val texture = gameplaySpriteBitmap(slot) ?: return false
-        val blendMode = if (isBackground) commands[base + 15].roundToInt() else 0
+        val texture = gameplaySpriteBitmap(slot)
+        if (texture == null) return false
+        val flags = commands[base + 15].roundToInt()
+        val blendMode = gameplaySpriteBlendCode(flags, isBackground)
         if (!isHardwareBackgroundBlendCodeSupported(blendMode) ||
             blendMode !in spriteBlendXferModes.indices
         ) return false
@@ -993,13 +1298,21 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val sourceY = commands[base + 4].roundToInt()
         val sourceWidth = commands[base + 5].roundToInt()
         val sourceHeight = commands[base + 6].roundToInt()
+        val sourceIndex = gameplayCatalogTextureIndex(slot, backgroundSpriteBitmaps.size)
+        val sourceScaleX = if (sourceIndex >= 0) backgroundSpriteSourceScaleX.getOrElse(sourceIndex) { 1f } else 1f
+        val sourceScaleY = if (sourceIndex >= 0) backgroundSpriteSourceScaleY.getOrElse(sourceIndex) { 1f } else 1f
+        val scaledSourceX = (sourceX * sourceScaleX).roundToInt()
+        val scaledSourceY = (sourceY * sourceScaleY).roundToInt()
+        val scaledSourceRight = ((sourceX + sourceWidth) * sourceScaleX).roundToInt()
+        val scaledSourceBottom = ((sourceY + sourceHeight) * sourceScaleY).roundToInt()
         if (sourceWidth <= 0 || sourceHeight <= 0 ||
-            sourceX < 0 || sourceY < 0 ||
-            sourceX + sourceWidth > texture.width ||
-            sourceY + sourceHeight > texture.height
+            scaledSourceX < 0 || scaledSourceY < 0 ||
+            scaledSourceRight > texture.width ||
+            scaledSourceBottom > texture.height ||
+            scaledSourceRight <= scaledSourceX || scaledSourceBottom <= scaledSourceY
         ) return false
 
-        source.set(sourceX, sourceY, sourceX + sourceWidth, sourceY + sourceHeight)
+        source.set(scaledSourceX, scaledSourceY, scaledSourceRight, scaledSourceBottom)
         val anchorMs = commands[base + 11]
         val x = extrapolateSpriteCoordinate(
             commands[base + 1], commands[base + 12], anchorMs, spriteNowMs,
@@ -1008,17 +1321,22 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             commands[base + 2], commands[base + 13], anchorMs, spriteNowMs,
         )
         destination.set(x, y, x + commands[base + 7], y + commands[base + 8])
+        // The raster worker uses the same bitmap/crop/blend validation before
+        // publishing a frame, so a failed upload cannot erase a CPU actor.
+        if (canvas == null) return true
         paint.alpha = (commands[base + 9] * 255f).roundToInt().coerceIn(0, 255)
         paint.colorFilter = spriteTintFilter(commands[base + 10].roundToInt())
-        paint.xfermode = if (isBackground) spriteBlendXferModes[blendMode] else null
+        paint.xfermode = spriteBlendXferModes[blendMode]
         val rotation = commands[base + 14]
-        val flipX = !isBackground && commands[base + 15] >= 0.5f
+        val flipX = gameplaySpriteFlipX(flags, isBackground)
         if (rotation != 0f || flipX) {
             val centerX = destination.centerX()
             val centerY = destination.centerY()
             val saveCount = canvas.save()
-            if (flipX) canvas.scale(-1f, 1f, centerX, centerY)
             if (rotation != 0f) canvas.rotate(rotation, centerX, centerY)
+            // Canvas concatenates on the right: R * F mirrors local sprite
+            // coordinates before rotation, matching CTexture and the CPU path.
+            if (flipX) canvas.scale(-1f, 1f, centerX, centerY)
             canvas.drawBitmap(texture, source, destination, paint)
             canvas.restoreToCount(saveCount)
         } else {
@@ -1027,6 +1345,65 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         paint.alpha = 255
         paint.colorFilter = null
         paint.xfermode = null
+        if (BuildConfig.DEBUG && slot in 1603..1605 && commands[base + 9] >= 0.99f) {
+            val route = slot - 1603
+            if (presentedBranchRoute != route) {
+                presentedBranchRoute = route
+                android.util.Log.i("TjaBranch", "presented route=$route audioMs=$spriteNowMs")
+            }
+        }
+        if (BuildConfig.DEBUG && slot == 1275) {
+            val frame = sourceX / sourceWidth
+            val bit = 1 shl frame
+            if ((presentedGogoSplashMask and bit) == 0) {
+                presentedGogoSplashMask = presentedGogoSplashMask or bit
+                android.util.Log.i("TjaGogoSplash","presented frame=$frame audioMs=$spriteNowMs")
+            }
+        }
+        if (BuildConfig.DEBUG && slot == 1277) {
+            val frame = sourceX / sourceWidth
+            val bit = 1 shl frame
+            if ((presentedGaugeFireMask and bit) == 0) {
+                presentedGaugeFireMask = presentedGaugeFireMask or bit
+                android.util.Log.i("TjaGaugeFire", "presented frame=$frame source=$source destination=$destination audioMs=$spriteNowMs")
+            }
+        }
+        if (BuildConfig.DEBUG && slot in 160..164) {
+            val bit = 1 shl (slot - 160)
+            if ((presentedFifoMask and bit) == 0) {
+                presentedFifoMask = presentedFifoMask or bit
+                android.util.Log.i("TjaFifoFrame", "presented slot=$slot source=$source destination=$destination audioMs=$spriteNowMs")
+            }
+        }
+        if (BuildConfig.DEBUG && slot in 165..166) {
+            val bit = 1 shl (slot - 165)
+            if ((presentedHitEffectMask and bit) == 0) {
+                presentedHitEffectMask = presentedHitEffectMask or bit
+                android.util.Log.i("TjaHitImpact", "presented slot=$slot source=$sourceX,$sourceY,$sourceWidth,$sourceHeight blend=$blendMode destination=$destination")
+            }
+        }
+        if (BuildConfig.DEBUG && slot == 23) {
+            val row = sourceY / sourceHeight
+            val bit = 1 shl row
+            if ((presentedJudgeRowMask and bit) == 0) {
+                presentedJudgeRowMask = presentedJudgeRowMask or bit
+                android.util.Log.i("TjaJudgePopup", "presented row=$row source=$sourceX,$sourceY,$sourceWidth,$sourceHeight destination=$destination")
+            }
+        }
+        if (BuildConfig.DEBUG && slot in 168..227) {
+            val kind = (slot - 168) / 15
+            val bit = 1 shl kind
+            if ((presentedHitFaceMask and bit) == 0) {
+                presentedHitFaceMask = presentedHitFaceMask or bit
+                android.util.Log.i("TjaHitFace", "presented kind=$kind frame=${(slot - 168) % 15} source=$sourceWidth,$sourceHeight destination=$destination")
+            }
+        }
+        if (BuildConfig.DEBUG && spriteDiagnosticsEnabled && slot == 7 && presentedGaugeWidths.add(sourceWidth)) {
+            android.util.Log.i("TjaGaugeTick", "presented width=$sourceWidth textureWidth=${texture.width} destination=$destination")
+        }
+        if (BuildConfig.DEBUG && slot in 229..1138 && presentedRollSlots.add(slot)) {
+            android.util.Log.i("TjaRollSprite", "presented slot=$slot source=$sourceX,$sourceY,$sourceWidth,$sourceHeight blend=$blendMode destination=$destination")
+        }
         return true
     }
 
@@ -1044,7 +1421,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             val base = index * noteSpriteStride
             val slot = commands[base].roundToInt()
             val isBackground = isBackgroundSpriteSlot(slot, backgroundSpriteBitmaps.size)
-            if (isBackground != backgroundOnly || (!backgroundOnly && slot == 5)) continue
+            if (isBackground != backgroundOnly || (!backgroundOnly && (isGameplayLaneUnderlaySlot(slot)))) continue
             drawHardwareSpriteCommand(
                 canvas,
                 paint,
@@ -1054,6 +1431,17 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 base,
                 spriteNowMs,
             )
+            // Mtaiko pads precede the course/nameplate, as in CActImplMtaiko.
+            if (!backgroundOnly && slot in 10..11 &&
+                (index + 1 == count || commands[base + noteSpriteStride].roundToInt() !in 10..11)) {
+                taikoLabelsBitmap?.let { bitmap ->
+                    paint.alpha = 255
+                    paint.colorFilter = null
+                    canvas.drawBitmap(bitmap, 0f, 0f, paint)
+                }
+            }
+            val nextSlot = if (index + 1 < count) commands[base + noteSpriteStride].roundToInt() else -1
+            if (!backgroundOnly && isGameplayCharacterBoundary(slot, nextSlot)) drawGameplayCharacters(canvas)
         }
     }
 
@@ -1061,7 +1449,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val playedFrames = audioHeadClock.samplePlayedFrames()
         if (playedFrames < 0L) return NativeBridge.nativeNowMs(handle).toFloat()
         val rate = audioRate.coerceAtLeast(1)
-        return (playedFrames * 1000.0 / rate - sessionLeadInMs).toFloat()
+        return gameplayAudioTimeMs(playedFrames, rate, sessionLeadInMs, sessionNoteOffsetMs)
     }
 
     private fun readOrNull(path: String?): ByteArray? =
@@ -1071,9 +1459,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         path?.let { runCatching { File(it).readBytes() }.getOrNull() }
             ?: runCatching { assets.open(asset).use { it.readBytes() } }.getOrDefault(ByteArray(0))
 
+    private fun decodeSkinFile(path: String, options: BitmapFactory.Options? = null): Bitmap? =
+        BitmapFactory.decodeFile(NativeBridge.nativeLocalizedAssetPath(path), options)
+
     private fun loadSkinBitmap(skinDir: String, relativePath: String): Bitmap? =
         runCatching {
-            BitmapFactory.decodeFile(
+            decodeSkinFile(
                 File(skinDir, relativePath).absolutePath,
                 BitmapFactory.Options().apply {
                     inScaled = false
@@ -1082,13 +1473,77 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             )
         }.getOrNull()?.apply { prepareToDraw() }
 
-    private fun loadBackgroundSpriteBitmaps(skinDir: String, paths: Array<out String>): Array<Bitmap?> {
-        if (paths.isEmpty() || paths.size > MAX_BACKGROUND_SPRITE_TEXTURES) return emptyArray()
+    private fun loadBackgroundSpriteBitmaps(
+        skinDir: String,
+        paths: Array<out String>,
+        targetWidth: Int,
+        targetHeight: Int,
+        logicalWidth: Float,
+        logicalHeight: Float,
+    ): Array<Bitmap?> {
+        backgroundSpriteSourceScaleX = FloatArray(0)
+        backgroundSpriteSourceScaleY = FloatArray(0)
+        if (paths.isEmpty() || paths.size > MAX_BACKGROUND_SPRITE_TEXTURES ||
+            targetWidth <= 0 || targetHeight <= 0
+        ) return emptyArray()
         val root = runCatching { File(skinDir).canonicalFile }.getOrNull() ?: return emptyArray()
-        val result = ArrayList<Bitmap>(paths.size)
-        var totalPixels = 0L
+        val rootPath = root.path.let {
+            if (it.endsWith(File.separatorChar)) it else it + File.separator
+        }
+        val renderScale = minOf(
+            1f,
+            targetWidth / logicalWidth.coerceAtLeast(1f),
+            targetHeight / logicalHeight.coerceAtLeast(1f),
+        )
+        val specs = ArrayList<BackgroundSpriteSpec>(paths.size)
+        var predictedPixels = 0L
         for (relativePath in paths) {
-            val bitmap = loadBackgroundSpriteBitmap(root, relativePath)
+            val file = runCatching { File(root, relativePath).canonicalFile }.getOrNull() ?: return emptyArray()
+            if (!file.path.startsWith(rootPath)) return emptyArray()
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            decodeSkinFile(file.absolutePath, bounds)
+            val width = bounds.outWidth
+            val height = bounds.outHeight
+            val sourcePixels = width.toLong() * height
+            if (width <= 0 || height <= 0 || sourcePixels > MAX_BACKGROUND_SPRITE_SOURCE_PIXELS) {
+                return emptyArray()
+            }
+            val outputScale = renderScale
+            predictedPixels +=
+                (width * outputScale).roundToInt().coerceAtLeast(1).toLong() *
+                    (height * outputScale).roundToInt().coerceAtLeast(1)
+            specs += BackgroundSpriteSpec(file, width, height, outputScale)
+        }
+
+        var budgetScale = minOf(
+            1.0,
+            kotlin.math.sqrt(MAX_BACKGROUND_SPRITE_PIXELS.toDouble() / predictedPixels.coerceAtLeast(1L)),
+        ).toFloat()
+        var outputPixels = 0L
+        var attempt = 0
+        while (attempt < 6) {
+            outputPixels = specs.sumOf { spec ->
+                (spec.width * spec.scale * budgetScale).roundToInt().coerceAtLeast(1).toLong() *
+                    (spec.height * spec.scale * budgetScale).roundToInt().coerceAtLeast(1)
+            }
+            if (outputPixels <= MAX_BACKGROUND_SPRITE_PIXELS) break
+            budgetScale *= kotlin.math.sqrt(
+                MAX_BACKGROUND_SPRITE_PIXELS.toDouble() / outputPixels,
+            ).toFloat() * 0.999f
+            attempt++
+        }
+        outputPixels = specs.sumOf { spec ->
+            (spec.width * spec.scale * budgetScale).roundToInt().coerceAtLeast(1).toLong() *
+                (spec.height * spec.scale * budgetScale).roundToInt().coerceAtLeast(1)
+        }
+        if (outputPixels > MAX_BACKGROUND_SPRITE_PIXELS) return emptyArray()
+
+        val result = ArrayList<Bitmap>(paths.size)
+        val scaleX = FloatArray(paths.size)
+        val scaleY = FloatArray(paths.size)
+        var totalPixels = 0L
+        for ((index, spec) in specs.withIndex()) {
+            val bitmap = loadBackgroundSpriteBitmap(spec, budgetScale)
             if (bitmap == null) {
                 result.forEach(Bitmap::recycle)
                 return emptyArray()
@@ -1099,31 +1554,129 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 result.forEach(Bitmap::recycle)
                 return emptyArray()
             }
+            scaleX[index] = bitmap.width.toFloat() / spec.width
+            scaleY[index] = bitmap.height.toFloat() / spec.height
             result += bitmap
+        }
+        backgroundSpriteSourceScaleX = scaleX
+        backgroundSpriteSourceScaleY = scaleY
+        if (BuildConfig.DEBUG) {
+            android.util.Log.i(
+                "TjaBackgroundTextures",
+                "loaded=${result.size} pixels=$totalPixels scale=${scaleX.minOrNull() ?: 1f}..${scaleX.maxOrNull() ?: 1f}",
+            )
         }
         return result.toTypedArray()
     }
 
-    private fun loadBackgroundSpriteBitmap(skinRoot: File, relativePath: String): Bitmap? =
+    private data class BackgroundSpriteSpec(
+        val file: File,
+        val width: Int,
+        val height: Int,
+        val scale: Float,
+    )
+
+    private fun loadBackgroundSpriteBitmap(spec: BackgroundSpriteSpec, budgetScale: Float): Bitmap? =
         runCatching {
-            val file = File(skinRoot, relativePath).canonicalFile
-            val rootPath = skinRoot.path.let {
-                if (it.endsWith(File.separatorChar)) it else it + File.separator
+            val outputScale = spec.scale * budgetScale
+            val outputWidth = (spec.width * outputScale).roundToInt().coerceAtLeast(1)
+            val outputHeight = (spec.height * outputScale).roundToInt().coerceAtLeast(1)
+            var inSampleSize = 1
+            while (
+                (spec.width.toLong() + inSampleSize - 1) / inSampleSize > outputWidth * 2L ||
+                (spec.height.toLong() + inSampleSize - 1) / inSampleSize > outputHeight * 2L
+            ) {
+                if (inSampleSize >= (1 shl 29)) return null
+                inSampleSize *= 2
             }
-            if (!file.path.startsWith(rootPath)) return null
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
-                bounds.outWidth.toLong() * bounds.outHeight > MAX_BACKGROUND_SPRITE_PIXELS
-            ) return null
-            BitmapFactory.decodeFile(
-                file.absolutePath,
+            val decoded = decodeSkinFile(
+                spec.file.absolutePath,
                 BitmapFactory.Options().apply {
                     inScaled = false
                     inPreferredConfig = Bitmap.Config.ARGB_8888
+                    this.inSampleSize = inSampleSize
                 },
-            )?.apply { prepareToDraw() }
+            ) ?: return null
+            val scaled = if (decoded.width == outputWidth && decoded.height == outputHeight) {
+                decoded
+            } else {
+                Bitmap.createScaledBitmap(decoded, outputWidth, outputHeight, true).also {
+                    if (it !== decoded) decoded.recycle()
+                }
+            }
+            scaled.prepareToDraw()
+            scaled
         }.getOrNull()
+
+    private fun newGameplayAudioTrack(sampleRate: Int, minimumBufferBytes: Int): AudioTrack {
+        val audioManager = getSystemService(AudioManager::class.java)
+        val framesPerBurst = audioManager
+            ?.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
+            ?.toIntOrNull()
+            ?.takeIf { it > 0 }
+        val outputSampleRate = audioManager
+            ?.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
+            ?.toIntOrNull()
+        val minimumBufferFrames = minimumBufferBytes / BYTES_PER_STEREO_FRAME
+        audioWriteBlockFrames = gameplayAudioWriteFrames(framesPerBurst, AUDIO_BLOCK_FRAMES)
+        val requestedBufferFrames = gameplayAudioBufferFrames(
+            framesPerBurst,
+            minimumBufferFrames,
+            audioWriteBlockFrames,
+        )
+        val builder = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build(),
+            )
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(minimumBufferBytes)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
+
+        val track = builder.build()
+        // Screen/audio capture can route USAGE_GAME to a normal mixer. Its
+        // wake-up period is larger than the advertised FAST output burst.
+        val sinkBufferFrames = gameplayAudioSinkBufferFrames(
+            requestedBufferFrames, minimumBufferFrames,
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                track.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY,
+        )
+        val appliedBufferFrames = track.setBufferSizeInFrames(sinkBufferFrames)
+        if (appliedBufferFrames < 0) {
+            android.util.Log.w(
+                "TjaAudioSink",
+                "buffer resize failed requested=$requestedBufferFrames error=$appliedBufferFrames; " +
+                    "keeping ${track.bufferSizeInFrames} frames",
+            )
+        }
+        if (BuildConfig.DEBUG) {
+            val performanceMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                track.performanceMode
+            } else {
+                AudioTrack.PERFORMANCE_MODE_NONE
+            }
+            android.util.Log.i(
+                "TjaAudioSink",
+                "sampleRate=$sampleRate outputSampleRate=${outputSampleRate ?: 0} " +
+                    "burstFrames=${framesPerBurst ?: 0} " +
+                    "requestedBufferFrames=$requestedBufferFrames " +
+                    "bufferFrames=${track.bufferSizeInFrames} capacityFrames=${track.bufferCapacityInFrames} " +
+                    "performanceMode=$performanceMode",
+            )
+        }
+        return track
+    }
 
     private fun startAudioAndRender() {
         if (handle == 0L || playing || paused) {
@@ -1135,18 +1688,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             return
         }
         synchronized(audioTrackLock) { playing = true }
+        settingsChrome?.visibility = android.view.View.GONE
         requestHighRefresh(null)
-        val rasterSize = renderResolutionForRefreshRate(
+        val rasterSize = viewportRenderResolution(
             configuredRenderWidth,
             configuredRenderHeight,
-            requestedRefreshRate,
+            root.width,
+            root.height,
         )
         renderWidth = rasterSize.first
         renderHeight = rasterSize.second
+        taikoHudBitmap = Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888).also {
+            NativeBridge.nativeRenderStaticBitmap(handle, it, renderWidth, renderHeight, false, true)
+            it.prepareToDraw()
+        }
+        // Both flags request only Mtaiko's labels, for the post-pad pass.
+        taikoLabelsBitmap = Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888).also {
+            NativeBridge.nativeRenderStaticBitmap(handle, it, renderWidth, renderHeight, true, true)
+        }
+        panelLabelsBitmap = Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888).also {
+            NativeBridge.nativeRenderStaticBitmap(handle, it, renderWidth, renderHeight, true)
+            it.prepareToDraw()
+        }
         if (BuildConfig.DEBUG) {
             android.util.Log.i(
                 "TjaRefresh",
-                "raster=${renderWidth}x$renderHeight logical=${resolutionX.toInt()}x${resolutionY.toInt()}"
+                "raster=${renderWidth}x$renderHeight logical=${resolutionX.toInt()}x${resolutionY.toInt()} " +
+                    "viewport=${root.width}x${root.height} surface=${surface.width}x${surface.height}"
             )
         }
         dynamicSurfaceView.visibility = android.view.View.VISIBLE
@@ -1166,34 +1734,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         audioMinBuffer = minBuf
         var headBase = audioHeadBaseFrames
         val track = synchronized(audioTrackLock) {
-            val current = audioTrack ?: AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setBufferSizeInBytes(minBuf)
-                .build()
+            val current = audioTrack ?: newGameplayAudioTrack(rate, minBuf)
             audioTrack = current
             headBase = audioHeadBaseFrames
             audioHeadClock.replace(headBase) {
                 current.playbackHeadPosition.toLong() and 0xFFFF_FFFFL
             }
-            runCatching { current.play() }
+            if (current.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                runCatching { current.play() }
+            }
             current
         }
 
-        // Keep the write quantum small enough that the playback-head clock
-        // and Rust judgement loop are refreshed at sub-frame precision while
-        // retaining one reusable PCM buffer for the audio thread.
-        val shortBuf = ShortArray(AUDIO_BLOCK_FRAMES * 2)
+        // Write whole device bursts. A 192-frame write into Pixel's 240-frame
+        // single-burst queue repeatedly starves the sink and slows all voices.
+        val shortBuf = ShortArray(audioWriteBlockFrames * 2)
+        val drumCommands = FloatArray(256)
         var framesWritten = 0L
         var activeTrack = track
+        var audioTrackStarted = activeTrack.playState == AudioTrack.PLAYSTATE_PLAYING
         var lastAudioDiagNs = 0L
         thread(name = "tja-audio") {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
-            while (playing && !resultShown) {
+            while (playing) {
                 NativeBridge.nativeFill(handle, shortBuf)
+                drumAudio?.dispatch(handle, false, drumCommands)
                 var offset = 0
-                while (offset < shortBuf.size && playing && !resultShown) {
+                while (offset < shortBuf.size && playing) {
                     val n = activeTrack.write(shortBuf, offset, shortBuf.size - offset)
                     if (n < 0) {
                         // Device sink failed: rebuild the track so the clock and
@@ -1201,20 +1768,16 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         val recoveredHeadBase = headBase + framesWritten
                         framesWritten = 0
                         val previousTrack = activeTrack
-                        val rebuilt = AudioTrack.Builder()
-                            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT).setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                            .setTransferMode(AudioTrack.MODE_STREAM)
-                            .setBufferSizeInBytes(minBuf)
-                            .build()
+                        val rebuilt = newGameplayAudioTrack(rate, minBuf)
                         val swapped = synchronized(audioTrackLock) {
-                            if (!playing || resultShown || audioTrack !== previousTrack) {
+                            if (!playing || audioTrack !== previousTrack) {
                                 false
                             } else {
                                 runCatching { previousTrack.stop() }
                                 rebuilt.play()
                                 audioTrack = rebuilt
                                 activeTrack = rebuilt
+                                audioTrackStarted = true
                                 headBase = recoveredHeadBase
                                 audioHeadBaseFrames = headBase
                                 audioHeadClock.replace(headBase) {
@@ -1232,10 +1795,19 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     }
                     offset += n
                 }
-                if (!playing || resultShown) break
+                if (!playing) break
+                if (!audioTrackStarted) {
+                    synchronized(audioTrackLock) {
+                        if (playing && audioTrack === activeTrack) {
+                            runCatching { activeTrack.play() }
+                            audioTrackStarted = activeTrack.playState == AudioTrack.PLAYSTATE_PLAYING
+                        }
+                    }
+                }
                 framesWritten += (shortBuf.size / 2).toLong()
                 val head = headBase + (activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
                 NativeBridge.nativeReportPlayed(handle, head)
+                drumAudio?.dispatch(handle, false, drumCommands)
                 // The audio head is the authoritative gameplay clock. Do not
                 // wait for a slow full-resolution raster pass to notice #END;
                 // that would leave the chart finished while the result
@@ -1243,25 +1815,35 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 requestResultIfEnded()
                 val nowNs = System.nanoTime()
                 if (BuildConfig.DEBUG && (lastAudioDiagNs == 0L || nowNs - lastAudioDiagNs >= 1_000_000_000L)) {
-                    val diag = LongArray(11)
+                    val diag = LongArray(14)
                     NativeBridge.nativeAudioDiag(handle, diag)
+                    val voiceDiag = IntArray(5)
+                    NativeBridge.nativeDiag(handle, voiceDiag)
                     val rate = diag[0].coerceAtLeast(1L)
                     val nowMs = Double.fromBits(diag[6])
                     val chartEndMs = Double.fromBits(diag[7])
-                    val heardSongMs = -sessionLeadInMs + head * 1000.0 / rate
+                    val heardSongMs = gameplayAudioTimeMs(head, rate.toInt(), sessionLeadInMs, sessionNoteOffsetMs).toDouble()
                     val streamDriftMs = nowMs - heardSongMs
                     val expectedMixFrame = (diag[1] - (sessionLeadInMs * rate / 1000.0).roundToLong())
                         .coerceAtLeast(0L)
                         .coerceAtMost(diag[5])
                     val mixFrameError = diag[4] - expectedMixFrame
+                    val underruns = activeTrack.underrunCount
+                    drumAudio?.logDiagnostics()
+                    if (resultShown) {
+                        val nonzero = shortBuf.count { it.toInt() != 0 }
+                        android.util.Log.i("TjaResultAudio", "written=$framesWritten played=$head nonzero=$nonzero/${shortBuf.size} underruns=$underruns")
+                    }
                     android.util.Log.i(
                         "TjaAudioClock",
                         "rate=$rate written=${diag[1]} played=${diag[2]} buffered=${diag[3]} " +
+                            "underruns=$underruns " +
                             "mix=${diag[4]}/${diag[5]} nowMs=${"%.3f".format(java.util.Locale.US, nowMs)} " +
                             "heardMs=${"%.3f".format(java.util.Locale.US, heardSongMs)} " +
                             "driftMs=${"%.3f".format(java.util.Locale.US, streamDriftMs)} " +
                         "mixFrameError=$mixFrameError chartEndMs=${"%.3f".format(java.util.Locale.US, chartEndMs)} " +
-                            "seTriggers=${diag[8]} seLoaded=${diag[9]} seMixedFrames=${diag[10]}"
+                            "seTriggers=${diag[8]} seLoaded=${diag[9]} seMixedFrames=${diag[10]} comboVoices=${voiceDiag[1]} " +
+                            "inputs=${diag[11]} maxInputAgeMs=${Double.fromBits(diag[12])} dispatchLagMs=${Double.fromBits(diag[13])}"
                     )
                     lastAudioDiagNs = nowNs
                 }
@@ -1272,19 +1854,29 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         // array lazy as a safe fallback for devices that reject a software
         // ARGB_8888 lock; the animated background is a separate full-screen
         // layer.
+        val skinHealthy = NativeBridge.nativeSkinError(handle).isNullOrBlank()
         hardwareSpriteMode = hardwareSpriteModeEnabled(
             gpuNoteTexturesAvailable(),
-            NativeBridge.nativeSkinError(handle).isNullOrBlank(),
+            skinHealthy,
             hardwareSpriteFallbackRequired,
         )
+        gpuEndingEnabled = gpuEndingEnabled && hardwareSpriteMode
+        backgroundSpriteCollectionEnabled =
+            hardwareBackgroundSpriteModeEnabled(gpuBackgroundTexturesAvailable(), skinHealthy)
         gpuBackgroundMode = false
+        gpuBackgroundModeRequested = false
         gpuBackgroundModeKnown = false
+        backgroundFallbackBitmap = null
+        cachedBackgroundSpriteCount = 0
         frameBitmaps = Array(3) {
             Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888)
         }
         laneBitmaps = if (hardwareSpriteMode) null else newLaneBitmapPool()
         backgroundBitmaps = Array(3) {
-            Bitmap.createBitmap(renderWidth, backgroundCropHeightPx(), Bitmap.Config.ARGB_8888)
+            Bitmap.createBitmap(backgroundRasterWidthPx(), backgroundRasterCropHeightPx(), Bitmap.Config.ARGB_8888)
+        }
+        characterBitmaps = Array(3) {
+            Bitmap.createBitmap(backgroundRasterWidthPx(),backgroundRasterCropHeightPx(),Bitmap.Config.ARGB_8888)
         }
         synchronized(frameLock) {
             displayedFrame = -1
@@ -1336,7 +1928,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         lastLaneTextureNs = 0L
         startRasterLoop()
         startBackgroundRasterLoop()
-        if (hardwareSpriteMode) startHardwareSpriteCollector()
+        if (hardwareSpriteMode || backgroundSpriteCollectionEnabled) startHardwareSpriteCollector()
         if (!hardwareSpriteMode) startLaneRasterLoop()
         startRenderLoop()
     }
@@ -1348,7 +1940,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private fun switchToSoftwareLaneFallback() {
         if (!hardwareSpriteMode) return
         hardwareSpriteMode = false
+        gpuEndingEnabled = false
+        restoreGameplayOverlayOrder()
+        backgroundSpriteCollectionEnabled = false
         gpuBackgroundMode = false
+        gpuBackgroundModeRequested = false
         hardwareSpriteFallbackRequired = true
         stopHardwareSpriteCollector()
         laneBitmaps = laneBitmaps ?: newLaneBitmapPool()
@@ -1375,6 +1971,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         rasterThread = null
         val bitmaps = frameBitmaps ?: return
         val frameCosts = frameRenderCostNs
+        val resultFlags = frameIsResult
+        val endingFlags = frameIsEnding
         val width = renderWidth
         val height = renderHeight
         val generation = rasterWorkerEpoch.current()
@@ -1389,7 +1987,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     val index = synchronized(frameLock) {
                         while (rasterActive && playing && rasterWorkerEpoch.isCurrent(generation)) {
                             val hasDemand = foregroundFrameRequest > consumedFrameRequest &&
-                                foregroundRasterNeedsFrame(resultShown, endingShown, staticPublished)
+                                foregroundRasterNeedsFrame(resultShown, endingShown && !gpuEndingEnabled, staticPublished)
                             if (hasDemand) {
                                 val candidate = firstAvailableRenderBuffer(
                                     bitmaps.size,
@@ -1411,14 +2009,16 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     if (index < 0) break
                     val bmp = bitmaps.getOrNull(index) ?: break
                     val renderStartNs = System.nanoTime()
-                    val direct = if (resultShown) {
+                    val renderingResult = resultShown
+                    val renderingEnding = endingShown
+                    val direct = if (renderingResult) {
                         NativeBridge.nativeRenderBitmap(handle, bmp, width, height)
                     } else {
-                        NativeBridge.nativeRenderStaticBitmap(handle, bmp, width, height)
+                        NativeBridge.nativeRenderStaticBitmap(handle, bmp, width, height, false)
                     }
                     if (!rasterWorkerEpoch.isCurrent(generation)) break
                     if (!direct) {
-                        if (resultShown) {
+                        if (renderingResult) {
                             val fallback = fallbackPixels ?: IntArray(width * height).also {
                                 fallbackPixels = it
                             }
@@ -1432,6 +2032,17 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                             bmp.eraseColor(android.graphics.Color.TRANSPARENT)
                         }
                     }
+                    if (!renderingResult && !renderingEnding && retainedGameplayStaticBitmap == null) {
+                        retainedGameplayStaticBitmap = bmp.copy(Bitmap.Config.ARGB_8888, false)
+                    }
+                    // A native result-boundary snapshot no longer contains
+                    // ending pixels. Keep the last presented ending until the
+                    // first result frame replaces it under the transition cover.
+                    if (!canPublishForegroundFrame(renderingResult, NativeBridge.nativeEndSeen(handle))) {
+                        synchronized(frameLock) { inFlightFrame = -1; frameLock.notifyAll() }
+                        requestResultIfEnded()
+                        continue
+                    }
                     val renderCostNs = System.nanoTime() - renderStartNs
                     synchronized(frameLock) {
                         if (rasterWorkerEpoch.isCurrent(generation)) {
@@ -1441,6 +2052,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                                 // frame is published; it becomes the next free buffer.
                                 readyFrame = index
                                 frameCosts[index] = renderCostNs
+                                resultFlags[index] = renderingResult
+                                endingFlags[index] = renderingEnding
                                 if (!resultShown) staticPublished = true
                             }
                         }
@@ -1471,10 +2084,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         }
         backgroundRasterThread = null
         val bitmaps = backgroundBitmaps ?: return
-        val width = renderWidth
-        val height = renderHeight
-        val cropHeight = backgroundCropHeightPx()
-        val cropTop = backgroundCropTopPx()
+        val characters = characterBitmaps ?: return
+        val width = backgroundRasterWidthPx()
+        val height = backgroundRasterLogicalHeightPx()
+        val cropHeight = backgroundRasterCropHeightPx()
+        val cropTop = backgroundRasterCropTopPx()
         val generation = backgroundWorkerEpoch.current()
         backgroundRasterActive = true
         val thread = thread(start = true, name = "tja-background-raster") {
@@ -1513,7 +2127,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     if (index < 0) break
                     val bitmap = bitmaps.getOrNull(index) ?: break
                     val renderStartNs = System.nanoTime()
-                    val direct = NativeBridge.nativeRenderBackgroundBitmap(
+                    // Background Lua runs on this lower-priority producer,
+                    // independently of the note/HUD command collector.
+                    if (backgroundSpriteCollectionEnabled) collectBackgroundSprites()
+                    val actorsOnly = gpuBackgroundMode
+                    var direct = NativeBridge.nativeRenderBackgroundBitmap(
                         handle,
                         bitmap,
                         width,
@@ -1521,8 +2139,24 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         width,
                         height,
                         cropTop,
+                        actorsOnly,
                     )
                     if (!backgroundWorkerEpoch.isCurrent(generation)) break
+                    val character = characters.getOrNull(index)
+                    if (direct && character != null) {
+                        direct = NativeBridge.nativeRenderBackgroundBitmap(handle,character,width,cropHeight,
+                            width,height,cropTop,true,true)
+                    }
+                    if (!backgroundWorkerEpoch.isCurrent(generation)) break
+                    if (direct && !actorsOnly && backgroundFallbackBitmap == null) {
+                        backgroundFallbackBitmap = runCatching {
+                            bitmap.copy(Bitmap.Config.ARGB_8888, false)?.also { it.prepareToDraw() }
+                        }.getOrNull()
+                        if (gpuBackgroundModeRequested && backgroundFallbackBitmap != null) {
+                            gpuBackgroundMode = true
+                            backgroundBitmapView.postInvalidateOnAnimation()
+                        }
+                    }
                     if (direct && BuildConfig.DEBUG) {
                         val now = System.nanoTime()
                         if (windowStartNs == 0L) windowStartNs = now
@@ -1533,7 +2167,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                             android.util.Log.i(
                                 "TjaBackgroundRate",
                                 "window=128 measuredHz=${"%.2f".format(java.util.Locale.US, windowFrames / elapsed)} " +
-                                    "lastRenderMs=${"%.3f".format(java.util.Locale.US, renderMs)}"
+                                    "lastRenderMs=${"%.3f".format(java.util.Locale.US, renderMs)} " +
+                                    "bitmap=${width}x${cropHeight}"
                             )
                             windowStartNs = now
                             windowFrames = 0
@@ -1547,6 +2182,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         if (backgroundWorkerEpoch.isCurrent(generation)) {
                             backgroundInFlightFrame = -1
                             if (direct && backgroundRasterActive && playing && !resultShown) {
+                                backgroundActorsOnly[index] = actorsOnly
                                 backgroundReadyFrame = index
                             }
                         }
@@ -1566,6 +2202,31 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             }
         }
         backgroundRasterThread = thread
+    }
+
+    private fun collectBackgroundSprites() {
+        val pool = backgroundSpriteFrames ?: return
+        val slot = pool.beginWrite() ?: return
+        val count = NativeBridge.nativeWriteHardwareSprites(handle, slot.commands,
+            renderWidth, renderHeight, true, backgroundOnly = true)
+        if (count >= 0) {
+            val hasBackground = containsBackgroundSprite(slot.commands, count, noteSpriteStride, backgroundSpriteBitmaps.size)
+            pool.publish(slot, count)
+            if (BuildConfig.DEBUG && (!gpuBackgroundModeKnown || gpuBackgroundModeRequested != hasBackground)) {
+                android.util.Log.i("TjaBackground", "renderer=${if (hasBackground) "hardware-sprites" else "cpu-raster"} spriteCount=$count independentNotes=true")
+            }
+            gpuBackgroundModeKnown = true
+            gpuBackgroundModeRequested = hasBackground
+            gpuBackgroundMode = hasBackground && backgroundFallbackBitmap != null
+        } else {
+            pool.cancelWrite(slot)
+            if (count != -2) {
+                android.util.Log.w("TjaBackground", "background sprite collection failed; using CPU raster")
+                backgroundSpriteCollectionEnabled = false
+                gpuBackgroundModeRequested = false
+                gpuBackgroundMode = false
+            }
+        }
     }
 
     /** Rasterize only the moving lane off the UI thread. Choreographer is the
@@ -1589,9 +2250,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         laneRasterActive = true
         val thread = thread(start = true, name = "tja-lane-raster") {
             try {
-                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY + 2) }
                 var consumedFrameRequest = synchronized(laneFrameLock) { laneFrameRequest }
                 var warned = false
+                val validationPaint = Paint()
+                val validationSource = Rect()
+                val validationDestination = RectF()
                 while (laneRasterActive && playing && !resultShown && laneWorkerEpoch.isCurrent(generation)) {
                     val index = synchronized(laneFrameLock) {
                         while (laneRasterActive && playing && !resultShown && laneWorkerEpoch.isCurrent(generation)) {
@@ -1619,6 +2283,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     if (index < 0) break
                     val bitmap = bitmaps.getOrNull(index) ?: break
                     val renderStartNs = System.nanoTime()
+                    var laneStageMeasured = false
                     val hardwareNoteCount = if (gpuNoteTexturesAvailable()) {
                         NativeBridge.nativeRenderLaneOverlayBitmapWithNoteSprites(
                             handle,
@@ -1630,20 +2295,62 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                             width,
                             height,
                             cropTop,
+                            separateDynamicOverlays = false,
                         )
                     } else -1
-                    val noteCount = if (hardwareNoteCount >= 0) {
+                    val separateFireworkCount = if (hardwareNoteCount < 0) {
+                        NativeBridge.nativeRenderLaneOverlayBitmapWithNoteSprites(
+                            handle,
+                            bitmap,
+                            sprites[index],
+                            laneStageTimesNs,
+                            width,
+                            cropHeight,
+                            width,
+                            height,
+                            cropTop,
+                            separateDynamicOverlays = true,
+                        ).also { if (it >= 0) laneStageMeasured = true }
+                    } else -1
+                    var noteCount = if (hardwareNoteCount >= 0) {
                         hardwareNoteCount
-                    } else if (NativeBridge.nativeRenderLaneOverlayBitmap(
+                    } else if (separateFireworkCount >= 0) {
+                        separateFireworkCount
+                    } else if (BuildConfig.DEBUG && NativeBridge.nativeRenderLaneOverlayBitmapWithTimings(
                         handle,
                         bitmap,
+                        laneStageTimesNs,
                         width,
                         cropHeight,
                         width,
                         height,
                         cropTop,
-                    )
+                    )) {
+                        laneStageMeasured = true
+                        0
+                    } else if (NativeBridge.nativeRenderLaneOverlayBitmap(
+                            handle,
+                            bitmap,
+                            width,
+                            cropHeight,
+                            width,
+                            height,
+                            cropTop,
+                        )
                     ) 0 else -1
+                    for (command in 0 until noteCount) {
+                        if (!drawHardwareSpriteCommand(
+                                null, validationPaint, validationSource, validationDestination,
+                                sprites[index], command * noteSpriteStride, 0f,
+                            )
+                        ) {
+                            noteCount = if (NativeBridge.nativeRenderLaneOverlayBitmap(
+                                    handle, bitmap, width, cropHeight, width, height, cropTop,
+                                )) 0 else -1
+                            laneStageMeasured = false
+                            break
+                        }
+                    }
                     val rendered = noteCount >= 0
                     if (!laneWorkerEpoch.isCurrent(generation)) break
                     if (rendered) {
@@ -1655,7 +2362,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     }
                     val totalCostNs = System.nanoTime() - renderStartNs
                     recordLaneRenderCost(totalCostNs)
-                    if (rendered && hardwareNoteCount >= 0) {
+                    if (rendered && (hardwareNoteCount >= 0 || laneStageMeasured)) {
                         recordLaneStageCosts(laneStageTimesNs, totalCostNs)
                     }
                     if (rendered) recordLaneRasterOutput(System.nanoTime())
@@ -1716,7 +2423,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             surfaceRasterViewport.update(canvas.width, canvas.height, renderWidth, renderHeight)
             canvas.save()
             canvas.translate(surfaceRasterViewport.offsetX, surfaceRasterViewport.offsetY)
-            canvas.scale(surfaceRasterViewport.scale, surfaceRasterViewport.scale)
+            canvas.scale(surfaceRasterViewport.scaleX, surfaceRasterViewport.scaleY)
             canvas.drawBitmap(bitmap, 0f, laneCropTopPx().toFloat(), null)
             canvas.restore()
         } finally {
@@ -1727,8 +2434,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private fun requestResultIfEnded() {
         if (resultShown || handle == 0L) return
-        endingShown = NativeBridge.nativeEnding(handle)
-        if (!NativeBridge.nativeEndSeen(handle)) return
+        val nativeEnding = NativeBridge.nativeEnding(handle)
+        val resultReady = NativeBridge.nativeEndSeen(handle)
+        if (!resultReady) {
+            endingShown = endingShown || nativeEnding
+            return
+        }
         runOnUiThread {
             if (!resultShown && !isFinishing) showResult()
         }
@@ -1799,22 +2510,24 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         slot.commands,
                         renderWidth,
                         renderHeight,
-                        gpuBackgroundTexturesAvailable(),
+                        false,
+                        backgroundOnly = false,
+                        includeEndingSprites = gpuEndingEnabled && hardwareSpriteMode,
                     )
+                    if (count == -3 && gpuEndingEnabled) {
+                        gpuEndingEnabled = false
+                        pool.cancelWrite(slot)
+                        android.util.Log.w("TjaEndingGPU", "unsupported ending draw; retaining CPU renderer")
+                        runOnUiThread { if (!isDestroyed && !resultShown) restoreGameplayOverlayOrder() }
+                        continue
+                    }
                     if (count != -2) {
                         recordSpriteCollectionCost(System.nanoTime() - startNs, count.coerceAtLeast(0))
                     }
                     if (count >= 0 && hardwareSpriteCollectorActive && playing && !resultShown) {
-                        val hasBackgroundSprites = gpuBackgroundTexturesAvailable() &&
-                            containsBackgroundSprite(
-                                slot.commands,
-                                count,
-                                noteSpriteStride,
-                                backgroundSpriteBitmaps.size,
-                            )
                         val published = pool.publish(slot, count)
                         if (published) {
-                            if (BuildConfig.DEBUG && spriteDiagnosticsEnabled) {
+                            if (BuildConfig.DEBUG && spriteDiagnosticsEnabled && hardwareSpriteMode) {
                                 accumulateSpriteTextureCounts(slot.commands, count, noteSpriteStride, spriteTextureCounts)
                                 noteSpriteSourceRectCount = accumulateSpriteNoteSourceRects(
                                     slot.commands,
@@ -1842,26 +2555,16 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                                         "window=128 notes=${spriteTextureCounts[0]} noteSrcRects=$sourceRectSummary " +
                                             "mine=${spriteTextureCounts[24]} " +
                                             "swap=${spriteTextureCounts[25]} adlib=${spriteTextureCounts[26]} " +
-                                            "kusudama=${spriteTextureCounts[27]} fuseRoll=${spriteTextureCounts[28]}",
+                                            "kusudama=${spriteTextureCounts[27]} fuseRoll=${spriteTextureCounts[28]} " +
+                                            "hitImpact=${spriteTextureCounts[165]} bigImpact=${spriteTextureCounts[166]} panel=${spriteTextureCounts[167]}",
                                     )
                                     spriteTextureCounts.fill(0)
                                     noteSpriteSourceRectCount = 0
                                     spriteDiagnosticFrames = 0
                                 }
                             }
-                            if (BuildConfig.DEBUG &&
-                                (!gpuBackgroundModeKnown || gpuBackgroundMode != hasBackgroundSprites)
-                            ) {
-                                android.util.Log.i(
-                                    "TjaBackground",
-                                    "renderer=${if (hasBackgroundSprites) "hardware-sprites" else "cpu-raster"} " +
-                                        "spriteCount=$count",
-                                )
-                            }
-                            gpuBackgroundModeKnown = true
-                            gpuBackgroundMode = hasBackgroundSprites
                         }
-                        if (BuildConfig.DEBUG && !gpuNotesLogged && count > 0) {
+                        if (BuildConfig.DEBUG && hardwareSpriteMode && !gpuNotesLogged && count > 0) {
                             android.util.Log.i(
                                 "TjaNoteCanvas",
                                 "firstFrameNotes=$count spriteStride=$noteSpriteStride",
@@ -1873,12 +2576,22 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                         if (count < 0 && count != -2 && !hardwareSpriteFailureLogged) {
                             hardwareSpriteFailureLogged = true
                             runOnUiThread {
+                                if (handle != 0L && NativeBridge.nativeEndSeen(handle)) {
+                                    requestResultIfEnded()
+                                    return@runOnUiThread
+                                }
                                 if (hardwareSpriteMode && playing && !resultShown) {
                                     android.util.Log.w(
                                         "TjaNoteCanvas",
                                         "hardware sprite collection failed; using raster fallback",
                                     )
                                     switchToSoftwareLaneFallback()
+                                } else if (backgroundSpriteCollectionEnabled && playing && !resultShown) {
+                                    android.util.Log.w(
+                                        "TjaBackground",
+                                        "background sprite collection failed; using CPU raster fallback",
+                                    )
+                                    switchToCpuBackgroundFallback()
                                 }
                             }
                         }
@@ -1889,9 +2602,13 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 if (hardwareSpriteCollectorThread === current) {
                     hardwareSpriteCollectorThread = null
                 }
-                if (hardwareSpriteCollectorActive && hardwareSpriteMode && playing && !resultShown) {
+                if (hardwareSpriteCollectorActive &&
+                    (hardwareSpriteMode || backgroundSpriteCollectionEnabled) && playing && !resultShown
+                ) {
                     runOnUiThread {
-                        if (hardwareSpriteCollectorActive && hardwareSpriteMode && playing && !resultShown) {
+                        if (hardwareSpriteCollectorActive &&
+                            (hardwareSpriteMode || backgroundSpriteCollectionEnabled) && playing && !resultShown
+                        ) {
                             startHardwareSpriteCollector()
                         }
                     }
@@ -1905,6 +2622,15 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         hardwareSpriteCollectorActive = false
         synchronized(hardwareSpriteRequestLock) { hardwareSpriteRequestLock.notifyAll() }
         releasePendingHardwareSpriteFrame()
+    }
+
+    private fun switchToCpuBackgroundFallback() {
+        if (!backgroundSpriteCollectionEnabled) return
+        backgroundSpriteCollectionEnabled = false
+        gpuBackgroundMode = false
+        gpuBackgroundModeRequested = false
+        stopHardwareSpriteCollector()
+        backgroundBitmapView.postInvalidateOnAnimation()
     }
 
     /** Debug-only wire evidence; never reads user chart/audio content. */
@@ -1966,6 +2692,29 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private fun fadeLoadingTransitionFrame() {
         val view = loadingTransitionView ?: return
+        // The static foreground can arrive before the lane and backdrop.
+        // Keep the complete loading scene until all retained layers exist.
+        val foregroundReady = synchronized(frameLock) { displayedFrame >= 0 }
+        val laneReady = if (hardwareSpriteMode) hardwareSpriteFrames?.hasPublishedFrame() == true
+            else synchronized(laneFrameLock) { laneDisplayedFrame >= 0 }
+        val backgroundReady = synchronized(backgroundFrameLock) { backgroundDisplayedFrame >= 0 }
+        if (!foregroundReady || !laneReady || !backgroundReady || loadingTransitionReleasePending) return
+        loadingTransitionReleasePending = true
+        // Published bitmaps are not yet a composed window frame. Keep the
+        // cover for the GPU draw/commit so the curtain cannot appear a frame late.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && root.isHardwareAccelerated) {
+            root.viewTreeObserver.registerFrameCommitCallback {
+                root.post { releaseLoadingTransitionFrame(view) }
+            }
+            root.invalidate()
+        } else {
+            root.postOnAnimation { root.postOnAnimation { releaseLoadingTransitionFrame(view) } }
+        }
+    }
+
+    private fun releaseLoadingTransitionFrame(view: ImageView) {
+        if (loadingTransitionView !== view) return
+        loadingTransitionReleasePending = false
         val transition = loadingTransitionFrame
         loadingTransitionView = null
         loadingTransitionFrame = null
@@ -1973,8 +2722,37 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         // its first frame; the session curtain covers the swap, so the static
         // loading view is dismissed immediately instead of cross-fading.
         (view.parent as? ViewGroup)?.removeView(view)
-        transition?.bitmap?.recycle()
+        retryLoadingFrame = transition
+        restoreGameplayOverlayOrder()
+        // The loading scene and its 800 ms opening curtain have no pause HUD.
+        pauseButton?.postDelayed({
+            if (playing && !resultShown && !isFinishing && !isDestroyed) {
+                pauseButton?.visibility = android.view.View.VISIBLE
+            }
+        }, 800L)
         if (BuildConfig.DEBUG) android.util.Log.i("TjaStage", "stage=gameplay uptimeMs=${android.os.SystemClock.uptimeMillis()}")
+    }
+
+    private fun retryFromSongLoading() {
+        retryLoadingFrame?.let { frame ->
+            MenuTransitionFrameStore.publish(frame.bitmap,System.nanoTime(),frame.width,frame.height)
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaRetry","song loading frame published")
+        }
+        recreate()
+    }
+
+    private fun restoreGameplayOverlayOrder() {
+        // The physical-window drum stays above every stage raster and curtain.
+        touchDrum?.invalidate()
+        endingBitmapView.visibility =
+            if (endingShown && !resultShown && !gpuEndingEnabled) android.view.View.VISIBLE else android.view.View.GONE
+        gpuNotesView.bringToFront()
+        touchDrum?.bringToFront()
+        if (endingShown && gpuEndingEnabled && !resultShown) gpuNotesView.bringToFront()
+        if (endingBitmapView.visibility == android.view.View.VISIBLE) endingBitmapView.bringToFront()
+        pauseButton?.bringToFront()
+        pauseChrome?.bringToFront()
+        settingsChrome?.bringToFront()
     }
 
     private fun audioByteCount(): Int =
@@ -1986,6 +2764,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private var dumpFrames = 0
     @Volatile private var resultShown = false
+    @Volatile private var resultTransitionPending = false
     @Volatile private var endingShown = false
     private var endingLayerRaised = false
 
@@ -2229,7 +3008,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 val hz = if (meanUs > 0.0) 1_000_000.0 / meanUs else 0.0
                 android.util.Log.i(
                     "TjaGpuNoteRate",
-                    "window=128 displayHz=${"%.2f".format(java.util.Locale.US, requestedRefreshRate)} " +
+                    "phase=${if (endingShown) "ending" else "gameplay"} window=128 displayHz=${"%.2f".format(java.util.Locale.US, requestedRefreshRate)} " +
                         "meanUs=${"%.2f".format(java.util.Locale.US, meanUs)} " +
                         "p50Us=$p50Us p95Us=$p95Us " +
                         "missedVsyncs=${pacing.missedVsyncs} measuredHz=${"%.2f".format(java.util.Locale.US, hz)}"
@@ -2332,9 +3111,18 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!renderActive) return
+        // Choreographer's input phase precedes animation callbacks. Publish a
+        // boundary after delivered taps, so audio cannot expire their notes
+        // while this input receiver is stalled. Never wait for the game lock.
+        if (playing && !paused && !resultShown) {
+            val sampleStart = System.nanoTime()
+            val played = audioHeadClock.samplePlayedFrames()
+            val sampled = sampleStart + (System.nanoTime() - sampleStart) / 2
+            if (played >= 0) NativeBridge.nativeInputDispatched(handle, frameTimeNanos.coerceAtMost(sampled), sampled, played)
+        }
         val doFrameStartNs = if (BuildConfig.DEBUG) System.nanoTime() else 0L
         recordFrameDelta(frameTimeNanos)
-        if (hardwareSpriteMode && playing && !resultShown) {
+        if ((hardwareSpriteMode || backgroundSpriteCollectionEnabled) && playing && !resultShown) {
             releasePendingHardwareSpriteFrame()
             synchronized(hardwareSpriteRequestLock) {
                 hardwareSpriteRequest++
@@ -2357,7 +3145,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 changed = true
                 frameLock.notifyAll()
             }
-            if (rasterActive && (resultShown || endingShown || displayedFrame < 0)) {
+            if (rasterActive && (resultShown || (endingShown && !gpuEndingEnabled) || displayedFrame < 0)) {
                 foregroundFrameRequest++
                 frameLock.notifyAll()
             }
@@ -2370,9 +3158,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         if (endingShown && !endingLayerRaised) {
             // CActImplClearAnimation is drawn after the lane/HUD actors.
             endingLayerRaised = true
+            gpuNoteFrameDeltaCount = 0
+            lastGpuNoteFrameNs = 0L
+            spriteCollectCostCount = 0
+            spriteCollectCount = 0L
             if (BuildConfig.DEBUG) android.util.Log.i("TjaStage", "stage=ending uptimeMs=${SystemClock.uptimeMillis()}")
-            staticForegroundBitmapView.bringToFront()
-            touchDrum?.visibility = android.view.View.GONE
+            restoreGameplayOverlayOrder()
             pauseButton?.visibility = android.view.View.GONE
         }
         synchronized(laneFrameLock) {
@@ -2389,7 +3180,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             }
         }
         synchronized(backgroundFrameLock) {
-            if (backgroundRasterActive && !gpuBackgroundMode && playing && !resultShown &&
+            if (backgroundRasterActive && playing && !resultShown &&
                 backgroundRasterRateGate.shouldRequest(frameTimeNanos, requestedRefreshRate)
             ) {
                 backgroundFrameRequest++
@@ -2403,7 +3194,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             if (BuildConfig.DEBUG && dumpFrames % 180 == 0) {
                 val diag = IntArray(5)
                 NativeBridge.nativeDiag(handle, diag)
-                android.util.Log.i("TjaSlice", "diag skin=${diag[4]} comboAssets=${diag[0]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight rasterReady=${renderCostNs > 0}")
+                android.util.Log.i("TjaSlice", "diag skin=${diag[4]} comboAssets=${diag[0]} comboVoices=${diag[1]} nowMs=${diag[2]} score=${diag[3]} renderW=$renderWidth renderH=$renderHeight rasterReady=${renderCostNs > 0}")
                 val result = LongArray(20)
                 NativeBridge.nativeResult(handle, result)
                 android.util.Log.i(
@@ -2415,7 +3206,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             }
             dumpFrames++
             staticForegroundBitmapView.postInvalidateOnAnimation()
-            fadeLoadingTransitionFrame()
+            endingBitmapView.postInvalidateOnAnimation()
             recordRenderCost(renderCostNs, 0L, 0L)
         }
         // Keep the transparent lane in the compositor's vsync loop even
@@ -2423,6 +3214,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         // reuses the displayed immutable bitmap for one refresh instead of
         // waiting an extra frame for a new invalidation request.
         if (playing && !resultShown) {
+            fadeLoadingTransitionFrame()
             if (BuildConfig.DEBUG && spriteDiagnosticsEnabled && !hardwareSpriteMode &&
                 frameTimeNanos - lastJudgeBarDiagnosticNs >= 200_000_000L) {
                 lastJudgeBarDiagnosticNs = frameTimeNanos
@@ -2439,33 +3231,25 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         if (BuildConfig.DEBUG) recordDoFrameCost(System.nanoTime() - doFrameStartNs)
     }
 
-    private fun onGameTouch(event: MotionEvent): Boolean {
+    private fun onGameTouch(event: MotionEvent, kind: Int): Boolean {
         if (handle == 0L) return super.onTouchEvent(event)
+        if (resultShown) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) confirmResult("touch-drum")
+            return true
+        }
+        if (loadingTransitionView != null) return true
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 val x = event.getX(event.actionIndex)
                 val y = event.getY(event.actionIndex)
-                // Daijiro 3 style split: classify and retain each pointer's
-                // region independently so simultaneous left/right hits stay
-                // distinct until that pointer is released.
-                val (chartX, chartY) = logicalPoint(x, y) ?: return true
-                // Daijiro 3 semantics: only the face is Don; every other
-                // location, including outside the visible drum, is Ka.
-                val kind = nativeTouchKind(
-                    chartX,
-                    chartY,
-                    drumCx,
-                    drumCy,
-                    drumRadius,
-                    drumInnerRatio,
-                )
-                if (BuildConfig.DEBUG && inputDebugCount < 12) {
+                val chartX = x
+                val chartY = y
+                if (BuildConfig.DEBUG && (inputDebugCount < 12 || spriteDiagnosticsEnabled)) {
                     val eventTimeNanos = if (Build.VERSION.SDK_INT >= 34) event.eventTimeNanos else null
-                    val judge = tapAtAudioHead(kind, event.eventTime, eventTimeNanos)
+                    tapAtAudioHead(kind, event.eventTime, eventTimeNanos)
                     android.util.Log.i(
                         "TjaInput",
-                        "touch kind=$kind x=$chartX y=$chartY eventMs=${event.eventTime} " +
-                            "judge=$judge nowMs=${"%.1f".format(java.util.Locale.US, NativeBridge.nativeNowMs(handle))}"
+                        "touch kind=$kind x=$chartX y=$chartY eventMs=${event.eventTime}"
                     )
                     inputDebugCount++
                 } else {
@@ -2473,7 +3257,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     tapAtAudioHead(kind, event.eventTime, eventTimeNanos)
                 }
                 pointerKinds[event.getPointerId(event.actionIndex)] = kind
-                touchDrum?.flash(kind == 0 || kind == 1)
                 return true
             }
             MotionEvent.ACTION_POINTER_UP -> {
@@ -2488,11 +3271,31 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         return super.onTouchEvent(event)
     }
 
+    private fun requestLaneFrameForInput() {
+        if (!playing || resultShown) return
+        if (hardwareSpriteMode || backgroundSpriteCollectionEnabled) {
+            synchronized(hardwareSpriteRequestLock) {
+                hardwareSpriteRequest++
+                hardwareSpriteRequestLock.notifyAll()
+            }
+        }
+        if (laneRasterActive) {
+            synchronized(laneFrameLock) {
+                laneFrameRequest++
+                laneFrameLock.notifyAll()
+            }
+            laneBitmapView.postInvalidateOnAnimation()
+        }
+        gpuLaneUnderlayView.postInvalidateOnAnimation()
+        gpuNotesView.postInvalidateOnAnimation()
+    }
+
     private fun tapAtAudioHead(
         kind: Int,
         eventTimeMs: Long,
         eventTimeNanos: Long? = null,
-    ): Int {
+    ) {
+        if (handle == 0L || !canSubmitGameplayInput(playing, paused, resultShown, loadingTransitionView != null)) return
         // Keep the audio-head sample in the same monotonic nanosecond domain
         // on every supported Android version. Older MotionEvent APIs expose
         // only millisecond event timestamps, so retain that source precision
@@ -2504,10 +3307,13 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val playedFrames = audioHeadClock.samplePlayedFrames()
         val sampleEndNanos = System.nanoTime()
         if (playedFrames < 0L) {
-            return NativeBridge.nativeTapAtKind(handle, kind, eventTimeMs)
+            NativeBridge.nativeTapAtKind(handle, kind, eventTimeMs)
+            drumAudio?.dispatch(handle, true, uiDrumCommands)
+            requestLaneFrameForInput()
+            return
         }
         val sampledAtNanos = sampleStartNanos + (sampleEndNanos - sampleStartNanos) / 2
-        if (BuildConfig.DEBUG && inputDebugCount < 12) {
+        if (BuildConfig.DEBUG && (inputDebugCount < 12 || spriteDiagnosticsEnabled)) {
             val rate = audioRate.takeIf { it > 0 } ?: NativeBridge.nativeSampleRate(handle)
             val estimatedAudioMs = estimateAudioEventTimeMs(
                 playedFrames,
@@ -2523,39 +3329,49 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     "estimatedAudioMs=${"%.3f".format(java.util.Locale.US, estimatedAudioMs)}",
             )
         }
-        return NativeBridge.nativeTapAtKindWithAudioHead(
+        NativeBridge.nativeTapAtKindWithAudioHead(
             handle,
             kind,
             eventTimestampNanos,
             sampledAtNanos,
             playedFrames,
         )
+        drumAudio?.dispatch(handle, true, uiDrumCommands)
+        requestLaneFrameForInput()
     }
 
-    override fun onTouchEvent(event: MotionEvent): Boolean = onGameTouch(event)
+    override fun onTouchEvent(event: MotionEvent): Boolean = true
 
     private fun logicalPoint(viewX: Float, viewY: Float): Pair<Float, Float>? =
         gameLogicalPoint(viewX, viewY, root.width, root.height, resolutionX, resolutionY)
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Registered gamepad confirm buttons must reach the drum before a
+        // focused Android control consumes them. Pause keeps normal UI navigation.
+        if (handle != 0L && !paused && NativePlayerPreferences.keyKind(this, event.keyCode) != null) {
+            if (event.action == KeyEvent.ACTION_DOWN) return onKeyDown(event.keyCode, event)
+            if (event.action == KeyEvent.ACTION_UP) return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (handle == 0L) return super.onKeyDown(keyCode, event)
-        if (resultShown && keyCode in intArrayOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
-                KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_K)) {
-            confirmResult()
+        if (resultShown && (NativePlayerPreferences.keyKind(this, keyCode) in listOf(0,1) || keyCode in intArrayOf(KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_SPACE,
+                KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_F,
+                KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_K))) {
+            if ((event?.repeatCount ?: 0) == 0) confirmResult("key:$keyCode")
             return true
         }
-        val kind = when (keyCode) {
-            KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_D -> 0
-            KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_F -> 2
-            KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_K -> 1
-            KeyEvent.KEYCODE_L -> 3
-            else -> null
-        }
+        val kind = if ((event?.repeatCount ?: 0) == 0) NativePlayerPreferences.keyKind(this, keyCode) else null
         if (kind != null) {
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaInput", "controller key=$keyCode kind=$kind")
             tapAtAudioHead(kind, event?.eventTime ?: android.os.SystemClock.uptimeMillis())
             return true
         }
-        return super.onKeyDown(keyCode, event)
+        // Consume recognized held keys without treating Android auto-repeat
+        // as new drum strokes (CInputButtonsBase.ButtonDown ignores repeats).
+        return NativePlayerPreferences.keyKind(this, keyCode) != null || super.onKeyDown(keyCode, event)
     }
 
     @Suppress("DEPRECATION")
@@ -2567,7 +3383,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         if (handle == 0L) {
             NativeWindow.finishWithoutTransition(this)
         } else if (resultShown) {
-            NativeWindow.finishWithoutTransition(this)
+            returnFromResult()
         } else if (paused) {
             resumePlayback()
         } else {
@@ -2577,19 +3393,39 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     private fun showResult() {
         if (BuildConfig.DEBUG && !resultShown) android.util.Log.i("TjaStage", "stage=result uptimeMs=${SystemClock.uptimeMillis()}")
+        if (resultShown || resultTransitionPending) return
+        resultTransitionPending = true
+        beginResultTransition()
+    }
+
+    /** CActImplClearAnimation has faded fully to black at this boundary.
+     *  Commit that black frame before saving or allocating the result buffers. */
+    private fun beginResultTransition() {
+        val cover = ImageView(this).apply {
+            setBackgroundColor(android.graphics.Color.BLACK)
+            isClickable = true
+        }
+        resultTransitionCover = cover
+        root.addView(cover, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        NativeWindow.afterFrameCommit(cover) {
+            if (resultTransitionCover !== cover || isDestroyed || isFinishing) return@afterFrameCommit
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaResult", "black cover committed; preparing result")
+            prepareResultStage()
+        }
+    }
+
+    private fun prepareResultStage() {
+        if (resultShown || isDestroyed || isFinishing) {
+            resultTransitionPending = false
+            return
+        }
         synchronized(audioTrackLock) {
-            if (resultShown) return
+            NativeBridge.nativeHoldResultPresentation(handle, true)
             resultShown = true
-            audioTrack?.let { runCatching { it.pause(); it.flush() } }
         }
         recordSaveData()
-        abandonAudioFocus()
-        dynamicSurfaceView.visibility = android.view.View.GONE
-        laneBitmapView.visibility = android.view.View.GONE
-        gpuLaneUnderlayView.visibility = android.view.View.GONE
-        gpuNotesView.visibility = android.view.View.GONE
-        backgroundBitmapView.visibility = android.view.View.GONE
-        backgroundTextureView.visibility = android.view.View.GONE
         backgroundRasterActive = false
         backgroundWorkerEpoch.invalidate()
         synchronized(backgroundFrameLock) { backgroundFrameLock.notifyAll() }
@@ -2600,10 +3436,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         laneWorkerEpoch.invalidate()
         synchronized(laneFrameLock) { laneFrameLock.notifyAll() }
         pauseButton?.visibility = android.view.View.GONE
-        touchDrum?.visibility = android.view.View.GONE
         switchToResultRasterResolution()
         resultActions?.let { (it.parent as? ViewGroup)?.removeView(it) }
-        val actions = ResultActionView(this, ::confirmResult)
+        val actions = ResultActionView(this) { confirmResult("touch") }
         resultActions = actions
         root.addView(
             actions,
@@ -2612,6 +3447,37 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        resultTransitionCover?.bringToFront()
+        touchDrum?.visibility = android.view.View.VISIBLE
+    }
+
+    /** Raises the opaque result frame above the gameplay overlays once it is
+     *  committed, then retires the now-covered gameplay layers. */
+    private fun revealDrawnResult() {
+        if (resultLayerRaised) return
+        resultLayerRaised = true
+        // Reorder and retire gameplay while the opaque cover is still present.
+        // Commit that composition before removing the cover; TextureView layer
+        // retirement may otherwise expose one old gameplay frame.
+        staticForegroundBitmapView.bringToFront()
+        dynamicSurfaceView.visibility = android.view.View.GONE
+        laneBitmapView.visibility = android.view.View.GONE
+        laneTextureView.visibility = android.view.View.GONE
+        gpuLaneUnderlayView.visibility = android.view.View.GONE
+        gpuNotesView.visibility = android.view.View.GONE
+        backgroundBitmapView.visibility = android.view.View.GONE
+        backgroundTextureView.visibility = android.view.View.GONE
+        endingBitmapView.visibility = android.view.View.GONE
+        resultTransitionCover?.bringToFront()
+        NativeWindow.afterFrameCommit(staticForegroundBitmapView) {
+            if (isDestroyed || isFinishing) return@afterFrameCommit
+            NativeBridge.nativeHoldResultPresentation(handle, false)
+            resultTransitionCover?.let { root.removeView(it) }
+            resultTransitionCover = null
+            resultActions?.bringToFront()
+            settingsChrome?.visibility = android.view.View.VISIBLE
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaResult", "result layer raised after first frame commit")
+        }
     }
 
     /** Persists the finished play into the select HUD's save file. */
@@ -2619,7 +3485,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val chartPath = intent.getStringExtra(EXTRA_CHART) ?: return
         val course = intent.getIntExtra(EXTRA_COURSE, -1)
         if (course < 0) return
-        val result = LongArray(20)
+        val result = LongArray(21)
         NativeBridge.nativeResult(handle, result)
         val cleared = result[9] != 0L
         runCatching {
@@ -2632,8 +3498,10 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 result[1],
                 result[2],
                 result[3],
+                result[5],
                 cleared,
                 intent.getBooleanExtra(EXTRA_AUTO_PLAY, false),
+                result[20],
             )
             if (BuildConfig.DEBUG) {
                 android.util.Log.i("TjaGame", "recorded result medals=$medals")
@@ -2642,7 +3510,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun switchToResultRasterResolution() {
-        val size = resultRenderResolution(configuredRenderWidth, configuredRenderHeight)
+        val size = viewportRenderResolution(
+            configuredRenderWidth,
+            configuredRenderHeight,
+            root.width,
+            root.height,
+        )
         if (size.first == renderWidth && size.second == renderHeight) return
         rasterActive = false
         rasterWorkerEpoch.invalidate()
@@ -2673,6 +3546,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             Bitmap.createBitmap(renderWidth, renderHeight, Bitmap.Config.ARGB_8888)
         }
         frameRenderCostNs = LongArray(frameBitmaps!!.size)
+        frameIsResult = BooleanArray(frameBitmaps!!.size)
+        frameIsEnding = BooleanArray(frameBitmaps!!.size)
         retiredFrameIndices = RetiredFrameIndices(3)
         synchronized(frameLock) {
             displayedFrame = -1
@@ -2693,14 +3568,25 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         val wasPaused = paused
         if (!wasPaused && !resultShown) pausedByLifecycle = true
         super.onPause()
+        if (resultShown) {
+            pausedByLifecycle = true
+            synchronized(audioTrackLock) { audioTrack?.pause() }
+        }
         if (!resultShown && !wasPaused) pausePlayback()
     }
 
     override fun onResume() {
         super.onResume()
+        if (::stageHost.isInitialized) stageHost.setAspectMode(NativeWindow.aspectMode(this))
+        touchDrum?.refreshIllustrationSettings()
+        if (handle != 0L) NativeBridge.nativePlayerVolumes(handle, NativePlayerPreferences.music(this)/100f,
+            NativePlayerPreferences.effects(this)/100f, PlayOptionPreferences.options(this).split(',')[12] != "0")
         requestHighRefresh(null)
         val shouldResume = pausedByLifecycle
         pausedByLifecycle = false
+        if (shouldResume && resultShown && !pausedByFocus) {
+            synchronized(audioTrackLock) { audioTrack?.play() }
+        }
         if (shouldResume && handle != 0L && !resultShown) {
             if (pausedByFocus) return
             if (paused) resumePlayback()
@@ -2733,6 +3619,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         }
         super.onDestroy()
         stopEverything()
+        drumAudio?.close()
+        drumAudio = null
         if (handle != 0L) {
             val retiringHandle = handle
             handle = 0
@@ -2740,8 +3628,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         }
         loadingTransitionView?.let { (it.parent as? ViewGroup)?.removeView(it) }
         loadingTransitionView = null
-        loadingTransitionFrame?.bitmap?.recycle()
+        loadingTransitionFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
         loadingTransitionFrame = null
+        retryLoadingFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
+        retryLoadingFrame = null
+        resultTransitionCover?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        resultTransitionCover = null
     }
 
     private fun stopEverything() {
@@ -2762,7 +3654,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         backgroundTextureView.visibility = android.view.View.GONE
         staticForegroundBitmapView.visibility = android.view.View.GONE
         pauseButton?.visibility = android.view.View.GONE
-        touchDrum?.visibility = android.view.View.GONE
         stopRenderLoop()
         abandonAudioFocus()
         pauseOverlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
@@ -2785,20 +3676,17 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             playing = false
             audioTrack?.let { runCatching { it.pause() } }
         }
+        drumAudio?.pause()
         pauseButton?.visibility = android.view.View.GONE
-        touchDrum?.visibility = android.view.View.GONE
         stopRenderLoop()
         NativeBridge.nativeResetInputTimeline(handle)
+        settingsChrome?.visibility = android.view.View.VISIBLE
+        touchDrum?.visibility = android.view.View.VISIBLE
         if (pauseOverlay == null) {
-            val overlay = PauseOverlayView(this, ::resumePlayback, { recreate() }, { NativeWindow.finishWithoutTransition(this) })
+            val overlay = PauseOverlayView(this, ::resumePlayback, ::retryFromSongLoading, { NativeWindow.finishWithoutTransition(this) })
             pauseOverlay = overlay
-            root.addView(
-                overlay,
-                android.widget.FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            )
+            stageHost.addWindowOverlay(overlay)
+            settingsChrome?.bringToFront()
         }
     }
 
@@ -2819,6 +3707,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         pauseOverlay = null
         NativeBridge.nativeResetInputTimeline(handle)
         pauseButton?.visibility = android.view.View.VISIBLE
+        drumAudio?.resume()
         touchDrum?.visibility = android.view.View.VISIBLE
         laneBitmapView.visibility = if (hardwareSpriteMode) android.view.View.GONE else android.view.View.VISIBLE
         backgroundBitmapView.visibility = android.view.View.VISIBLE
@@ -2926,9 +3815,12 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
         override fun onDraw(canvas: android.graphics.Canvas) {
             super.onDraw(canvas)
-            val bitmap = synchronized(frameLock) {
+            var drawnResult = false
+            val bitmap = if (!resultShown && endingShown) retainedGameplayStaticBitmap else synchronized(frameLock) {
+                drawnResult = frameIsResult.getOrElse(displayedFrame) { false }
                 frameBitmaps?.getOrNull(displayedFrame)
-            } ?: return
+            }
+            bitmap ?: return
             // A normal View already owns a transparent hardware layer. CLEAR
             // here would clear the window render target on Android device and erase
             // the animated background below this view. Only the result needs
@@ -2937,10 +3829,31 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             rasterViewport.update(width, height, renderWidth, renderHeight)
             canvas.save()
             canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-            canvas.scale(rasterViewport.scale, rasterViewport.scale)
+            canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
             canvas.drawBitmap(bitmap, 0f, 0f, paint)
             canvas.restore()
             recordPresentedFrame(System.nanoTime())
+            if (resultShown && drawnResult) {
+                revealDrawnResult()
+            }
+        }
+    }
+
+    /** CActImplClearAnimation overlays the retained lane and live HUD. */
+    private inner class EndingBitmapView(context: android.content.Context) : android.view.View(context) {
+        private val paint = Paint().apply { isFilterBitmap = false; isAntiAlias = false }
+        private val viewport = FittedRasterViewport()
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            if (!endingShown || resultShown || gpuEndingEnabled) return
+            val bitmap = synchronized(frameLock) {
+                if (displayedFrame >= 0 && frameIsEnding[displayedFrame]) frameBitmaps?.getOrNull(displayedFrame) else null
+            } ?: return
+            viewport.update(width, height, renderWidth, renderHeight)
+            val save = canvas.save()
+            canvas.translate(viewport.offsetX, viewport.offsetY)
+            canvas.scale(viewport.scaleX, viewport.scaleY)
+            canvas.drawBitmap(bitmap, 0f, 0f, paint)
+            canvas.restoreToCount(save)
         }
     }
 
@@ -2971,7 +3884,13 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             val frame = pending ?: temporary
             try {
                 super.onDraw(canvas)
-                if (!playing || resultShown) return
+                if (resultTransitionPending || resultShown) {
+                    // This view owns the ending fade. Retiring it to transparent
+                    // before the cover commits exposes the retained gameplay.
+                    canvas.drawColor(android.graphics.Color.BLACK)
+                    return
+                }
+                if (!playing) return
                 var count = 0
                 var commands = laneNoteSprites[0]
                 if (hardwareSpriteMode) {
@@ -2990,11 +3909,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
                 val spriteNowMs = audioTimeMsForRender()
                 rasterViewport.update(width, height, renderWidth, renderHeight)
-                if (rasterViewport.scale <= 0f) return
+                if (rasterViewport.scaleX <= 0f || rasterViewport.scaleY <= 0f) return
                 val drawStartNs = if (BuildConfig.DEBUG) System.nanoTime() else 0L
                 canvas.save()
                 canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-                canvas.scale(rasterViewport.scale, rasterViewport.scale)
+                canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
                 drawHardwareSpriteCommands(
                     canvas,
                     paint,
@@ -3023,9 +3942,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         }
     }
 
-    /** GOGO lane is the pre-bar gameplay background layer. Keeping it as a
-     *  GPU sprite preserves the source draw order without CPU-rasterizing a
-     *  full-width translucent lane every frame. */
+    /** GOGO and hit lane flashes sit below bars/notes in both sprite and
+     *  raster-note modes. These full-width layers stay on the GPU. */
     private inner class GpuLaneUnderlayView(
         context: android.content.Context,
     ) : android.view.View(context) {
@@ -3045,7 +3963,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         override fun onDraw(canvas: android.graphics.Canvas) {
             super.onDraw(canvas)
             if (!playing || resultShown) return
-            val texture = gogoLaneBitmap ?: return
             val frame = pendingHardwareSpriteFrame ?: if (hardwareSpriteMode) {
                 hardwareSpriteFrames?.acquire().also { pendingHardwareSpriteFrame = it }
             } else {
@@ -3066,38 +3983,19 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                 if (frame != null) commands = frame.commands
             }
             if (count == 0) return
-            var base = -1
-            var note = 0
-            while (note < count) {
-                val offset = note * noteSpriteStride
-                if (commands[offset].roundToInt() == 5) {
-                    base = offset
-                    break
-                }
-                note++
-            }
-            if (base < 0) return
-            val sourceX = commands[base + 3].roundToInt()
-            val sourceY = commands[base + 4].roundToInt()
-            val sourceWidth = commands[base + 5].roundToInt()
-            val sourceHeight = commands[base + 6].roundToInt()
-            if (sourceX < 0 || sourceY < 0 || sourceWidth <= 0 || sourceHeight <= 0 ||
-                sourceX + sourceWidth > texture.width || sourceY + sourceHeight > texture.height
-            ) return
-            source.set(sourceX, sourceY, sourceX + sourceWidth, sourceY + sourceHeight)
             rasterViewport.update(width, height, renderWidth, renderHeight)
-            if (rasterViewport.scale <= 0f) return
-            val x = commands[base + 1]
-            val y = commands[base + 2]
-            val paintOpacity = (commands[base + 9] * 255f).roundToInt().coerceIn(0, 255)
-            paint.alpha = paintOpacity
-            destination.set(x, y, x + commands[base + 7], y + commands[base + 8])
-            canvas.save()
+            if (rasterViewport.scaleX <= 0f || rasterViewport.scaleY <= 0f) return
+            val spriteNowMs = audioTimeMsForRender()
+            val saved = canvas.save()
             canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-            canvas.scale(rasterViewport.scale, rasterViewport.scale)
-            canvas.drawBitmap(texture, source, destination, paint)
-            canvas.restore()
-            paint.alpha = 255
+            canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
+            for (index in 0 until count) {
+                val base = index * noteSpriteStride
+                if (isGameplayLaneUnderlaySlot(commands[base].roundToInt())) {
+                    drawHardwareSpriteCommand(canvas, paint, source, destination, commands, base, spriteNowMs)
+                }
+            }
+            canvas.restoreToCount(saved)
         }
     }
 
@@ -3114,13 +4012,14 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
         override fun onDraw(canvas: android.graphics.Canvas) {
             super.onDraw(canvas)
-            val bitmap = synchronized(laneFrameLock) {
+            val candidateBitmap = synchronized(laneFrameLock) {
                 laneBitmaps?.getOrNull(laneDisplayedFrame)
-            } ?: return
+            }
+            val bitmap = candidateBitmap ?: return
             rasterViewport.update(width, height, renderWidth, renderHeight)
             canvas.save()
             canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-            canvas.scale(rasterViewport.scale, rasterViewport.scale)
+            canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
             canvas.drawBitmap(bitmap, 0f, laneCropTopPx().toFloat(), paint)
             canvas.restore()
             recordLanePresentedFrame(System.nanoTime())
@@ -3189,16 +4088,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) = Unit
     }
 
+    private val characterPaint = Paint().apply {isFilterBitmap=false}
+    private val characterDestination = RectF()
+
+    /** Called in logical raster coordinates, after the Mtaiko note occluder. */
+    private fun drawGameplayCharacters(canvas: android.graphics.Canvas) {
+        val bitmap = synchronized(backgroundFrameLock) {
+            characterBitmaps?.getOrNull(backgroundDisplayedFrame)
+        } ?: return
+        val top=backgroundCropTopPx().toFloat()
+        characterDestination.set(0f,top,renderWidth.toFloat(),top+backgroundCropHeightPx())
+        canvas.drawBitmap(bitmap,null,characterDestination,characterPaint)
+    }
+
     private inner class BackgroundBitmapView(
         context: android.content.Context,
     ) : android.view.View(context) {
-        private val paint = android.graphics.Paint().apply { isFilterBitmap = false; isAntiAlias = false }
+        private val paint = android.graphics.Paint().apply {
+            isFilterBitmap = backgroundRasterScale < 1f
+            isAntiAlias = false
+        }
         private val spritePaint = Paint().apply {
             isFilterBitmap = false
             isAntiAlias = false
         }
         private val spriteSource = Rect()
         private val spriteDestination = RectF()
+        private val rasterDestination = RectF()
         private val rasterViewport = FittedRasterViewport()
 
         init {
@@ -3217,51 +4133,114 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
         override fun onDraw(canvas: android.graphics.Canvas) {
             super.onDraw(canvas)
-            if (gpuBackgroundMode && playing && !resultShown) {
-                val frame = pendingHardwareSpriteFrame ?: hardwareSpriteFrames?.acquire()?.also {
-                    pendingHardwareSpriteFrame = it
-                }
-                if (frame != null) {
-                    rasterViewport.update(width, height, renderWidth, renderHeight)
-                    canvas.save()
-                    canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-                    canvas.scale(rasterViewport.scale, rasterViewport.scale)
-                    drawHardwareSpriteCommands(
-                        canvas,
-                        spritePaint,
-                        spriteSource,
-                        spriteDestination,
-                        frame.commands,
-                        frame.count,
-                        audioTimeMsForRender(),
-                        backgroundOnly = true,
-                    )
-                    canvas.restore()
+            if (playing && !resultShown) {
+                val frame = if (backgroundSpriteCollectionEnabled) backgroundSpriteFrames?.acquire() else null
+                try {
+                val displayedActorsOnly = selectBackgroundFrameMode(frame != null)
+                if (displayedActorsOnly == true) {
+                    val commands: FloatArray
+                    val commandCount: Int
+                    if (frame != null) {
+                        val floatCount = (frame.count * noteSpriteStride)
+                            .coerceIn(0, minOf(frame.commands.size, cachedBackgroundSpriteCommands.size))
+                        frame.commands.copyInto(cachedBackgroundSpriteCommands, endIndex = floatCount)
+                        cachedBackgroundSpriteCount = floatCount / noteSpriteStride
+                        commands = frame.commands
+                        commandCount = frame.count
+                    } else {
+                        commands = cachedBackgroundSpriteCommands
+                        commandCount = cachedBackgroundSpriteCount
+                    }
+                    if (commandCount > 0) {
+                        rasterViewport.update(width, height, renderWidth, renderHeight)
+                        canvas.save()
+                        canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
+                        canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
+                        drawHardwareSpriteCommands(
+                            canvas,
+                            spritePaint,
+                            spriteSource,
+                            spriteDestination,
+                            commands,
+                            commandCount,
+                            audioTimeMsForRender(),
+                            backgroundOnly = true,
+                        )
+                        canvas.restore()
+                    }
+                    drawRaster(canvas, actorsOnly = true)
                     recordBackgroundPresentedFrame(System.nanoTime())
                     postInvalidateOnAnimation()
                     return
                 }
-            }
-            val bitmap = synchronized(backgroundFrameLock) {
-                if (backgroundReadyFrame >= 0) {
-                    backgroundDisplayedFrame = backgroundReadyFrame
-                    backgroundReadyFrame = -1
-                    backgroundFrameLock.notifyAll()
+                if (displayedActorsOnly == false) {
+                    drawRaster(canvas, actorsOnly = false)
+                    recordBackgroundPresentedFrame(System.nanoTime())
+                    if (playing && !resultShown) postInvalidateOnAnimation()
+                    return
                 }
-                backgroundBitmaps?.getOrNull(backgroundDisplayedFrame)
+                } finally {
+                    if (frame != null) backgroundSpriteFrames?.release(frame)
+                }
+            }
+            if (playing && !resultShown) drawFallbackBackground(canvas) else drawRaster(canvas, actorsOnly = false)
+            recordBackgroundPresentedFrame(System.nanoTime())
+            if (playing && !resultShown) postInvalidateOnAnimation()
+        }
+
+        private fun drawRaster(canvas: android.graphics.Canvas, actorsOnly: Boolean) {
+            val bitmap = synchronized(backgroundFrameLock) {
+                if (backgroundDisplayedFrame >= 0 &&
+                    backgroundActorsOnly[backgroundDisplayedFrame] == actorsOnly
+                ) backgroundBitmaps?.getOrNull(backgroundDisplayedFrame) else null
             } ?: return
             rasterViewport.update(width, height, renderWidth, renderHeight)
             canvas.save()
             canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-            canvas.scale(rasterViewport.scale, rasterViewport.scale)
-            canvas.drawBitmap(bitmap, 0f, backgroundCropTopPx().toFloat(), paint)
+            canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
+            val top = backgroundCropTopPx().toFloat()
+            rasterDestination.set(
+                0f,
+                top,
+                renderWidth.toFloat(),
+                top + backgroundCropHeightPx().toFloat(),
+            )
+            canvas.drawBitmap(bitmap, null, rasterDestination, paint)
             canvas.restore()
-            recordBackgroundPresentedFrame(System.nanoTime())
-            // Keep composition on the display's vsync even when the next
-            // raster is still being produced. Reusing the current bitmap is
-            // cheaper than allowing a missed vsync to turn into a visible
-            // multi-refresh background step.
-            if (playing && !resultShown) postInvalidateOnAnimation()
+        }
+
+        private fun drawFallbackBackground(canvas: android.graphics.Canvas) {
+            val bitmap = backgroundFallbackBitmap ?: return
+            rasterViewport.update(width, height, renderWidth, renderHeight)
+            canvas.save()
+            canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
+            canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
+            val top = backgroundCropTopPx().toFloat()
+            rasterDestination.set(
+                0f,
+                top,
+                renderWidth.toFloat(),
+                top + backgroundCropHeightPx().toFloat(),
+            )
+            canvas.drawBitmap(bitmap, null, rasterDestination, paint)
+            canvas.restore()
+        }
+
+        private fun selectBackgroundFrameMode(hardwareFrameReady: Boolean): Boolean? = synchronized(backgroundFrameLock) {
+            val displayedMode = backgroundDisplayedFrame.takeIf { it >= 0 }?.let { backgroundActorsOnly[it] }
+            val readyMode = backgroundReadyFrame.takeIf { it >= 0 }?.let { backgroundActorsOnly[it] }
+            val selected = selectBackgroundPresentationMode(
+                displayedMode,
+                readyMode,
+                gpuBackgroundMode,
+                hardwareFrameReady,
+            )
+            if (selected != null && readyMode == selected) {
+                backgroundDisplayedFrame = backgroundReadyFrame
+                backgroundReadyFrame = -1
+                backgroundFrameLock.notifyAll()
+            }
+            selected
         }
     }
 
@@ -3342,142 +4321,60 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         }
     }
 
-    /** Daijiro 3-style lower touch drum input overlay. */
-    private class TouchDrumView(
-        context: android.content.Context,
-        private val geometry: () -> FloatArray,
-        private val input: (MotionEvent) -> Boolean,
-    ) : android.view.View(context) {
-        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        private val viewport = FittedRasterViewport()
-        private var donUntil = 0L
-        private var katUntil = 0L
-
-        init {
-            importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            isClickable = false
-        }
-
-        fun flash(don: Boolean) {
-            val until = android.os.SystemClock.uptimeMillis() + 120L
-            if (don) donUntil = until else katUntil = until
-            invalidate()
-        }
-
-        override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
-            val handled = input(event)
-            if (event.actionMasked == android.view.MotionEvent.ACTION_UP) performClick()
-            return handled
-        }
-
-        override fun performClick(): Boolean {
-            super.performClick()
-            return true
-        }
-
-        override fun onDraw(canvas: android.graphics.Canvas) {
-            super.onDraw(canvas)
-            val values = geometry()
-            viewport.update(width, height, values[5].toInt(), values[6].toInt())
-            val scale = viewport.scale
-            if (scale <= 0f) return
-            val left = viewport.offsetX
-            val top = viewport.offsetY
-            val cx = left + values[0] * scale
-            val cy = top + values[1] * scale
-            val outer = values[2].coerceAtLeast(1f) * scale
-            val baseOpacity = values.getOrNull(3)?.coerceIn(0f, 1f) ?: 0.22f
-            val innerRatio = values.getOrNull(4)?.coerceIn(0.1f, 1f) ?: 0.648f
-            val now = android.os.SystemClock.uptimeMillis()
-            val don = now < donUntil
-            val kat = now < katUntil
-            val opacity = if (don || kat) maxOf(baseOpacity, 0.82f) else baseOpacity
-            paint.style = android.graphics.Paint.Style.FILL
-            paint.color = withAlpha(if (kat) 0xFFE0A0 else 0x313131, opacity)
-            canvas.drawCircle(cx, cy, outer, paint)
-            paint.color = withAlpha(if (don) 0xE63C28 else 0xFFFFFF, opacity)
-            canvas.drawCircle(cx, cy, outer * innerRatio, paint)
-            paint.style = android.graphics.Paint.Style.FILL
-            if (now < maxOf(donUntil, katUntil)) postInvalidateOnAnimation()
-        }
-
-        private fun withAlpha(rgb: Int, opacity: Float): Int =
-            ((opacity * 255f).roundToInt().coerceIn(0, 255) shl 24) or (rgb and 0x00FFFFFF)
-
-    }
-
     private class PauseOverlayView(
         context: android.content.Context,
-        private val resume: () -> Unit,
-        private val retry: () -> Unit,
-        private val quit: () -> Unit,
-    ) : android.view.View(context) {
-        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
-        private val buttons = arrayOf("もどる", "やりなおす", "演奏中止")
-        private val buttonRects = Array(3) { android.graphics.RectF() }
-
+        resume: () -> Unit,
+        retry: () -> Unit,
+        quit: () -> Unit,
+    ) : android.widget.FrameLayout(context) {
         init {
             isClickable = true
-            isFocusable = true
-            contentDescription = "ポーズ。もどる、やりなおす、演奏中止"
-        }
-
-        override fun onDraw(canvas: android.graphics.Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            paint.color = 0xB0101018.toInt()
-            canvas.drawColor(paint.color)
-            val panelW = (w * 0.42f).coerceAtLeast(420f)
-            val panelH = (h * 0.34f).coerceAtLeast(260f)
-            val panelLeft = (w - panelW) / 2f
-            val top = (h - panelH) / 2f
-            paint.color = 0xEE202027.toInt()
-            canvas.drawRoundRect(panelLeft, top, panelLeft + panelW, top + panelH, 18f, 18f, paint)
-            paint.color = android.graphics.Color.WHITE
-            paint.textAlign = android.graphics.Paint.Align.CENTER
-            paint.textSize = (panelH * 0.18f).coerceAtLeast(30f)
-            canvas.drawText("ポーズ", w / 2f, top + panelH * 0.24f, paint)
-            val gap = (panelW * 0.035f).coerceAtLeast(12f)
-            val buttonW = (panelW - gap * 4f) / 3f
-            val buttonH = (panelH * 0.25f).coerceAtLeast(68f)
-            val buttonTop = top + panelH * 0.48f
-            paint.textSize = (buttonH * 0.27f).coerceAtLeast(20f)
-            for (i in buttons.indices) {
-                val buttonLeft = panelLeft + gap + i * (buttonW + gap)
-                buttonRects[i].set(buttonLeft, buttonTop, buttonLeft + buttonW, buttonTop + buttonH)
-                paint.color = if (i == 0) 0xFF3B6E63.toInt() else 0xFF302C35.toInt()
-                canvas.drawRoundRect(buttonRects[i], 14f, 14f, paint)
-                paint.color = android.graphics.Color.WHITE
-                canvas.drawText(buttons[i], buttonLeft + buttonW / 2f, buttonTop + buttonH * 0.62f, paint)
-            }
-            paint.textSize = (panelH * 0.09f).coerceAtLeast(18f)
-            paint.color = 0xFFD0C8D0.toInt()
-            canvas.drawText("再開", w / 2f, top + panelH * 0.88f, paint)
-        }
-
-        override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
-            if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
-                val index = buttonRects.indexOfFirst { it.contains(event.x, event.y) }
-                when (index) {
-                    0 -> resume()
-                    1 -> retry()
-                    2 -> quit()
-                    else -> resume()
+            setBackgroundColor(0xB018343E.toInt())
+            val density = resources.displayMetrics.density
+            val panel = android.widget.LinearLayout(context).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                setPadding((24*density).toInt(), (20*density).toInt(), (24*density).toInt(), (24*density).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(NativeChrome.BACKGROUND); cornerRadius = 20*density
                 }
-                performClick()
+                addView(android.widget.TextView(context).apply {
+                    text = "ポーズ"; textSize = 24f; typeface = NativeChrome.font(context)
+                    setTextColor(NativeChrome.INK); gravity = android.view.Gravity.CENTER
+                }, android.widget.LinearLayout.LayoutParams(-1, (56*density).toInt()))
+                for ((title, action) in listOf("演奏に戻る" to resume, "やりなおす" to retry, "選曲に戻る" to quit)) {
+                    addView(android.widget.TextView(context).apply {
+                        text = title; textSize = 15f; typeface = NativeChrome.font(context)
+                        setTextColor(if (title == "演奏に戻る") android.graphics.Color.WHITE else NativeChrome.ACCENT)
+                        gravity = android.view.Gravity.CENTER; isFocusable = true
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            setColor(if (title == "演奏に戻る") NativeChrome.ACCENT else android.graphics.Color.WHITE)
+                            cornerRadius = 12*density
+                        }
+                        setOnClickListener { action() }
+                    }, android.widget.LinearLayout.LayoutParams(-1, (48*density).toInt()).apply { topMargin = (8*density).toInt() })
+                }
             }
-            return true
+            addView(panel, LayoutParams((340*density).toInt(), -2, android.view.Gravity.CENTER))
         }
+    }
+    private var resultExitPending = false
 
-        override fun performClick(): Boolean {
-            super.performClick()
-            return true
+    private fun returnFromResult() {
+        if (resultExitPending || isFinishing || isDestroyed) return
+        resultExitPending = true
+        val fade = OpenTaikoBlackFadeView(this, intent.getStringExtra(EXTRA_SKIN), resolutionX)
+        stageHost.addWindowOverlay(fade, below = touchDrum)
+        fade.start(fadeIn = false) {
+            ResultReturnFade.publish()
+            NativeWindow.finishWithoutTransition(this)
         }
     }
 
-    private fun confirmResult() {
-        if (resultShown && NativeBridge.nativeResultConfirm(handle)) NativeWindow.finishWithoutTransition(this)
+    private fun confirmResult(source: String) {
+        if (resultExitPending || handle == 0L) return
+        val leave = resultShown && NativeBridge.nativeResultConfirm(handle)
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaResultInput", "source=$source leave=$leave uptimeMs=${android.os.SystemClock.uptimeMillis()}")
+        if (leave) returnFromResult()
     }
 
     /** OpenTaiko decide: skip the result animation, then return to selection. */
@@ -3485,7 +4382,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         init {
             isClickable = true
             isFocusable = true
-            contentDescription = "結果。タップでアニメーションを省略、もう一度タップで選曲へ"
+            contentDescription = "結果。太鼓または画面をタップでアニメーションを省略、もう一度タップで選曲へ"
             setOnClickListener { confirm() }
         }
     }
@@ -3493,7 +4390,9 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         private val GAME_SESSION_EXECUTOR = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "tja-game-session").apply { isDaemon = true }
         }
-        private const val AUDIO_BLOCK_FRAMES = 256
+        // Keep each fill to one device burst on common 48 kHz Android outputs.
+        private const val AUDIO_BLOCK_FRAMES = 192
+        private const val BYTES_PER_STEREO_FRAME = 4
         private const val MAX_NOTE_SPRITES = 2048
         const val EXTRA_CHART = "chart"
         const val EXTRA_SKIN = "skinDir"
@@ -3508,6 +4407,184 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 }
 
+/** Shared lower-screen drum for gameplay, selection, difficulty, and results. */
+internal class TouchDrumView(
+    context: android.content.Context,
+    private val input: (android.view.MotionEvent, Int) -> Boolean,
+    private val gameplayOverlay: ((android.graphics.Canvas, Int, Int) -> Unit)? = null,
+    private val illustrationAllowed: () -> Boolean = { true },
+) : android.view.View(context) {
+    private data class ShakePulse(val startedNanos: Long)
+
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val viewport = FittedRasterViewport()
+    private val playerGeometry = FloatArray(7)
+    private var sizePercent = 100
+    private var heightPercent = 0
+    private var diagnosticInputs = 0
+    private var gestureActive = false
+    @Volatile private var illustrationVisible = true
+    @Volatile private var opacityOverride: Float? = null
+
+    init {
+        importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        isClickable = false
+        refreshIllustrationSettings()
+    }
+
+    fun refreshIllustrationSettings() {
+        illustrationVisible = NativeDisplayPreferences.touchDrumVisible(context)
+        opacityOverride = NativeDisplayPreferences.touchDrumOpacity(context)
+        sizePercent = NativePlayerPreferences.size(context)
+        heightPercent = NativePlayerPreferences.height(context)
+        invalidate()
+    }
+
+    override fun onTouchEvent(event: android.view.MotionEvent): Boolean {
+        val index = event.actionIndex.coerceIn(0, (event.pointerCount - 1).coerceAtLeast(0))
+        when (event.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                requestUnbufferedDispatch(event)
+                gestureActive = true
+                dispatchInput(event, index)
+                return true
+            }
+            android.view.MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!gestureActive) return false
+                requestUnbufferedDispatch(event)
+                dispatchInput(event, index)
+                return true
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (!gestureActive) return false
+                input(event, 0)
+                return true
+            }
+            android.view.MotionEvent.ACTION_POINTER_UP -> {
+                if (!gestureActive) return false
+                input(event, touchKind(event.getX(index), event.getY(index)))
+                return true
+            }
+            android.view.MotionEvent.ACTION_UP -> {
+                if (!gestureActive) return false
+                input(event, touchKind(event.getX(index), event.getY(index)))
+                gestureActive = false
+                performClick()
+                return true
+            }
+            android.view.MotionEvent.ACTION_CANCEL -> {
+                val wasActive = gestureActive
+                gestureActive = false
+                return wasActive
+            }
+        }
+        return gestureActive
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
+        return true
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        super.onDraw(canvas)
+        if (!illustrationVisible || !illustrationAllowed()) {
+            gameplayOverlay?.invoke(canvas, width, height)
+            return
+        }
+        val values = playerDrumGeometry(playerGeometry, width, height, sizePercent, heightPercent)
+        if (!updateViewport(values)) return
+        val scaleX = viewport.scaleX
+        val scaleY = viewport.scaleY
+        val cx = viewport.offsetX + values[0] * scaleX
+        val cy = viewport.offsetY + values[1] * scaleY
+        val outerX = values[2].coerceAtLeast(1f) * scaleX
+        val outerY = values[2].coerceAtLeast(1f) * scaleY
+        val baseOpacity = opacityOverride ?: values.getOrNull(3)?.coerceIn(0f, 1f) ?: 0.22f
+        val innerRatio = values.getOrNull(4)?.coerceIn(0.1f, 1f) ?: 0.648f
+        val now = System.nanoTime()
+        var sink = 0f
+        val iterator = shakePulses.iterator()
+        while (iterator.hasNext()) {
+            val pulse = iterator.next()
+            val ageNanos = now - pulse.startedNanos
+            if (ageNanos >= SHAKE_LIFETIME_NANOS) {
+                iterator.remove()
+                continue
+            }
+            val progress = ageNanos.coerceAtLeast(0L).toFloat() / SHAKE_LIFETIME_NANOS.toFloat()
+            sink += ((1.0 - kotlin.math.cos(progress * Math.PI * 2.0)) * 0.5 * SHAKE_AMPLITUDE).toFloat()
+        }
+        sink = sink.coerceIn(0f, MAX_SHAKE)
+        val save = canvas.save()
+        canvas.translate(0f, sink * scaleY)
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.color = withAlpha(0x313131, baseOpacity)
+        canvas.drawOval(cx - outerX, cy - outerY, cx + outerX, cy + outerY, paint)
+        paint.color = withAlpha(0xFFFFFF, baseOpacity)
+        canvas.drawOval(
+            cx - outerX * innerRatio,
+            cy - outerY * innerRatio,
+            cx + outerX * innerRatio,
+            cy + outerY * innerRatio,
+            paint,
+        )
+        canvas.restoreToCount(save)
+        gameplayOverlay?.invoke(canvas, width, height)
+        if (shakePulses.isNotEmpty()) postInvalidateOnAnimation()
+    }
+
+    private fun dispatchInput(event: android.view.MotionEvent, index: Int) {
+        val kind = touchKind(event.getX(index), event.getY(index))
+        if (BuildConfig.DEBUG && diagnosticInputs++ < 32) {
+            android.util.Log.i("TjaTouch", "screen=${context.javaClass.simpleName} kind=$kind x=${event.getX(index)} y=${event.getY(index)} window=${width}x$height center=${playerGeometry[0]},${playerGeometry[1]} radius=${playerGeometry[2]}")
+        }
+        input(event, kind)
+        val now = System.nanoTime()
+        while (shakePulses.size >= MAX_SHAKE_PULSES) shakePulses.removeFirst()
+        shakePulses.addLast(ShakePulse(now))
+        invalidate()
+    }
+
+    private fun touchKind(x: Float, y: Float): Int {
+        val values = playerDrumGeometry(playerGeometry, width, height, sizePercent, heightPercent)
+        if (!updateViewport(values)) return 3
+        val chartX = (x - viewport.offsetX) / viewport.scaleX
+        val chartY = (y - viewport.offsetY) / viewport.scaleY
+        return nativeTouchKind(chartX, chartY, values[0], values[1], values[2], values[4])
+    }
+
+    private fun updateViewport(values: FloatArray): Boolean {
+        if (values.size < 7 || width <= 0 || height <= 0) return false
+        viewport.update(width, height, values[5].toInt(), values[6].toInt())
+        return viewport.scaleX > 0f && viewport.scaleY > 0f
+    }
+
+    private fun withAlpha(rgb: Int, opacity: Float): Int =
+        ((opacity * 255f).roundToInt().coerceIn(0, 255) shl 24) or (rgb and 0x00FFFFFF)
+
+    companion object {
+        private const val SHAKE_AMPLITUDE = 12.0
+        private const val SHAKE_LIFETIME_NANOS = 220_000_000L
+        private const val MAX_SHAKE = 16f
+        private const val MAX_SHAKE_PULSES = 16
+        private val shakePulses = java.util.ArrayDeque<ShakePulse>()
+
+        fun lowerScreenGeometry(out: FloatArray, width: Int, height: Int): FloatArray {
+            val stageWidth = width.coerceAtLeast(1).toFloat()
+            val stageHeight = height.coerceAtLeast(1).toFloat()
+            out[0] = stageWidth / 2f
+            out[1] = stageHeight * 0.9537037f
+            out[2] = minOf(stageWidth * 0.226302f, stageHeight * 0.4023148f)
+            out[3] = 0.22f
+            out[4] = 0.95f
+            out[5] = stageWidth
+            out[6] = stageHeight
+            return out
+        }
+    }
+}
+
 /** Pure touch classifier kept outside the Activity so the input contract is
  * unit-testable without a Window or a running native session. */
 internal fun nativeTouchKind(
@@ -3516,23 +4593,37 @@ internal fun nativeTouchKind(
     drumCx: Float,
     drumCy: Float,
     drumRadius: Float,
-    innerRatio: Float,
+    innerRatio: Float = 0.95f,
 ): Int {
     val dx = chartX - drumCx
     val dy = chartY - drumCy
     val outer = drumRadius.coerceAtLeast(1f)
+    // The visible inner disc is Don; the surrounding ring is Ka. Left and
+    // right halves map to OpenTaiko's D/F/J/K pads through kind codes 0..3.
     val faceRadius = outer * innerRatio.coerceIn(0.1f, 1f)
-    val don = dx * dx + dy * dy <= faceRadius * faceRadius
+    val face = dx * dx + dy * dy <= faceRadius * faceRadius
     val right = dx >= 0f
     return when {
-        don && !right -> 0
-        don -> 1
+        face && !right -> 0
+        face -> 1
         !right -> 2
         else -> 3
     }
 }
 
-/** Maps view-space touches into the fitted OpenTaiko logical canvas. Ignore
+/** Maps OpenTaiko's default 1P DFJK keys to the same four pads as touch. */
+internal fun keyboardInputKind(keyCode: Int, repeatCount: Int = 0): Int? = if (repeatCount != 0) null else when (keyCode) {
+    android.view.KeyEvent.KEYCODE_D -> 0
+    android.view.KeyEvent.KEYCODE_F -> 2
+    android.view.KeyEvent.KEYCODE_J -> 3
+    android.view.KeyEvent.KEYCODE_K -> 1
+    else -> null
+}
+
+internal fun canSubmitGameplayInput(playing: Boolean, paused: Boolean, resultShown: Boolean, loading: Boolean): Boolean =
+    playing && !paused && !resultShown && !loading
+
+/** Maps view-space touches into the displayed OpenTaiko logical canvas. Ignore
  * events before Android has measured the gameplay root instead of dividing by
  * the artificial one-pixel dimensions used as a fallback. */
 internal fun gameLogicalPoint(
@@ -3551,8 +4642,8 @@ internal fun gameLogicalPoint(
 
     val viewport = FittedRasterViewport()
     viewport.update(viewWidth, viewHeight, resolutionX.toInt(), resolutionY.toInt())
-    if (viewport.scale <= 0f) return null
-    return ((viewX - viewport.offsetX) / viewport.scale) to ((viewY - viewport.offsetY) / viewport.scale)
+    if (viewport.scaleX <= 0f || viewport.scaleY <= 0f) return null
+    return ((viewX - viewport.offsetX) / viewport.scaleX) to ((viewY - viewport.offsetY) / viewport.scaleY)
 }
 
 internal fun pauseReleaseShouldActivate(
@@ -3564,9 +4655,13 @@ internal fun pauseReleaseShouldActivate(
     height: Int,
 ): Boolean = pressed && !cancelled && x >= 0f && y >= 0f && x < width && y < height
 
-/** One aspect-fit transform shared by every raster-sized Canvas layer. */
+/** One fit-or-stretch transform shared by every raster-sized Canvas layer. */
 internal class FittedRasterViewport {
     var scale = 0f
+        private set
+    var scaleX = 0f
+        private set
+    var scaleY = 0f
         private set
     var offsetX = 0f
         private set
@@ -3576,13 +4671,30 @@ internal class FittedRasterViewport {
     fun update(viewWidth: Int, viewHeight: Int, contentWidth: Int, contentHeight: Int) {
         if (viewWidth <= 0 || viewHeight <= 0 || contentWidth <= 0 || contentHeight <= 0) {
             scale = 0f
+            scaleX = 0f
+            scaleY = 0f
             offsetX = 0f
             offsetY = 0f
             return
         }
-        scale = minOf(viewWidth.toFloat() / contentWidth, viewHeight.toFloat() / contentHeight)
-        offsetX = (viewWidth - contentWidth * scale) / 2f
-        offsetY = (viewHeight - contentHeight * scale) / 2f
+        val widthScale = viewWidth.toFloat() / contentWidth
+        val heightScale = viewHeight.toFloat() / contentHeight
+        when (NativeWindow.currentAspectMode()) {
+            StageAspectMode.FIT -> {
+                scale = minOf(widthScale, heightScale)
+                scaleX = scale
+                scaleY = scale
+                offsetX = (viewWidth - contentWidth * scale) / 2f
+                offsetY = (viewHeight - contentHeight * scale) / 2f
+            }
+            StageAspectMode.STRETCH -> {
+                scaleX = widthScale
+                scaleY = heightScale
+                scale = minOf(scaleX, scaleY)
+                offsetX = 0f
+                offsetY = 0f
+            }
+        }
     }
 }
 
@@ -3597,6 +4709,29 @@ internal fun extrapolateSpriteCoordinate(
 }
 
 /** Diagnostic estimate for the event's audio-frame timestamp mapping. */
+internal fun gameplayAudioWriteFrames(framesPerBurst: Int?, minimumFrames: Int): Int {
+    val minimum = minimumFrames.coerceIn(1, 8192)
+    val burst = framesPerBurst?.takeIf { it in 1..8192 } ?: return minimum
+    return ((minimum + burst - 1) / burst) * burst
+}
+
+internal fun gameplayAudioBufferFrames(
+    framesPerBurst: Int?,
+    minimumBufferFrames: Int,
+    writeBlockFrames: Int,
+): Int {
+    val minimumFrames = writeBlockFrames.coerceAtLeast(1).toLong() * 2
+    val preferredFrames = framesPerBurst
+        ?.takeIf { it > 0 }
+        ?.toLong()
+        ?.let { burstFrames -> burstFrames * 2 }
+        ?: minimumBufferFrames.coerceAtLeast(1).toLong()
+    return maxOf(minimumFrames, preferredFrames).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+}
+
+internal fun gameplayAudioSinkBufferFrames(fastFrames: Int, platformMinimumFrames: Int, lowLatency: Boolean): Int =
+    if (lowLatency) fastFrames else maxOf(fastFrames, platformMinimumFrames)
+
 internal fun estimateAudioEventTimeMs(
     playedFrames: Long,
     sampleRate: Int,
@@ -3609,6 +4744,9 @@ internal fun estimateAudioEventTimeMs(
     val eventAgeMs = (sampledAtNanos - eventTimeNanos) / 1_000_000.0
     return playedMs - leadInMs - eventAgeMs
 }
+
+internal fun gameplayAudioTimeMs(playedFrames: Long, sampleRate: Int, leadInMs: Double, noteOffsetMs: Int): Float =
+    (playedFrames * 1000.0 / sampleRate.coerceAtLeast(1) - leadInMs - noteOffsetMs).toFloat()
 
 internal fun audioEventTimestampNanos(apiLevel: Int, eventTimeMs: Long, eventTimeNanos: Long?): Long =
     if (apiLevel >= 34 && eventTimeNanos != null) eventTimeNanos else eventTimeMs * 1_000_000L
@@ -3709,19 +4847,24 @@ internal fun preferredGameRefreshRate(
         ?: currentRate
 }
 
-/** Preserve authored pixels at every refresh rate. Performance must come from
- * sprite/cached rendering, never discarding gameplay image detail. */
-@Suppress("UNUSED_PARAMETER")
-internal fun renderResolutionForRefreshRate(width: Int, height: Int, refreshRate: Float): Pair<Int, Int> {
-    return width.coerceAtLeast(1) to height.coerceAtLeast(1)
+/** Rasterize at the largest size the fitted stage can actually present. */
+internal fun viewportRenderResolution(
+    width: Int,
+    height: Int,
+    viewportWidth: Int,
+    viewportHeight: Int,
+): Pair<Int, Int> {
+    if (width <= 0 || height <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
+        return width.coerceAtLeast(1) to height.coerceAtLeast(1)
+    }
+    val scale = minOf(
+        1f,
+        viewportWidth.toFloat() / width,
+        viewportHeight.toFloat() / height,
+    )
+    return (width * scale).roundToInt().coerceAtLeast(1) to
+        (height * scale).roundToInt().coerceAtLeast(1)
 }
-
-/** Menu skins use authored 1920x1080 pixels; lowering this raster visibly
- * blurs text and note-bar edges without making the AVD meet its frame budget. */
-internal fun menuRenderResolution(width: Int, height: Int): Pair<Int, Int> = width to height
-
-internal fun resultRenderResolution(width: Int, height: Int): Pair<Int, Int> =
-    width.coerceAtLeast(1) to height.coerceAtLeast(1)
 
 /** Counts presentation intervals that exceed the measured median cadence. */
 internal fun framePacingOutliers(intervalsUs: LongArray, medianUs: Long): FramePacingOutliers {
@@ -3737,3 +4880,21 @@ internal fun framePacingOutliers(intervalsUs: LongArray, medianUs: Long): FrameP
 
 internal fun foregroundRasterNeedsFrame(result: Boolean, ending: Boolean, staticPublished: Boolean): Boolean =
     result || ending || !staticPublished
+
+/** Keep a complete CPU scene displayed until the matching GPU background frame is ready. */
+internal fun selectBackgroundPresentationMode(
+    displayedActorsOnly: Boolean?,
+    readyActorsOnly: Boolean?,
+    requestedActorsOnly: Boolean,
+    hardwareFrameReady: Boolean,
+): Boolean? {
+    if (readyActorsOnly == requestedActorsOnly && (!requestedActorsOnly || hardwareFrameReady)) {
+        return requestedActorsOnly
+    }
+    if (displayedActorsOnly == requestedActorsOnly) {
+        return requestedActorsOnly
+    }
+    if (displayedActorsOnly == false) return false
+    if (displayedActorsOnly == true && requestedActorsOnly && hardwareFrameReady) return true
+    return null
+}

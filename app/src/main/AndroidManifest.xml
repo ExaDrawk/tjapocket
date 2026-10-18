@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application
-        android:label="TJA Pocket"
-        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.TJAPocket"
         android:hardwareAccelerated="true"
         android:allowBackup="true"
         android:supportsRtl="false">
+        <meta-data
+            android:name="com.google.android.gms.ads.APPLICATION_ID"
+            android:value="${ADMOB_APP_ID}" />
         <activity
             android:name=".native.NativeSelectActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden">
@@ -21,8 +25,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/x-tja" />
                 <data android:mimeType="text/plain" />
                 <data android:mimeType="application/octet-stream" />
@@ -30,8 +32,6 @@
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/zip" />
-                <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/x-tja" />
                 <data android:mimeType="text/plain" />
                 <data android:mimeType="application/octet-stream" />
@@ -44,15 +44,29 @@
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
+        <!-- Existing home-screen shortcuts target the former launcher class. -->
+        <activity-alias
+            android:name=".MainActivity"
+            android:targetActivity=".native.NativeSelectActivity"
+            android:exported="true" />
         <activity
             android:name=".native.NativeDifficultyActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity
+            android:name=".native.NativeSettingsActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity
             android:name=".native.NativeGameActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
     </application>
 </manifest>
+

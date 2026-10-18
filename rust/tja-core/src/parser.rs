@@ -448,6 +448,8 @@ struct DanSongBuilder {
     score_init: i32,
     score_diff: i32,
     level: i32,
+    difficulty: i32,
+    title_show: bool,
     start_time_ms: f64,
     end_time_ms: f64,
     exams: Vec<DanExam>,
@@ -463,6 +465,8 @@ impl DanSongBuilder {
             score_init: -1,
             score_diff: -1,
             level: 10,
+            difficulty: 3,
+            title_show: false,
             start_time_ms: 0.0,
             end_time_ms: -1.0,
             exams: Vec::new(),
@@ -575,6 +579,7 @@ impl<'a> ParseOptions<'a> {
 }
 
 struct Parser {
+    metadata: crate::model::SongMetadata,
     use_external_lyrics: bool,
     // file-level headers
     title: String,
@@ -582,6 +587,8 @@ struct Parser {
     maker: String,
     bpm: f64,
     wave: Option<String>,
+    preimage: Option<String>,
+    scene_presets: Vec<String>,
     localized_titles: Vec<(String, String)>,
     localized_subtitles: Vec<(String, String)>,
     offset_ms: f64,
@@ -663,6 +670,7 @@ struct Parser {
     next_note_id: u32,
     jpos_scrolls: Vec<JPosScroll>,
     scroll_points: Vec<TjaScrollPoint>,
+    tempo_changes: Vec<TjaTempo>,
     note_buffer: String,
     pending_embedded: Vec<(usize, String, String)>,
 }
@@ -670,12 +678,15 @@ struct Parser {
 impl Parser {
     fn new(bpm: f64, use_external_lyrics: bool) -> Parser {
         let mut p = Parser {
+            metadata: Default::default(),
             use_external_lyrics,
             title: String::new(),
             subtitle: String::new(),
             maker: String::new(),
             bpm,
             wave: None,
+            preimage: None,
+            scene_presets: Vec::new(),
             localized_titles: Vec::new(),
             localized_subtitles: Vec::new(),
             offset_ms: 0.0,
@@ -755,6 +766,7 @@ impl Parser {
             next_note_id: 1,
             jpos_scrolls: Vec::new(),
             scroll_points: Vec::new(),
+            tempo_changes: Vec::new(),
             note_buffer: String::new(),
             pending_embedded: Vec::new(),
         };
@@ -908,6 +920,7 @@ impl Parser {
         self.next_note_id = 1;
         self.jpos_scrolls.clear();
         self.scroll_points.clear();
+        self.tempo_changes.clear();
         self.note_buffer.clear();
         self.pending_embedded.clear();
     }
@@ -1019,8 +1032,13 @@ impl Parser {
 
     fn set_balloons(&mut self, value: &[i32]) {
         self.balloons_common = value.to_vec();
+        // OpenTaiko parses BALLOON identically to BALLOONNOR (CTja.cs), so
+        // chips inside Normal-branch regions consume the same list. The
+        // common list stays for charts with no #BRANCHSTART sections.
+        self.balloons_branch[0] = value.to_vec();
         if !self.saw_course_header {
             self.default_balloons_common = value.to_vec();
+            self.default_balloons_branch[0] = value.to_vec();
         }
     }
 
@@ -1096,6 +1114,10 @@ impl Parser {
         match cmd.as_str() {
             "BPMCHANGE" | "BPM" => {
                 if let Some(v) = first_number(arg).filter(|v| v.is_finite() && *v > 0.0) {
+                    self.tempo_changes.push(TjaTempo {
+                        time_ms: self.cur_time(), bpm: v,
+                        branch: self.event_branch(), segment_index: self.event_segment(),
+                    });
                     for &i in &idxs[..count] {
                         self.clocks[i].bpm = v;
                     }
@@ -1395,6 +1417,12 @@ impl Parser {
                             if let Some(v) = parts.get(6).and_then(|s| s.parse::<i32>().ok()) {
                                 first.level = v;
                             }
+                            if let Some(v) = parts.get(7).and_then(|s| s.parse::<i32>().ok()) {
+                                first.difficulty = v.clamp(0, 4);
+                            }
+                            if let Some(v) = parts.get(8).and_then(|s| s.parse::<bool>().ok()) {
+                                first.title_show = v;
+                            }
                         }
                     } else {
                         let previous = self.dan_current();
@@ -1424,6 +1452,15 @@ impl Parser {
                             .get(6)
                             .and_then(|s| s.parse::<i32>().ok())
                             .unwrap_or(10);
+                        next.difficulty = parts
+                            .get(7)
+                            .and_then(|s| s.parse::<i32>().ok())
+                            .unwrap_or(3)
+                            .clamp(0, 4);
+                        next.title_show = parts
+                            .get(8)
+                            .and_then(|s| s.parse::<bool>().ok())
+                            .unwrap_or(false);
                         next.start_time_ms = self.cur_time();
                         self.dan_songs.push(next);
                         self.dan_active = Some(self.dan_songs.len() - 1);
@@ -1713,6 +1750,7 @@ impl Parser {
         // An unended common roll cannot cross a branch boundary. Close it at
         // the split cursor before branch-local clocks start accumulating.
         let branch_start_time = self.cur_time();
+        let has_open_roll = self.open_rolls.iter().flatten().any(|n| n.end_time_ms < 0.0);
         for clock in 0..3 {
             self.close_roll(clock, branch_start_time, false);
         }
@@ -1777,10 +1815,27 @@ impl Parser {
         self.in_branch_block = true;
         self.round_robin = 0;
         self.branch_style = 0;
+        // CTja.GetBranchJudgeChipTime: decide at the last real bar line;
+        // roll conditions include the end of the last roll in that measure.
+        // Hidden bar lines still count. Do this before adding the new segment.
+        let segments = std::iter::once(&self.common)
+            .chain(self.branch_segs.iter().flat_map(|branches| branches.iter().flatten()));
+        let last_bar = segments.clone().flat_map(|seg| &seg.bars)
+            .map(|bar| bar.time_ms).reduce(f64::max)
+            .unwrap_or(-4.0 * 60_000.0 / self.bpm);
+        let mut judge_time_ms = last_bar;
+        if matches!(self.cond_type.as_str(), "r" | "rb") {
+            let last_end = segments.flat_map(|seg| &seg.notes)
+                .filter(|note| note.end_time_ms >= 0.0)
+                .map(|note| note.end_time_ms).reduce(f64::max).unwrap_or(last_bar);
+            judge_time_ms = if has_open_roll { branch_start_time }
+                else { last_end.max(last_bar).min(branch_start_time).max(last_bar) };
+        }
         self.branch_segs.push([None, None, None]);
         self.level_hold_branches.push(Default::default());
         self.branch_points.push(BranchPoint {
             time_ms: self.cur_time(),
+            judge_time_ms,
             cond_type: self.cond_type.clone(),
             threshold_normal: self.cond_n,
             threshold_expert: self.cond_e,
@@ -1966,6 +2021,8 @@ impl Parser {
                     score_init: b.score_init,
                     score_diff: b.score_diff,
                     level: b.level,
+                    difficulty: b.difficulty,
+                    title_show: b.title_show,
                     exams: b.exams.clone(),
                     start_time_ms: b.start_time_ms + shift,
                     end_time_ms: b.end_time_ms + shift,
@@ -1981,6 +2038,7 @@ impl Parser {
             .enumerate()
             .map(|(index, bp)| BranchPoint {
                 time_ms: bp.time_ms + shift,
+                judge_time_ms: bp.judge_time_ms + shift,
                 level_hold_branches: self
                     .level_hold_branches
                     .get(index)
@@ -2070,6 +2128,9 @@ impl Parser {
             level_hold_times: self.level_hold_times.iter().map(|t| t + shift).collect(),
             jpos_scrolls: jpos,
             scroll_points,
+            tempo_changes: self.tempo_changes.iter().map(|event| TjaTempo {
+                time_ms: event.time_ms+shift, ..*event
+            }).collect(),
             bpm: if self.bpm > 0.0 { self.bpm } else { 120.0 },
             gauge_type: self.gauge_type,
             boom_rule: self.boom_rule,
@@ -2283,6 +2344,11 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                 "LEVEL" => {
                     if let Some(v) = first_number(&arg).map(truncate_to_i32) {
                         p.level = v;
+                        if (0..5).contains(&p.course.index) {
+                            p.metadata.level_icons[p.course.index as usize] = if arg.contains('.') {
+                                first_number(&arg).map(|n|if n.fract()>=0.5 {2} else {0})
+                            } else {None};
+                        }
                     }
                 }
                 "SCOREMODE" => {
@@ -2389,6 +2455,9 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                 continue;
             }
             match key.as_str() {
+                "EXPLICIT" => p.metadata.explicit = value.starts_with('1'),
+                "BGMOVIE" => p.metadata.movie = !value.is_empty(),
+                "SCENEPRESET" => p.scene_presets = value.split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect(),
                 "TITLE" => p.title = value,
                 "SUBTITLE" => {
                     let mut stripped_value = value.as_str();
@@ -2407,6 +2476,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                         p.wave = Some(value);
                     }
                 }
+                "PREIMAGE" => p.preimage = Some(value),
                 "OFFSET" => p.offset_ms = first_number(&value).unwrap_or(0.0) * 1000.0,
                 "DEMOSTART" => p.demo_start = Some(first_number(&value).unwrap_or(0.0) * 1000.0),
                 "GENRE" => p.genre = Some(value),
@@ -2446,6 +2516,11 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                 "LEVEL" => {
                     if let Some(v) = first_number(&value).map(truncate_to_i32) {
                         p.level = v;
+                        if (0..5).contains(&p.course.index) {
+                            p.metadata.level_icons[p.course.index as usize] = if value.contains('.') {
+                                first_number(&value).map(|n|if n.fract()>=0.5 {2} else {0})
+                            } else {None};
+                        }
                     }
                 }
                 "SCOREMODE" => {
@@ -2552,12 +2627,19 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
     });
     let subtitle = localized(&p.localized_subtitles).unwrap_or_else(|| p.subtitle.clone());
 
+    for course in &p.courses {
+        if (0..5).contains(&course.course.index) {
+            p.metadata.branches[course.course.index as usize]=!course.branch_points.is_empty();
+        }
+    }
     Ok(TjaSong {
+            metadata: p.metadata,
         title,
         subtitle,
         maker: p.maker,
         bpm: p.bpm,
         wave: p.wave,
+        preimage: p.preimage,
         offset_ms: p.offset_ms,
         demo_start_ms: p.demo_start,
         genre: p.genre,
@@ -2566,6 +2648,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
         song_volume: p.song_volume,
         se_volume: p.se_volume,
         head_scroll: p.head_scroll,
+        scene_presets: p.scene_presets,
         localized_titles: p.localized_titles,
         localized_subtitles: p.localized_subtitles,
         unsupported_commands: p.unsupported_commands,
@@ -2611,6 +2694,25 @@ mod tests {
             .min_by(|a, b| a.time_ms.partial_cmp(&b.time_ms).unwrap())
             .unwrap();
         assert_eq!(first.time_ms, 4500.0);
+    }
+
+    #[test]
+    fn dan_nextsong_preserves_per_segment_difficulty_and_title_visibility() {
+        let song = parse_min(
+            "COURSE:Dan\nBPM:120\n#START\nEXAM1:g,70,80\n\
+             #NEXTSONG First,Artist,,first.ogg,350,80,9,2,true\n1111,\n\
+             #NEXTSONG Second,Artist,,second.ogg,350,80,10,4,false\n2222,\n#END\n",
+        );
+        let dan_songs = &song.courses.first().unwrap().dan_songs;
+        assert_eq!(dan_songs.len(), 2);
+        assert_eq!(
+            (dan_songs[0].difficulty, dan_songs[0].title_show),
+            (2, true)
+        );
+        assert_eq!(
+            (dan_songs[1].difficulty, dan_songs[1].title_show),
+            (4, false)
+        );
     }
 
     #[test]
@@ -2678,9 +2780,31 @@ mod tests {
             .filter(|n| n.kind.is_balloon())
             .map(|n| n.balloon_hits)
             .collect();
-        // OpenTaiko requires one explicit end chip before the next balloon;
-        // it clamps the balloon index at the last list entry.
+        // OpenTaiko requires one explicit end chip before the next balloon.
+        // Once the list is exhausted OpenTaiko leaves the quota at its zero
+        // field default; clamping to the last entry keeps such charts
+        // playable instead of producing never-poppable balloons.
         assert_eq!(balloons, vec![6, 7, 7, 7]);
+    }
+
+    #[test]
+    fn plain_balloon_list_feeds_the_normal_branch_region() {
+        let song = parse_min(
+            "BPM:120\nCOURSE:Oni\nBALLOON:6,7\n#START\n#BRANCHSTART p,0,0\n#N\n7,8,\n#E\n7,8,\n#M\n7,8,\n#BRANCHEND\n#END\n",
+        );
+        let course = song.courses.first().unwrap();
+        let quota = |branch: usize| {
+            course.branch_notes[branch]
+                .iter()
+                .find(|n| n.kind.is_balloon())
+                .map(|n| n.balloon_hits)
+        };
+        // OpenTaiko parses BALLOON as BALLOONNOR (CTja.cs): Normal-branch
+        // chips consume the plain list; branches without their own list keep
+        // the empty-list default of 5.
+        assert_eq!(quota(0), Some(6));
+        assert_eq!(quota(1), Some(5));
+        assert_eq!(quota(2), Some(5));
     }
 
     #[test]
@@ -2879,5 +3003,17 @@ mod tests {
     fn lyric_file_references_collect_headers() {
         let refs = lyric_file_references("LYRICS:a.lrc, b.lrc\nTITLE:x\nLYRICFILE:\"c.vtt\"");
         assert_eq!(refs, vec!["a.lrc", "b.lrc", "c.vtt"]);
+    }
+}
+
+#[cfg(test)]
+mod skin_metadata_tests {
+    #[test]
+    fn normal_skin_metadata_keeps_per_course_branch_and_level_icons() {
+        let song=crate::parse_with("SCENEPRESET:Dashy,Clouds\nEXPLICIT:1\nBGMOVIE:movie.mp4\nBPM:120\nCOURSE:Oni\nLEVEL:10.7\n#START\n1000,\n#BRANCHSTART p,50,80\n#N\n1000,\n#E\n1100,\n#M\n1111,\n#BRANCHEND\n#END\nCOURSE:Easy\nLEVEL:3.2\n#START\n1000,\n#END",crate::ParseOptions::new("metadata.tja")).unwrap();
+        assert_eq!(song.scene_presets,["Dashy","Clouds"]);
+        assert!(song.metadata.explicit && song.metadata.movie);
+        assert_eq!(song.metadata.branches,[false,false,false,true,false]);
+        assert_eq!(song.metadata.level_icons,[Some(0),None,None,Some(2),None]);
     }
 }
