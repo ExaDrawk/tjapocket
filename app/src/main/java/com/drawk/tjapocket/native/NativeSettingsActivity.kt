@@ -406,7 +406,7 @@ class NativeSettingsActivity : Activity() {
             }
             addView(layout,FrameLayout.LayoutParams(-1,-1))
         }
-        root.addView(NativeSettingsViewport(this,settingsPage),FrameLayout.LayoutParams(-1,-1))
+        root.addView(settingsPage,FrameLayout.LayoutParams(-1,-1))
         if(com.drawk.tjapocket.BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _,l,t,r,b,_,_,_,_ ->
             android.util.Log.i("TjaSettingsLayout","ad=${r-l}x${b-t} bounds=$l,$t,$r,$b root=${root.width}x${root.height} dp=320x50 header=true")
         }
