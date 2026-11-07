@@ -56,6 +56,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     private var preparedLoadingFrame: Bitmap? = null
     private lateinit var surface: SurfaceView
     private lateinit var stageHost: NativeStageHost
+    private var mrec: NativeAdBannerView? = null
     private var touchDrumView: TouchDrumView? = null
     private var autoPlayEnabled = false
     private var playOptionsVisible = false
@@ -151,6 +152,15 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
             if (!curtainActive) startActivity(android.content.Intent(this, NativeSettingsActivity::class.java)
                 .putExtra("fixedScrollBaseBpm",if(handle!=0L) NativeBridge.nativeDifficultyBaseBpm(handle).toFloat() else 0f))
         }
+        val ad = NativeAdBannerView(this, null, com.unity3d.mediation.LevelPlayAdSize.MEDIUM_RECTANGLE)
+        stageHost.addWindowOverlay(android.widget.FrameLayout(this).apply {
+            addView(ad, android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+            ))
+        })
+        mrec = ad
         root.requestFocus()
 
         val chartPath = intent.getStringExtra(EXTRA_CHART)
@@ -861,6 +871,8 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         } else {
             rasterWorker?.close()
         }
+        mrec?.destroyAd()
+        mrec = null
         transitionCover?.let { (it.parent as? ViewGroup)?.removeView(it) }
         transitionCover = null
         transitionFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
