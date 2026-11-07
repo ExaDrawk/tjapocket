@@ -13,9 +13,9 @@ internal object LevelPlayAdsConfig {
     /** LevelPlay app key for com.drawk.tjapocket. */
     const val APP_KEY = "x"
 
-    /** Song-select anchored banner (unit: SongSelect_Banner). */
+    /** 320x50 banner for song select, settings, song management and training. */
     const val BANNER_AD_UNIT_ID = "swwc0s1m5jpyfruk"
 
-    /** Skippable full-screen interstitial on the result screen (unit: Result_Interstitial). */
-    const val RESULT_INTERSTITIAL_AD_UNIT_ID = "wbfl58qe4u3i2qfq"
+    /** 300x250 MREC shown on the pre-play loading screen (unit: Loading_MREC). */
+    const val LOADING_MREC_AD_UNIT_ID = "gcf7ajlh4azfu0rm"
 }

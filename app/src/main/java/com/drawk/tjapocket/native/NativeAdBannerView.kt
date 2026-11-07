@@ -16,6 +16,7 @@ import com.unity3d.mediation.banner.LevelPlayBannerAdViewListener
 internal class NativeAdBannerView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
+    private val adSize: LevelPlayAdSize = LevelPlayAdSize.BANNER,
 ) : FrameLayout(context, attrs) {
     private var adView: LevelPlayBannerAdView? = null
     private val loadRetryMs = 15_000L
@@ -63,9 +64,14 @@ internal class NativeAdBannerView @JvmOverloads constructor(
         NativeAds.initialize(context)
         if (adView != null || !NativeAds.isReady()) return
         val config = LevelPlayBannerAdView.Config.Builder()
-            .setAdSize(LevelPlayAdSize.BANNER)
+            .setAdSize(adSize)
             .build()
-        val banner = LevelPlayBannerAdView(context, LevelPlayAdsConfig.BANNER_AD_UNIT_ID, config)
+        val unitId = if (adSize == LevelPlayAdSize.MEDIUM_RECTANGLE) {
+            LevelPlayAdsConfig.LOADING_MREC_AD_UNIT_ID
+        } else {
+            LevelPlayAdsConfig.BANNER_AD_UNIT_ID
+        }
+        val banner = LevelPlayBannerAdView(context, unitId, config)
         banner.setBannerListener(object : LevelPlayBannerAdViewListener {
             override fun onAdLoaded(adInfo: LevelPlayAdInfo) {
                 if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Banner loaded: ${adInfo.adUnitId}")

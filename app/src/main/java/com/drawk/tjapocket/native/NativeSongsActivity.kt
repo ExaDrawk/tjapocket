@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.net.Uri
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import java.io.File
 
@@ -16,6 +17,7 @@ class NativeSongsActivity : Activity() {
     private lateinit var storage: NativeSongStorage
     private lateinit var folder: File
     private lateinit var page: LinearLayout
+    private var adBanner: NativeAdBannerView? = null
     private var selected=linkedSetOf<File>()
     private var filesMode=false
     private var kind="Songs"
@@ -387,10 +389,22 @@ class NativeSongsActivity : Activity() {
         if(!filesMode && failures>0)page.addView(button(NativeLanguage.format(this,"%d 件を読み込めませんでした",failures)) {
             message(rows("failures").joinToString("\n"){it.optString("path").substringAfterLast('/')})
         })
+        val banner = adBanner ?: NativeAdBannerView(this).also { adBanner = it }
+        (banner.parent as? ViewGroup)?.removeView(banner)
         setContentView(LinearLayout(this).apply {
-            addView(ScrollView(this@NativeSongsActivity).apply {isFillViewport=true;addView(rail)},LinearLayout.LayoutParams(dp(88),-1))
-            addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(dp(1),-1))
-            addView(page,LinearLayout.LayoutParams(0,-1,1f))
+            orientation = LinearLayout.VERTICAL
+            addView(FrameLayout(this@NativeSongsActivity).apply {
+                addView(banner, FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER_HORIZONTAL,
+                ))
+            }, LinearLayout.LayoutParams(-1, dp(50)))
+            addView(LinearLayout(this@NativeSongsActivity).apply {
+                addView(ScrollView(this@NativeSongsActivity).apply {isFillViewport=true;addView(rail)},LinearLayout.LayoutParams(dp(88),-1))
+                addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(dp(1),-1))
+                addView(page,LinearLayout.LayoutParams(0,-1,1f))
+            }, LinearLayout.LayoutParams(-1,0,1f))
         })
     }
     private fun showSort() {
@@ -896,6 +910,8 @@ class NativeSongsActivity : Activity() {
         assetBatch?.close()
         discoveryCancel.set(true);discoveryDialog?.dismiss();discovery?.close()
         folderProgress?.dismiss()
+        adBanner?.destroyAd()
+        adBanner = null
         if(android.os.Build.VERSION.SDK_INT>=33) backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         super.onDestroy()
     }

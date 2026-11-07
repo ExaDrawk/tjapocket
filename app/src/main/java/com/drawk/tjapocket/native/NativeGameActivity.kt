@@ -253,7 +253,10 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var hasAudioFocus = false
     private var pauseOverlay: PauseOverlayView? = null
     private var resultActions: ResultActionView? = null
-    private var resultAd: NativeResultAd? = null
+    private var loadingMrec: NativeAdBannerView? = null
+    private var loadingMrecOverlay: android.widget.FrameLayout? = null
+    private var trainingBanner: NativeAdBannerView? = null
+    private var trainingBannerOverlay: android.widget.FrameLayout? = null
     private val trainingStageBounds = RectF()
     private var settingsChrome: android.view.View? = null
     private var pauseChrome: android.view.View? = null
@@ -634,7 +637,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         backgroundSpriteFrames = HardwareSpriteFramePool(MAX_NOTE_SPRITES * noteSpriteStride)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         NativeWindow.enterFullscreen(window)
-        resultAd = NativeResultAd(this).also { it.preload() }
         window.setFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         root = android.widget.FrameLayout(this)
         surface = SurfaceView(this)
@@ -773,8 +775,33 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         // The drum shares the actual game bounds, including input.
         (drum.parent as? ViewGroup)?.removeView(drum)
         stageHost.addView(drum,android.widget.FrameLayout.LayoutParams(-1,-1))
-        // No ads on the game screen by policy: the confirmed ad spec forbids
-        // any ad during play or transitions into it.
+        if (trainingEnabled) {
+            // Training mode keeps the small top banner for the whole session.
+            val banner = NativeAdBannerView(this)
+            val overlay = android.widget.FrameLayout(this).apply {
+                addView(banner, android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+                ))
+            }
+            stageHost.addWindowOverlay(overlay)
+            trainingBanner = banner
+            trainingBannerOverlay = overlay
+        } else {
+            // Normal play shows an MREC only on the pre-play loading screen.
+            val mrec = NativeAdBannerView(this, null, com.unity3d.mediation.LevelPlayAdSize.MEDIUM_RECTANGLE)
+            val overlay = android.widget.FrameLayout(this).apply {
+                addView(mrec, android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+                ))
+            }
+            stageHost.addWindowOverlay(overlay)
+            loadingMrec = mrec
+            loadingMrecOverlay = overlay
+        }
 
         val pauseLayer = android.widget.FrameLayout(this)
         pauseChrome = pauseLayer
@@ -1922,6 +1949,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             return
         }
         synchronized(audioTrackLock) { playing = true }
+        hideLoadingMrec()
         settingsChrome?.visibility = android.view.View.GONE
         requestHighRefresh(null)
         val rasterSize = viewportRenderResolution(
@@ -2959,6 +2987,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private fun releaseLoadingTransitionFrame(view: ImageView) {
         if (loadingTransitionView !== view) return
         loadingTransitionReleasePending = false
+        hideLoadingMrec()
         val transition = loadingTransitionFrame
         loadingTransitionView = null
         loadingTransitionFrame = null
@@ -3725,6 +3754,15 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     /** Raises the opaque result frame above the gameplay overlays once it is
      *  committed, then retires the now-covered gameplay layers. */
+    private fun hideLoadingMrec() {
+        loadingMrec?.destroyAd()
+        loadingMrec = null
+        loadingMrecOverlay?.let { overlay ->
+            (overlay.parent as? ViewGroup)?.removeView(overlay)
+        }
+        loadingMrecOverlay = null
+    }
+
     private fun revealDrawnResult() {
         if (resultLayerRaised) return
         resultLayerRaised = true
@@ -3743,18 +3781,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         resultTransitionCover?.bringToFront()
         NativeWindow.afterFrameCommit(staticForegroundBitmapView) {
             if (isDestroyed || isFinishing) return@afterFrameCommit
-            // The ad's close control sits near the settings gear's corner.
-            // Hide the gear while the interstitial is on top so a close tap
-            // cannot fall through and open the settings screen.
-            settingsChrome?.visibility = android.view.View.GONE
-            resultAd?.show {
-                if (isDestroyed || isFinishing || handle == 0L) return@show
-                NativeBridge.nativeHoldResultPresentation(handle, false)
-                resultTransitionCover?.let { root.removeView(it) }
-                resultTransitionCover = null
-                resultActions?.bringToFront()
-                settingsChrome?.visibility = android.view.View.VISIBLE
-            }
+            NativeBridge.nativeHoldResultPresentation(handle, false)
+            resultTransitionCover?.let { root.removeView(it) }
+            resultTransitionCover = null
+            resultActions?.bringToFront()
+            settingsChrome?.visibility = android.view.View.VISIBLE
             if (BuildConfig.DEBUG) android.util.Log.i("TjaResult", "result layer raised after first frame commit")
         }
     }
@@ -3903,8 +3934,13 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onDestroy() {
         activityDestroyed = true
-        resultAd?.destroy()
-        resultAd = null
+        hideLoadingMrec()
+        trainingBanner?.destroyAd()
+        trainingBanner = null
+        trainingBannerOverlay?.let { overlay ->
+            (overlay.parent as? ViewGroup)?.removeView(overlay)
+        }
+        trainingBannerOverlay = null
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             backCallback = null
