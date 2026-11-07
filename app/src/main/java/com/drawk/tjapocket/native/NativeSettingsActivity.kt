@@ -164,6 +164,7 @@ class NativeSettingsActivity : Activity() {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBackCallback!!)
         }
         val root = FrameLayout(this).apply { setBackgroundColor(0xFFEDF3F5.toInt()) }
+        val banner = NativeAdBannerView(this).also {adBanner = it }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(12))
@@ -179,7 +180,9 @@ class NativeSettingsActivity : Activity() {
                 addView(label("設定", 24f, ink).apply {
                     typeface = Typeface.create("sans-serif-rounded", Typeface.BOLD)
                     setPadding(dp(14), 0, 0, 0)
-                }, LinearLayout.LayoutParams(0, -2, 1f))
+                }, LinearLayout.LayoutParams(-2, -2))
+                addView(banner, LinearLayout.LayoutParams(dp(320), dp(50)).apply { marginStart = dp(12) })
+                addView(View(this@NativeSettingsActivity), LinearLayout.LayoutParams(0, 1, 1f))
                 listOf("ファイル管理" to "files","曲管理" to "songs").forEach { (title,mode)->
                     addView(label(title,13f,accent).apply {
                         gravity=Gravity.CENTER;isFocusable=true;setPadding(dp(12),0,dp(12),0)
@@ -392,25 +395,20 @@ class NativeSettingsActivity : Activity() {
             content.removeView(columns)
             addView(columns)
         }
-        val banner = NativeAdBannerView(this).also {adBanner = it }
-        val adHeight=dp(50)
         scroll.setBackgroundColor(NativeChrome.BACKGROUND)
-        // Draw the full viewport below the top banner.
-        scroll.setPadding(dp(24), dp(8), dp(24), 0)
+        scroll.setPadding(dp(24), dp(8), dp(24), dp(8))
         val settingsPage=FrameLayout(this).apply {
             setBackgroundColor(NativeChrome.BACKGROUND)
             val layout=LinearLayout(this@NativeSettingsActivity).apply {
                 orientation=LinearLayout.VERTICAL
-                setPadding(0,adHeight,0,0)
                 addView(content,LinearLayout.LayoutParams(-1,-2))
                 addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
             }
             addView(layout,FrameLayout.LayoutParams(-1,-1))
         }
         root.addView(NativeSettingsViewport(this,settingsPage),FrameLayout.LayoutParams(-1,-1))
-        root.addView(banner,FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.TOP or Gravity.CENTER_HORIZONTAL))
         if(com.drawk.tjapocket.BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _,l,t,r,b,_,_,_,_ ->
-            android.util.Log.i("TjaSettingsLayout","ad=${r-l}x${b-t} bounds=$l,$t,$r,$b root=${root.width}x${root.height} dp=320x50 topAd=true")
+            android.util.Log.i("TjaSettingsLayout","ad=${r-l}x${b-t} bounds=$l,$t,$r,$b root=${root.width}x${root.height} dp=320x50 header=true")
         }
         setContentView(root)
         filterSections()

@@ -212,9 +212,13 @@ class NativeSongsActivity : Activity() {
             addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(-1,dp(1)).apply {topMargin=dp(12);bottomMargin=dp(8)})
             addView(button("参照フォルダ") {showSongFolders()}.apply {textSize=11f;maxLines=2;setPadding(dp(4),dp(4),dp(4),dp(4))},LinearLayout.LayoutParams(-1,dp(48)))
         }
+        val banner = adBanner ?: NativeAdBannerView(this).also { adBanner = it }
+        (banner.parent as? ViewGroup)?.removeView(banner)
         page.addView(LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL
-            addView(label(NativeLanguage.format(this@NativeSongsActivity,"%s管理",NativeLanguage.text(this@NativeSongsActivity,NativeFolderSources.kinds.getValue(kind))),18f),LinearLayout.LayoutParams(0,-2,1f))
+            addView(label(NativeLanguage.format(this@NativeSongsActivity,"%s管理",NativeLanguage.text(this@NativeSongsActivity,NativeFolderSources.kinds.getValue(kind))),18f),LinearLayout.LayoutParams(-2,-2))
+            addView(banner, LinearLayout.LayoutParams(dp(320),dp(50)).apply { marginStart=dp(12) })
+            addView(View(this@NativeSongsActivity), LinearLayout.LayoutParams(0,1,1f))
             if(filesMode){
                 addView(button("フォルダ作成") {editName("フォルダ作成",""){name->work {storage.createFolder(folder,name)}}}.apply {textSize=12f})
                 addView(button(NativeLanguage.text(this@NativeSongsActivity,listOf("名前","更新日時","サイズ","種類")[fileSort])+if(sortDescending)" ↓" else " ↑") {showSort()}.apply {textSize=12f})
@@ -389,22 +393,10 @@ class NativeSongsActivity : Activity() {
         if(!filesMode && failures>0)page.addView(button(NativeLanguage.format(this,"%d 件を読み込めませんでした",failures)) {
             message(rows("failures").joinToString("\n"){it.optString("path").substringAfterLast('/')})
         })
-        val banner = adBanner ?: NativeAdBannerView(this).also { adBanner = it }
-        (banner.parent as? ViewGroup)?.removeView(banner)
         setContentView(LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(FrameLayout(this@NativeSongsActivity).apply {
-                addView(banner, FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER_HORIZONTAL,
-                ))
-            }, LinearLayout.LayoutParams(-1, dp(50)))
-            addView(LinearLayout(this@NativeSongsActivity).apply {
-                addView(ScrollView(this@NativeSongsActivity).apply {isFillViewport=true;addView(rail)},LinearLayout.LayoutParams(dp(88),-1))
-                addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(dp(1),-1))
-                addView(page,LinearLayout.LayoutParams(0,-1,1f))
-            }, LinearLayout.LayoutParams(-1,0,1f))
+            addView(ScrollView(this@NativeSongsActivity).apply {isFillViewport=true;addView(rail)},LinearLayout.LayoutParams(dp(88),-1))
+            addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(dp(1),-1))
+            addView(page,LinearLayout.LayoutParams(0,-1,1f))
         })
     }
     private fun showSort() {
