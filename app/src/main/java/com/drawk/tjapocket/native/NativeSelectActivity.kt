@@ -180,7 +180,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         if (BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
             android.util.Log.i("TjaSelectAd", "bounds=$l,$t,$r,$b window=${adOverlay.width}x${adOverlay.height} dp=320x50")
         }
-        NativeAds.requestConsent(this) { if (!isFinishing && !isDestroyed) banner.refresh() }
+        NativeAds.initialize(this) { if (!isFinishing && !isDestroyed) banner.refresh() }
         root.requestFocus()
 
         val contentRoot = NativeContent.ensure(this)
@@ -258,7 +258,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 }
             }
         }
-        NativeAds.requestConsent(this)
+        NativeAds.initialize(this)
     }
 
     private fun attachSave() {

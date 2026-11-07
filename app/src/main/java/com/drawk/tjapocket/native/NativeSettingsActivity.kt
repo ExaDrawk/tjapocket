@@ -137,7 +137,6 @@ class NativeSettingsActivity : Activity() {
     private val actorRows = listOf("Characters" to "キャラクター", "PuchiChara" to "プチキャラ")
     private var host: NativeStageHost? = null
     private var adBanner: NativeAdBannerView? = null
-    private var privacyOptionsRow: View? = null
     private var pendingFolderKind: String? = null
     private var folderProgress: AlertDialog? = null
     private var systemBackCallback: android.window.OnBackInvokedCallback? = null
@@ -361,14 +360,6 @@ class NativeSettingsActivity : Activity() {
                         addView(stretchButton, LinearLayout.LayoutParams(dp(66), dp(36)).apply { marginStart = dp(6) })
                     })
                 }, sectionWidth())
-                val privacyRow = choiceRow("広告のプライバシー設定", "開く") {
-                    NativeAds.showPrivacyOptions(this@NativeSettingsActivity) {
-                        adBanner?.refresh()
-                    }
-                }.apply {
-                    visibility = if (NativeAds.isPrivacyOptionsRequired()) View.VISIBLE else View.GONE
-                }
-                privacyOptionsRow = privacyRow
                 val privacySection = section("プライバシー").apply {
                     addView(choiceRow("プライバシーポリシー", "開く") {
                         try {
@@ -377,7 +368,6 @@ class NativeSettingsActivity : Activity() {
                             android.widget.Toast.makeText(this@NativeSettingsActivity, NativeLanguage.text(this@NativeSettingsActivity,"ページを開けません"), android.widget.Toast.LENGTH_SHORT).show()
                         }
                     })
-                    addView(privacyRow)
                 }
                 addView(privacySection, sectionWidth())
                 addView(section("アプリ情報").apply {
@@ -426,11 +416,8 @@ class NativeSettingsActivity : Activity() {
         NativeFpsOverlay.install(this)
         root.setBackgroundColor(Color.BLACK)
         updateAspectButtons()
-        NativeAds.requestConsent(this) {
-            if (!isFinishing && !isDestroyed) {
-                privacyOptionsRow?.visibility = if (NativeAds.isPrivacyOptionsRequired()) View.VISIBLE else View.GONE
-                banner.refresh()
-            }
+        NativeAds.initialize(this) {
+            if (!isFinishing && !isDestroyed) banner.refresh()
         }
 
     }

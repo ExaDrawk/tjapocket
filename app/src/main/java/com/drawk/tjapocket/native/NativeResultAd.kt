@@ -20,9 +20,9 @@ internal class NativeResultAd(private val activity: Activity) {
     private val loadRetryMs = 15_000L
 
     fun preload() {
-        NativeAds.requestConsent(activity) {
+        NativeAds.initialize(activity) {
             activity.runOnUiThread {
-                if (retired || activity.isFinishing || activity.isDestroyed || !NativeAds.canRequestAds()) return@runOnUiThread
+                if (retired || activity.isFinishing || activity.isDestroyed || !NativeAds.isReady()) return@runOnUiThread
                 val ad = interstitial ?: LevelPlayInterstitialAd(LevelPlayAdsConfig.RESULT_INTERSTITIAL_AD_UNIT_ID)
                     .also { created ->
                         created.setListener(object : LevelPlayInterstitialAdListener {

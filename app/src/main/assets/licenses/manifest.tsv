@@ -10,7 +10,7 @@ licenses/texts/0bsd.txt	BSD Zero Clause ライセンス
 licenses/texts/unlicense.txt	The Unlicense
 licenses/texts/unicode-3.0.txt	Unicode ライセンス v3
 skins/pocket-simple/Fonts/NotoSansJP.txt	Noto Sans JP（SIL Open Font License 1.1）
-licenses/google-mobile-ads-sdk.txt	Google Mobile Ads SDK
+licenses/google-play-services-terms.txt	Google Play services / Cronet
 licenses/rust-crates.tsv	Rust クレートの帰属表示
 licenses/android-libraries.tsv	Android ライブラリの帰属表示
 licenses/rust-notices.txt	Rust ライブラリの配布元通知全文

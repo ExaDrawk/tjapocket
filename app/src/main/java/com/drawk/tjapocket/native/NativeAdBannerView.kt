@@ -12,7 +12,7 @@ import com.unity3d.mediation.LevelPlayAdSize
 import com.unity3d.mediation.banner.LevelPlayBannerAdView
 import com.unity3d.mediation.banner.LevelPlayBannerAdViewListener
 
-/** Consent-gated 320x50 banner used in dedicated screen regions. */
+/** LevelPlay 320x50 banner used in dedicated screen regions. */
 internal class NativeAdBannerView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -60,6 +60,7 @@ internal class NativeAdBannerView @JvmOverloads constructor(
     private fun loadAdIfAllowed() {
         // Refresh() is called again once NativeAds reports init success, so a
         // too-early attach simply waits instead of failing with error 625.
+        NativeAds.initialize(context)
         if (adView != null || !NativeAds.isReady()) return
         val config = LevelPlayBannerAdView.Config.Builder()
             .setAdSize(LevelPlayAdSize.BANNER)

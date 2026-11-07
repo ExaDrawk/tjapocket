@@ -86,7 +86,6 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("com.google.android.ump:user-messaging-platform:4.0.0")
     // Unity LevelPlay (ironSource) mediation SDK. Test ads are controlled by
     // the dashboard's testing mode, so the production identifiers in
     // LevelPlayAdsConfig are safe to use in every build.

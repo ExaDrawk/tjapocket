@@ -1,0 +1,18 @@
+Google Play services / Cronet
+-----------------------------
+
+Copyright (c) Google LLC.
+
+TJA Pocket includes Google Play services components and the Cronet
+network stack, distributed by Google. They are proprietary Google
+products and are not open-source software. Their use in this application
+is governed by Google's terms rather than by an open-source licence:
+
+  Google APIs Terms of Service
+    https://developers.google.com/terms
+  Google Play services terms
+    https://developers.google.com/android/guides/terms
+
+The complete resolved module set is recorded in android-libraries.tsv.
+Some modules bundle independently licensed open-source components; those
+components keep their own notices.
