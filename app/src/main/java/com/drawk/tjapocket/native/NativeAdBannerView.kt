@@ -18,6 +18,7 @@ internal class NativeAdBannerView @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : FrameLayout(context, attrs) {
     private var adView: LevelPlayBannerAdView? = null
+    private val loadRetryMs = 15_000L
 
     init {
         visibility = INVISIBLE
@@ -44,13 +45,22 @@ internal class NativeAdBannerView @JvmOverloads constructor(
         visibility = INVISIBLE
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // The LevelPlay banner sizes itself once the ad arrives, so loading
+        // cannot wait for this wrapper to measure non-zero.
+        loadAdIfAllowed()
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         loadAdIfAllowed()
     }
 
     private fun loadAdIfAllowed() {
-        if (adView != null || width <= 0 || !NativeAds.canRequestAds()) return
+        // Refresh() is called again once NativeAds reports init success, so a
+        // too-early attach simply waits instead of failing with error 625.
+        if (adView != null || !NativeAds.isReady()) return
         val config = LevelPlayBannerAdView.Config.Builder()
             .setAdSize(LevelPlayAdSize.BANNER)
             .build()
@@ -64,6 +74,11 @@ internal class NativeAdBannerView @JvmOverloads constructor(
             override fun onAdLoadFailed(error: LevelPlayAdError) {
                 if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Banner load failed: ${error.errorCode} ${error.errorMessage}")
                 this@NativeAdBannerView.visibility = INVISIBLE
+                // Keep the slot alive; the refresh timer only runs after a
+                // successful load, so retry manually with a fixed backoff.
+                // The stale-retry guard (adView === banner) makes postDelayed
+                // safe: after destroyAd() the retry becomes a no-op.
+                banner.postDelayed({ if (adView === banner) banner.loadAd() }, loadRetryMs)
             }
 
             override fun onAdDisplayed(adInfo: LevelPlayAdInfo) {}

@@ -17,6 +17,7 @@ internal class NativeResultAd(private val activity: Activity) {
     private var interstitial: LevelPlayInterstitialAd? = null
     private var showCallback: (() -> Unit)? = null
     private var retired = false
+    private val loadRetryMs = 15_000L
 
     fun preload() {
         NativeAds.requestConsent(activity) {
@@ -31,6 +32,15 @@ internal class NativeResultAd(private val activity: Activity) {
 
                             override fun onAdLoadFailed(error: LevelPlayAdError) {
                                 if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Result interstitial load failed: ${error.errorCode} ${error.errorMessage}")
+                                // Keep a fresh ad coming for the next play; the
+                                // current transition never waits for this.
+                                if (!retired) {
+                                    activity.runOnUiThread {
+                                        if (!retired) activity.window.decorView.postDelayed({
+                                            if (!retired) created.loadAd()
+                                        }, loadRetryMs)
+                                    }
+                                }
                             }
 
                             override fun onAdDisplayed(adInfo: LevelPlayAdInfo) {}

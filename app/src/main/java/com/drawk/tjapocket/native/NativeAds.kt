@@ -72,6 +72,9 @@ internal object NativeAds {
 
     fun canRequestAds(): Boolean = adsAllowed
 
+    /** True only once consent allows ads AND the LevelPlay init callback has fired. */
+    fun isReady(): Boolean = adsAllowed && sdkInitialized
+
     fun isPrivacyOptionsRequired(): Boolean = privacyOptionsRequired
 
     fun showPrivacyOptions(activity: Activity, onDismissed: (() -> Unit)? = null) {
