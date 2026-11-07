@@ -3743,6 +3743,10 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         resultTransitionCover?.bringToFront()
         NativeWindow.afterFrameCommit(staticForegroundBitmapView) {
             if (isDestroyed || isFinishing) return@afterFrameCommit
+            // The ad's close control sits near the settings gear's corner.
+            // Hide the gear while the interstitial is on top so a close tap
+            // cannot fall through and open the settings screen.
+            settingsChrome?.visibility = android.view.View.GONE
             resultAd?.show {
                 if (isDestroyed || isFinishing || handle == 0L) return@show
                 NativeBridge.nativeHoldResultPresentation(handle, false)
