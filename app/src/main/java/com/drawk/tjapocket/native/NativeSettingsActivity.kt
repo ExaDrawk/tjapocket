@@ -412,7 +412,7 @@ class NativeSettingsActivity : Activity() {
         }
         setContentView(root)
         filterSections()
-        NativeFpsOverlay.install(this)
+        NativeFpsOverlay.install(this, 70)
         root.setBackgroundColor(Color.BLACK)
         updateAspectButtons()
         NativeAds.initialize(this) {
