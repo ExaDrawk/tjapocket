@@ -3,19 +3,23 @@ package com.drawk.tjapocket.native
 import android.app.Activity
 import android.content.Context
 import com.drawk.tjapocket.BuildConfig
-import com.google.android.gms.ads.MobileAds
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
-import com.applovin.sdk.AppLovinSdk
-import com.applovin.sdk.AppLovinSdkInitializationConfiguration
-import com.applovin.sdk.AppLovinMediationProvider
+import com.unity3d.mediation.LevelPlay
+import com.unity3d.mediation.LevelPlayInitError
+import com.unity3d.mediation.LevelPlayInitListener
+import com.unity3d.mediation.LevelPlayInitRequest
+import com.unity3d.mediation.LevelPlayPrivacySettings
+import com.unity3d.mediation.LevelPlayConfiguration
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Owns consent gating and one-time Mobile Ads SDK initialization. */
+/** Owns consent gating and one-time LevelPlay SDK initialization. */
 internal object NativeAds {
-    val useMax: Boolean get() = BuildConfig.MAX_SDK_KEY.isNotBlank() &&
-        BuildConfig.MAX_BANNER_UNIT_ID.isNotBlank() && BuildConfig.MAX_NATIVE_UNIT_ID.isNotBlank()
+    private const val TAG = "TjaAds"
+    private const val INIT_RETRY_DELAY_MS = 5_000L
+    private const val MAX_INIT_ATTEMPTS = 3
+
     private val stateLock = Any()
     private val initializationStarted = AtomicBoolean(false)
     @Volatile private var consentReady = false
@@ -23,6 +27,7 @@ internal object NativeAds {
     @Volatile private var privacyOptionsRequired = false
     private var consentRequestInProgress = false
     private var sdkInitialized = false
+    private var initAttempts = 0
     private val consentCallbacks = mutableListOf<() -> Unit>()
     private val initializationCallbacks = mutableListOf<() -> Unit>()
 
@@ -58,7 +63,7 @@ internal object NativeAds {
                 }
             },
             { error ->
-                if(BuildConfig.DEBUG) android.util.Log.d("TjaAds","Consent update failed: ${error.errorCode} ${error.message}")
+                if(BuildConfig.DEBUG) android.util.Log.d(TAG,"Consent update failed: ${error.errorCode} ${error.message}")
                 // A previously stored consent can still permit ads when the update request fails.
                 finishConsent(activity.applicationContext, consentInformation)
             },
@@ -85,7 +90,7 @@ internal object NativeAds {
             ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
         adsAllowed = consentInformation.canRequestAds()
         consentReady = true
-        if(BuildConfig.DEBUG) android.util.Log.d("TjaAds","Consent ready; canRequestAds=$adsAllowed")
+        if(BuildConfig.DEBUG) android.util.Log.d(TAG,"Consent ready; canRequestAds=$adsAllowed")
         val callbacks = synchronized(stateLock) {
             consentRequestInProgress = false
             consentCallbacks.toList().also { consentCallbacks.clear() }
@@ -105,23 +110,42 @@ internal object NativeAds {
             }
         }
         if (startInitialization) {
-            val initialized = {
+            initializeLevelPlay(context)
+        }
+        if (BuildConfig.DEBUG && callbacks.isEmpty()) {
+            android.util.Log.d(TAG, "LevelPlay initialization requested")
+        }
+    }
+
+    private fun initializeLevelPlay(context: Context) {
+        // Privacy flags must be applied before LevelPlay.init per the official
+        // integration guide. The app is not directed at children, and the GDPR
+        // decision comes from the UMP consent flow above.
+        LevelPlayPrivacySettings.setCOPPA(false)
+        LevelPlayPrivacySettings.setGDPRConsent(adsAllowed)
+        val request = LevelPlayInitRequest.Builder(LevelPlayAdsConfig.APP_KEY).build()
+        LevelPlay.init(context, request, object : LevelPlayInitListener {
+            override fun onInitSuccess(configuration: LevelPlayConfiguration) {
+                if (BuildConfig.DEBUG) android.util.Log.d(TAG, "LevelPlay init success")
                 val readyCallbacks = synchronized(stateLock) {
                     sdkInitialized = true
                     initializationCallbacks.toList().also { initializationCallbacks.clear() }
                 }
                 readyCallbacks.forEach { it() }
             }
-            if (useMax) {
-                val config = AppLovinSdkInitializationConfiguration.builder(BuildConfig.MAX_SDK_KEY)
-                    .setMediationProvider(AppLovinMediationProvider.MAX).build()
-                AppLovinSdk.getInstance(context).initialize(config) { initialized() }
-            } else {
-                MobileAds.initialize(context) { initialized() }
+
+            override fun onInitFailed(error: LevelPlayInitError) {
+                if (BuildConfig.DEBUG) android.util.Log.d(TAG, "LevelPlay init failed: ${error.errorCode} ${error.errorMessage}")
+                val retry = synchronized(stateLock) {
+                    initAttempts += 1
+                    initAttempts < MAX_INIT_ATTEMPTS
+                }
+                if (retry) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (!sdkInitialized) initializeLevelPlay(context)
+                    }, INIT_RETRY_DELAY_MS)
+                }
             }
-        }
-        if (BuildConfig.DEBUG && callbacks.isEmpty()) {
-            android.util.Log.d("TjaAds", "Mobile Ads SDK initialization requested")
-        }
+        })
     }
 }

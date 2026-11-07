@@ -402,10 +402,8 @@ class NativeSettingsActivity : Activity() {
             content.removeView(columns)
             addView(columns)
         }
-        val banner = NativeAdBannerView(this).also { it.fixedBanner=true;adBanner = it }
-        val adSize=com.google.android.gms.ads.AdSize.BANNER
-        val adWidth=adSize.getWidthInPixels(this)
-        val adHeight=adSize.getHeightInPixels(this)
+        val banner = NativeAdBannerView(this).also {adBanner = it }
+        val adHeight=dp(50)
         scroll.setBackgroundColor(NativeChrome.BACKGROUND)
         // Draw the full viewport; trailing scroll space keeps the last row reachable above the ad.
         scroll.setPadding(dp(24), dp(8), dp(24), adHeight)
@@ -419,7 +417,7 @@ class NativeSettingsActivity : Activity() {
             addView(layout,FrameLayout.LayoutParams(-1,-1))
         }
         root.addView(NativeSettingsViewport(this,settingsPage),FrameLayout.LayoutParams(-1,-1))
-        root.addView(banner,FrameLayout.LayoutParams(adWidth,adHeight,Gravity.BOTTOM or Gravity.END))
+        root.addView(banner,FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.BOTTOM or Gravity.END))
         if(com.drawk.tjapocket.BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _,l,t,r,b,_,_,_,_ ->
             android.util.Log.i("TjaSettingsLayout","ad=${r-l}x${b-t} bounds=$l,$t,$r,$b root=${root.width}x${root.height} dp=320x50 leftAd=false")
         }

@@ -2,24 +2,6 @@ import java.util.Properties
 import java.security.MessageDigest
 import java.util.zip.ZipFile
 
-val testAdMobAppId = "x"
-val testBannerAdUnitId = "x"
-val testFixedBannerAdUnitId = "x"
-val testResultNativeAdUnitId = "x"
-val productionAdMobAppId = providers.gradleProperty("admobAppId").orNull.orEmpty()
-val productionBannerAdUnitId = providers.gradleProperty("bannerAdUnitId").orNull.orEmpty()
-val productionResultNativeAdUnitId = providers.gradleProperty("resultNativeAdUnitId").orNull.orEmpty()
-val maxSdkKey = providers.gradleProperty("maxSdkKey").orElse("")
-val maxBannerUnitId = providers.gradleProperty("maxBannerUnitId").orElse("")
-val maxNativeUnitId = providers.gradleProperty("maxNativeUnitId").orElse("")
-val maxConfig = listOf(maxSdkKey.get(), maxBannerUnitId.get(), maxNativeUnitId.get())
-check(maxConfig.all { it.isBlank() } || maxConfig.all { it.isNotBlank() }) {
-    "Set maxSdkKey, maxBannerUnitId, and maxNativeUnitId together, or leave all unset."
-}
-check(maxConfig.none { it.any { c -> c == '"' || c == '\\' || c.isISOControl() } }) {
-    "MAX configuration contains invalid characters."
-}
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -42,13 +24,6 @@ android {
         testInstrumentationRunner = providers.gradleProperty("tjaTestRunner").orElse("com.drawk.tjapocket.SongManagementInstrumentation").get()
         versionCode = 11
         versionName = "0.1.9"
-        manifestPlaceholders["ADMOB_APP_ID"] = testAdMobAppId
-        buildConfigField("String", "BANNER_AD_UNIT_ID", "\"$testBannerAdUnitId\"")
-        buildConfigField("String", "FIXED_BANNER_AD_UNIT_ID", "\"$testFixedBannerAdUnitId\"")
-        buildConfigField("String", "RESULT_NATIVE_AD_UNIT_ID", "\"$testResultNativeAdUnitId\"")
-        buildConfigField("String", "MAX_SDK_KEY", "\"${maxSdkKey.get()}\"")
-        buildConfigField("String", "MAX_BANNER_UNIT_ID", "\"${maxBannerUnitId.get()}\"")
-        buildConfigField("String", "MAX_NATIVE_UNIT_ID", "\"${maxNativeUnitId.get()}\"")
         resValue("string", "app_name", "TJA Pocket")
         resValue("color", "launcher_body", "#D8213C")
         resValue("color", "launcher_face", "#F5E9D8")
@@ -74,14 +49,6 @@ android {
         }
         release {
             isMinifyEnabled = false
-            buildConfigField("String", "FIXED_BANNER_AD_UNIT_ID", "\"${productionBannerAdUnitId.ifBlank { testFixedBannerAdUnitId }}\"")
-            buildConfigField("String", "RESULT_NATIVE_AD_UNIT_ID", "\"$productionResultNativeAdUnitId\"")
-            manifestPlaceholders["ADMOB_APP_ID"] = productionAdMobAppId.ifBlank { testAdMobAppId }
-            buildConfigField(
-                "String",
-                "BANNER_AD_UNIT_ID",
-                "\"${productionBannerAdUnitId.ifBlank { testBannerAdUnitId }}\"",
-            )
             if (signingProps.isNotEmpty()) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -119,30 +86,19 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    implementation("com.google.android.gms:play-services-ads:25.5.0")
     implementation("com.google.android.ump:user-messaging-platform:4.0.0")
-    implementation("com.applovin:applovin-sdk:13.6.4")
-    implementation("com.applovin.mediation:google-adapter:25.5.0.0")
+    // Unity LevelPlay (ironSource) mediation SDK. Test ads are controlled by
+    // the dashboard's testing mode, so the production identifiers in
+    // LevelPlayAdsConfig are safe to use in every build.
+    implementation("com.unity3d.ads-mediation:mediation-sdk:9.5.0")
+    // Unity Ads adapter 5.15.0+ bundles the Unity Ads SDK itself.
+    implementation("com.unity3d.ads-mediation:unityads-adapter:5.16.0")
+    implementation("com.google.android.gms:play-services-appset:16.0.0")
+    implementation("com.google.android.gms:play-services-ads-identifier:18.1.0")
+    implementation("com.google.android.gms:play-services-basement:18.1.0")
     testImplementation("junit:junit:4.13.2")
 }
 
-val validateReleaseAdsConfig = tasks.register("validateReleaseAdsConfig") {
-    doLast {
-        check(Regex("x").matches(productionAdMobAppId)) {
-            "Release builds require -PadmobAppId=<AdMob application ID>"
-        }
-        check(Regex("x").matches(productionBannerAdUnitId)) {
-            "Release builds require -PbannerAdUnitId=<AdMob banner ad unit ID>"
-        }
-        check(productionAdMobAppId != testAdMobAppId && productionBannerAdUnitId != testBannerAdUnitId) {
-            "Google's sample ad IDs are test-only and cannot be used in release builds"
-        }
-        check(Regex("x").matches(productionResultNativeAdUnitId) &&
-            productionResultNativeAdUnitId != testResultNativeAdUnitId) {
-            "Release builds require a production -PresultNativeAdUnitId=<AdMob native ad unit ID>"
-        }
-    }
-}
 val buildReleaseNativeRuntime = tasks.register<Exec>("buildReleaseNativeRuntime") {
     workingDir(rootProject.projectDir)
     commandLine("cmd.exe", "/c", "scripts\\build-android-release.bat", "all", "--offline")
@@ -158,7 +114,7 @@ tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders"
     mustRunAfter(buildReleaseNativeRuntime)
 }
 tasks.matching { it.name == "preReleaseBuild" }.configureEach {
-    dependsOn(validateReleaseAdsConfig, buildReleaseNativeRuntime)
+    dependsOn(buildReleaseNativeRuntime)
 }
 
 // Content, not a hand-maintained version string, retires installed skin assets.

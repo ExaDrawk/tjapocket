@@ -52,8 +52,14 @@ $licenseByGroup = [ordered]@{
     'com.google.android.gms'     = 'Google-Mobile-Ads-SDK-Terms'
     'com.google.android.ump'     = 'Google-Mobile-Ads-SDK-Terms'
     'com.google.android.play'    = 'Google-Mobile-Ads-SDK-Terms'
-    'com.applovin'              = 'AppLovin-SDK-EULA'
-    'com.applovin.mediation'    = 'AppLovin-Mediation-Adapter-EULA'
+    'com.unity3d.ads-mediation' = 'Unity-LevelPlay-SDK-Terms'
+    'com.unity3d.ads'           = 'Unity-Ads-SDK-Terms'
+    'com.unity3d.coherence'     = 'Unity-Ads-SDK-Terms'
+    'com.squareup.okhttp3'      = 'Apache-2.0'
+    'com.squareup.okio'         = 'Apache-2.0'
+    'com.google.protobuf'       = 'Apache-2.0'
+    'com.google.flatbuffers'    = 'Apache-2.0'
+    'org.chromium.net'          = 'Google-Mobile-Ads-SDK-Terms'
 }
 
 # Groups whose notice lives in google-mobile-ads-sdk.txt rather than in a
@@ -75,7 +81,9 @@ $lines = Get-Content -LiteralPath $reportPath
 
 $modules = [ordered]@{}
 foreach ($line in $lines) {
-    $match = [regex]::Match($line, '^[| ]*[+\\]---\s+([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+):([0-9][^\s()]*)')
+    # Dynamic version ranges such as "[9.7.0,10.0.0)" resolve via the "-> x.y.z"
+    # upgrade clause handled below, so allow a leading bracket here too.
+    $match = [regex]::Match($line, '^[| ]*[+\\]---\s+([A-Za-z0-9_.\-]+):([A-Za-z0-9_.\-]+):(\[?[0-9][^\s()]*)')
     if (-not $match.Success) { continue }
     $group = $match.Groups[1].Value
     $artifact = $match.Groups[2].Value

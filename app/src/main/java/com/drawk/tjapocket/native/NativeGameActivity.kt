@@ -254,7 +254,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var pauseOverlay: PauseOverlayView? = null
     private var resultActions: ResultActionView? = null
     private var resultAd: NativeResultAd? = null
-    private var gameAdBanner: NativeAdBannerView? = null
     private val trainingStageBounds = RectF()
     private var settingsChrome: android.view.View? = null
     private var pauseChrome: android.view.View? = null
@@ -774,16 +773,8 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
         // The drum shares the actual game bounds, including input.
         (drum.parent as? ViewGroup)?.removeView(drum)
         stageHost.addView(drum,android.widget.FrameLayout.LayoutParams(-1,-1))
-        val banner=NativeAdBannerView(this).also {it.fixedBanner=true;gameAdBanner=it}
-        val adOverlay=android.widget.FrameLayout(this).apply {
-            val adSize=com.google.android.gms.ads.AdSize.BANNER
-            addView(banner,android.widget.FrameLayout.LayoutParams(adSize.getWidthInPixels(this@NativeGameActivity),
-                adSize.getHeightInPixels(this@NativeGameActivity),android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL).apply {
-                topMargin=NativeChrome.dp(this@NativeGameActivity,16)
-            })
-        }
-        stageHost.addWindowOverlay(adOverlay)
-        NativeAds.requestConsent(this) {if(!isFinishing && !isDestroyed)banner.refresh()}
+        // No ads on the game screen by policy: the confirmed ad spec forbids
+        // any ad during play or transitions into it.
 
         val pauseLayer = android.widget.FrameLayout(this)
         pauseChrome = pauseLayer
@@ -3848,7 +3839,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onPause() {
-        gameAdBanner?.pauseAd()
         // Do not turn an explicit user pause into an implicit resume when the
         // Activity is recreated or covered by another window.
         val wasPaused = paused
@@ -3863,7 +3853,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onResume() {
         super.onResume()
-        gameAdBanner?.resumeAd()
         if (::stageHost.isInitialized) stageHost.setAspectMode(NativeWindow.aspectMode(this))
         touchDrum?.refreshIllustrationSettings()
         updateJudgeCountDisplay()
@@ -3909,8 +3898,6 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onDestroy() {
-        gameAdBanner?.destroyAd()
-        gameAdBanner=null
         activityDestroyed = true
         resultAd?.destroy()
         resultAd = null

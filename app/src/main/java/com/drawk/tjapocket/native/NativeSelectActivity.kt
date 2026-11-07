@@ -168,12 +168,11 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         stageHost.addWindowOverlay(drumView)
         settingsButton?.visibility = android.view.View.GONE
         NativeChrome.settings(this, stageHost, ::openSettings)
-        val banner = NativeAdBannerView(this).also { it.fixedBanner = true; adBanner = it }
-        val adSize = com.google.android.gms.ads.AdSize.BANNER
+        val banner = NativeAdBannerView(this).also { adBanner = it }
         val adOverlay = android.widget.FrameLayout(this).apply {
             addView(banner, android.widget.FrameLayout.LayoutParams(
-                adSize.getWidthInPixels(this@NativeSelectActivity),
-                adSize.getHeightInPixels(this@NativeSelectActivity),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL,
             ))
         }

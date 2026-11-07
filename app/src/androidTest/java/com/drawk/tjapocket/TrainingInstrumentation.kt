@@ -202,30 +202,11 @@ class TrainingInstrumentation : Instrumentation() {
                     check(!android.graphics.Rect.intersects(fpsRect,android.graphics.Rect(close.left,close.top,close.right,close.bottom)))
                     report.put("fpsBounds",org.json.JSONArray(listOf(fpsRect.left,fpsRect.top,fpsRect.right,fpsRect.bottom)))
                 }
-                val banner=game.javaClass.getDeclaredField("gameAdBanner").apply {isAccessible=true}.get(game) as View
-                val bannerXY=IntArray(2);runOnMainSync {banner.getLocationOnScreen(bannerXY)}
-                check(kotlin.math.abs(bannerXY[0]+banner.width/2-training.width/2)<=1)
-                check(bannerXY[1]==NativeChrome.dp(targetContext,16))
-                val adRect=android.graphics.Rect(bannerXY[0],bannerXY[1],bannerXY[0]+banner.width,bannerXY[1]+banner.height)
-                check((controls+close).all {v-> !android.graphics.Rect.intersects(adRect,android.graphics.Rect(v.left,v.top,v.right,v.bottom))})
                 val drum=views(game.window.decorView).filterIsInstance<TouchDrumView>().first()
                 check(drum.left==gameRoot.left && drum.top==gameRoot.top && drum.width==gameRoot.width && drum.height==gameRoot.height)
 
                 report.put("gameBounds",org.json.JSONArray(listOf(gameRoot.left,gameRoot.top,gameRoot.right,gameRoot.bottom)))
-                report.put("bannerBounds",org.json.JSONArray(listOf(bannerXY[0],bannerXY[1],bannerXY[0]+banner.width,bannerXY[1]+banner.height)))
-                checks+="Nijiiro game uses maximum aspect-preserving fit; controls and full-size exit are inset window overlays; banner centered at window top"
-            }
-            if(arguments.getString("waitAd")=="true") {
-                if(!state().getBoolean("paused"))click("一時停止")
-                val banner=game.javaClass.getDeclaredField("gameAdBanner").apply {isAccessible=true}.get(game) as NativeAdBannerView
-                val adDeadline=android.os.SystemClock.uptimeMillis()+45000
-                val adField=banner.javaClass.getDeclaredField("adView").apply {isAccessible=true}
-                var loaded=false
-                while(!loaded && android.os.SystemClock.uptimeMillis()<adDeadline) {
-                    runOnMainSync {loaded=(adField.get(banner) as? com.google.android.gms.ads.AdView)?.responseInfo!=null}
-                    if(!loaded)Thread.sleep(100)
-                }
-                report.put("bannerVisible",banner.visibility==View.VISIBLE).put("bannerLoaded",loaded)
+                checks+="Nijiiro game uses maximum aspect-preserving fit; controls and full-size exit are inset window overlays; no ad on the game screen"
             }
             capture("initial-training")
             if(arguments.getString("visualOnly")!="true") {
