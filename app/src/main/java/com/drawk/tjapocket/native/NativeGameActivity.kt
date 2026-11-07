@@ -255,6 +255,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private var resultActions: ResultActionView? = null
     private var loadingMrec: NativeAdBannerView? = null
     private var loadingMrecOverlay: android.widget.FrameLayout? = null
+    private var loadingFinished = false
     private var trainingBanner: NativeAdBannerView? = null
     private var trainingBannerOverlay: android.widget.FrameLayout? = null
     private val trainingStageBounds = RectF()
@@ -788,7 +789,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             stageHost.addWindowOverlay(overlay)
             trainingBanner = banner
             trainingBannerOverlay = overlay
-        } else {
+        } else if (!loadingFinished) {
             // Normal play shows an MREC only on the pre-play loading screen.
             val mrec = NativeAdBannerView(this, null, com.unity3d.mediation.LevelPlayAdSize.MEDIUM_RECTANGLE)
             val overlay = android.widget.FrameLayout(this).apply {
@@ -798,7 +799,11 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
                     android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
                 ))
             }
-            stageHost.addWindowOverlay(overlay)
+            root.addView(overlay, android.widget.FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL,
+            ))
             loadingMrec = mrec
             loadingMrecOverlay = overlay
         }
@@ -1949,6 +1954,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
             return
         }
         synchronized(audioTrackLock) { playing = true }
+        loadingFinished = true
         hideLoadingMrec()
         settingsChrome?.visibility = android.view.View.GONE
         requestHighRefresh(null)
@@ -2987,6 +2993,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     private fun releaseLoadingTransitionFrame(view: ImageView) {
         if (loadingTransitionView !== view) return
         loadingTransitionReleasePending = false
+        loadingFinished = true
         hideLoadingMrec()
         val transition = loadingTransitionFrame
         loadingTransitionView = null
@@ -3755,6 +3762,7 @@ class NativeGameActivity : Activity(), Choreographer.FrameCallback {
     /** Raises the opaque result frame above the gameplay overlays once it is
      *  committed, then retires the now-covered gameplay layers. */
     private fun hideLoadingMrec() {
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaAds", "hideLoadingMrec overlay=${loadingMrecOverlay != null} mrec=${loadingMrec != null}")
         loadingMrec?.destroyAd()
         loadingMrec = null
         loadingMrecOverlay?.let { overlay ->

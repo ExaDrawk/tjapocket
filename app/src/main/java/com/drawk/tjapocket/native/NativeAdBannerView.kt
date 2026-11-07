@@ -79,7 +79,7 @@ internal class NativeAdBannerView @JvmOverloads constructor(
             }
 
             override fun onAdLoadFailed(error: LevelPlayAdError) {
-                if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Banner load failed: ${error.errorCode} ${error.errorMessage}")
+                if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Banner load failed: $unitId ${error.errorCode} ${error.errorMessage}")
                 this@NativeAdBannerView.visibility = INVISIBLE
                 // Keep the slot alive; the refresh timer only runs after a
                 // successful load, so retry manually with a fixed backoff.
@@ -101,6 +101,7 @@ internal class NativeAdBannerView @JvmOverloads constructor(
             LayoutParams.WRAP_CONTENT,
             Gravity.CENTER,
         ))
+        if (BuildConfig.DEBUG) android.util.Log.d("TjaAds", "Banner request: $unitId size=$adSize")
         banner.loadAd()
     }
 }
