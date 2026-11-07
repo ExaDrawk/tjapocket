@@ -240,7 +240,7 @@ internal object NativeWindow {
     // Keep full-frame menu bitmaps on the Surface's hardware path where it is available.
     fun lockFrameCanvas(holder: SurfaceHolder) = runCatching {
         if (android.os.Build.VERSION.SDK_INT >= 26) holder.lockHardwareCanvas() else holder.lockCanvas()
-    }.getOrNull()
+    }.getOrNull()?.also { NativeFpsOverlay.surfaceFrame() }
 
     fun setStageContent(activity: Activity, content: android.widget.FrameLayout): NativeStageHost {
         content.setBackgroundColor(android.graphics.Color.BLACK)
@@ -251,6 +251,7 @@ internal object NativeWindow {
             android.view.ViewGroup.LayoutParams.MATCH_PARENT,
         ))
         activity.setContentView(host)
+        NativeFpsOverlay.install(activity)
         return host
     }
 

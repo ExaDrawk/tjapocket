@@ -69,6 +69,7 @@ pub struct SongRecord {
 /// in song selection. Charts remain indexed independently of their container.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BoxRecord {
+    pub font_color: Option<u32>,
     pub box_character: String,
     pub path: PathBuf,
     pub title: String,
@@ -76,6 +77,12 @@ pub struct BoxRecord {
     pub background_type: Option<usize>,
     pub background_color: u32,
     pub bar_color: u32,
+}
+
+/// CSong管理: list genre prefers the immediate parent BOX; the panel prefers TJA GENRE.
+pub fn resolve_song_genres<'a>(chart: &'a str, parent_box: Option<&'a str>) -> (&'a str,&'a str) {
+    let parent=parent_box.filter(|genre|!genre.is_empty()).unwrap_or("");
+    (if !parent.is_empty(){parent}else{chart},if !chart.is_empty(){chart}else{parent})
 }
 
 impl SongRecord {
@@ -185,6 +192,7 @@ impl SongIndex {
             .unwrap_or_default();
         let mut report = ScanReport::default();
         let mut directories = vec![root.to_path_buf()];
+        let folder_policy = fs::read_to_string(root.join(".tjapocket-folders")).ok();
         let mut seen_directories = 0usize;
 
         while let Some(directory) = directories.pop() {
@@ -226,6 +234,9 @@ impl SongIndex {
                     }
                 };
                 let path = entry.path();
+                if directory == root && !tja_core::content_folder_enabled(folder_policy.as_deref(), &entry.file_name().to_string_lossy()) {
+                    continue;
+                }
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,
                     Err(error) => {
@@ -237,8 +248,8 @@ impl SongIndex {
                     }
                 };
                 if file_type.is_dir() {
-                    let box_def = path.join("box.def");
-                    if box_def.is_file() {
+                    // OpenTaiko metadata takes precedence; Daijiro folders migrate directly.
+                    if let Some(box_def) = box_definition(&path) {
                         match parse_box_def(&box_def) {
                             Ok(box_record) => report.boxes.push(box_record),
                             Err(reason) => report.failures.push(ScanFailure {
@@ -283,7 +294,7 @@ impl SongIndex {
                         continue;
                     }
                 }
-                match parse_record(&path, stamp, limits.max_chart_bytes) {
+                match parse_record(root, &path, stamp, limits.max_chart_bytes) {
                     Ok(record) => {
                         report.records.push(record);
                         report.reparsed_files += 1;
@@ -304,7 +315,11 @@ impl SongIndex {
     }
 }
 
-fn parse_box_def(path: &Path) -> Result<BoxRecord, String> {
+pub fn box_definition(directory: &Path) -> Option<PathBuf> {
+    ["box.def", "genre.ini"].into_iter().map(|name| directory.join(name)).find(|path| path.is_file())
+}
+
+pub fn parse_box_def(path: &Path) -> Result<BoxRecord, String> {
     let size = fs::metadata(path)
         .map_err(|error| format!("cannot stat box.def: {error}"))?
         .len();
@@ -320,14 +335,23 @@ fn parse_box_def(path: &Path) -> Result<BoxRecord, String> {
     let mut background_type = None;
     let mut background_color = 0xFFFF_FFFF;
     let mut bar_color = 0xFFFF_FFFF;
+    let mut font_color = None;
+    let daijiro = path.file_name().and_then(|s| s.to_str()) == Some("genre.ini");
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or_default().trim();
-        let Some((key, raw_value)) = line.split_once(':') else {
+        let Some((key, raw_value)) = line.split_once(if daijiro { '=' } else { ':' }) else {
             continue;
         };
         let key = key.trim().to_ascii_uppercase();
         let value = raw_value.trim().trim_end_matches(',').trim();
         match key.as_str() {
+            "GENRENAME" if daijiro => { title = Some(value.to_string()); genre = value.to_string(); },
+            "GENRECOLOR" if daijiro => {
+                background_color = parse_box_color(value).ok_or("invalid GenreColor")?;
+                bar_color = background_color;
+            },
+            "FONTCOLOR" if daijiro => font_color = Some(parse_box_color(value).ok_or("invalid FontColor")?),
+            "#FONTCOLOR" => font_color = Some(parse_box_color(value).ok_or("invalid #FONTCOLOR")?),
             "#TITLE" => title = Some(value.to_string()),
             "#TITLEJA" => title_ja = Some(value.to_string()),
             "#GENRE" => genre = value.to_string(),
@@ -344,6 +368,7 @@ fn parse_box_def(path: &Path) -> Result<BoxRecord, String> {
         .or_else(|| path.parent()?.file_name()?.to_str().map(str::to_owned))
         .unwrap_or_else(|| "Folder".to_string());
     Ok(BoxRecord {
+        font_color,
             box_character,
         path: path
             .parent()
@@ -370,7 +395,7 @@ fn parse_box_color(value: &str) -> Option<u32> {
     }
 }
 
-fn parse_record(path: &Path, stamp: FileStamp, max_bytes: u64) -> Result<SongRecord, String> {
+fn parse_record(root: &Path, path: &Path, stamp: FileStamp, max_bytes: u64) -> Result<SongRecord, String> {
     let bytes = fs::read(path).map_err(|error| format!("cannot read chart: {error}"))?;
     if bytes.len() as u64 > max_bytes {
         return Err(format!("chart exceeds {max_bytes} bytes"));
@@ -384,7 +409,7 @@ fn parse_record(path: &Path, stamp: FileStamp, max_bytes: u64) -> Result<SongRec
     let wave = song
         .wave
         .as_deref()
-        .and_then(|wave| resolve_audio(path.parent().unwrap_or_else(|| Path::new(".")), wave));
+        .and_then(|wave| resolve_audio(root,path.parent().unwrap_or_else(|| Path::new(".")), wave));
     let preimage = song.preimage.as_deref().and_then(|image| {
         let image = image.trim().trim_matches(['"', '\'']);
         let image = Path::new(image);
@@ -427,7 +452,7 @@ fn parse_record(path: &Path, stamp: FileStamp, max_bytes: u64) -> Result<SongRec
     })
 }
 
-fn resolve_audio(parent: &Path, raw: &str) -> Option<PathBuf> {
+fn resolve_audio(root: &Path, parent: &Path, raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches(['"', '\'']);
     if raw.is_empty() {
         return None;
@@ -444,7 +469,7 @@ fn resolve_audio(parent: &Path, raw: &str) -> Option<PathBuf> {
     let Ok(entries) = fs::read_dir(parent) else {
         return None;
     };
-    entries
+    let found=entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| {
@@ -453,7 +478,16 @@ fn resolve_audio(parent: &Path, raw: &str) -> Option<PathBuf> {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.to_lowercase() == wanted)
-        })
+        });
+    if found.is_some() { return found; }
+    // Alternate TJA variants in a package can share the exact named audio in
+    // an enclosing folder. Never search outside the indexed root or guess a song.
+    if !raw.contains(['/', '\\']) && parent!=root {
+        if let Some(ancestor)=parent.parent().filter(|ancestor|ancestor.starts_with(root)) {
+            return resolve_audio(root,ancestor,raw);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -466,6 +500,19 @@ mod tests {
 
     const CHART: &str =
         "TITLE:Library Test\nWAVE:music.ogg\nCOURSE:Oni\nLEVEL:7\n#START\n1111,\n#END\n";
+
+    #[test]
+    fn alternate_chart_resolves_exact_audio_only_inside_scan_root() {
+        let root=temp_root("shared_variant");fs::create_dir_all(root.join("variant")).unwrap();
+        fs::write(root.join("music.ogg"),b"audio").unwrap();
+        fs::write(root.join("variant/song.tja"),CHART).unwrap();
+        let report=SongIndex::scan(&root);
+        assert_eq!(report.records[0].wave,Some(root.join("music.ogg")));
+        assert_eq!(SongIndex::scan(&root.join("variant")).records[0].wave,None);
+        fs::write(root.join("variant/song.tja"),CHART.replace("music.ogg","different.ogg")).unwrap();
+        assert_eq!(SongIndex::scan(&root).records[0].wave,None);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn bpm_ranges_survive_incremental_reuse_and_refresh_when_the_chart_changes() {
@@ -639,5 +686,40 @@ mod tests {
         assert_eq!(report.boxes[0].background_color, 0xFF00_FC15);
         assert_eq!(report.boxes[0].bar_color, 0xFFFF_90D2);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn daijiro_genre_preserves_name_background_and_font_and_box_takes_precedence() {
+        let root = temp_root("daijiro_genre");
+        let folder = root.join("genre");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("song.tja"), CHART).unwrap();
+        let encoded = b"[Genre]\nGenreName=\x83\x57\x83\x83\x83\x93\x83\x8b\nGenreColor=#123456\nFontColor=#abcdef\n";
+        fs::write(folder.join("genre.ini"), encoded).unwrap();
+        let scan = SongIndex::scan(&root);
+        assert_eq!(scan.boxes.len(), 1);
+        assert_eq!(scan.boxes[0].title, "ジャンル");
+        assert_eq!(scan.boxes[0].bar_color, 0xff12_3456);
+        assert_eq!(scan.boxes[0].background_color, 0xff12_3456);
+        assert_eq!(scan.boxes[0].font_color, Some(0xffab_cdef));
+        fs::write(folder.join("box.def"), "#TITLE:Edited\n#FONTCOLOR:#112233\n").unwrap();
+        let scan = SongIndex::scan(&root);
+        assert_eq!(scan.boxes.len(), 1);
+        assert_eq!(scan.boxes[0].title, "Edited");
+        assert_eq!(scan.boxes[0].font_color, Some(0xff11_2233));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod genre_resolution_tests {
+    #[test]
+    fn matches_opentaiko_list_and_panel_genre_precedence() {
+        use super::resolve_song_genres;
+        assert_eq!(resolve_song_genres("Anime",Some("Game")),("Game","Anime"));
+        assert_eq!(resolve_song_genres("",Some("Game")),("Game","Game"));
+        assert_eq!(resolve_song_genres("Anime",Some("")),("Anime","Anime"));
+        assert_eq!(resolve_song_genres("Anime",None),("Anime","Anime"));
+        assert_eq!(resolve_song_genres("",None),("",""));
     }
 }

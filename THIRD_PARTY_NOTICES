@@ -1,29 +1,66 @@
-OpenTaiko source-derived code and compatibility logic
------------------------------------------------------
+TJA Pocket third-party notices
+==============================
 
-Copyright (c) 2021 0auBSQ
+TJA Pocket is proprietary software. Copyright (c) 2026 Drawk.
+All rights reserved. Nothing in this file grants any right to redistribute,
+modify or sublicense TJA Pocket itself or the original parts of Pocket Simple.
 
-MIT License
+The complete notice set that ships inside the application lives in
+app/src/main/assets/licenses/ and is readable offline from the settings screen:
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+  manifest.tsv           the entries the settings screen lists
+  texts/                 verbatim licence texts, one file per licence
+  rust-crates.tsv        every crate rust/Cargo.lock resolves, with its licence
+                         and copyright line
+  android-libraries.tsv  every module the release classpath resolves
+  asset-rights.tsv       rights record for the bundled non-code assets
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+Two notices cover code derived from other projects:
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+  OpenTaiko - MIT, Copyright (c) 2021 0auBSQ
+    Upstream: https://github.com/0auBSQ/OpenTaiko
+    Full text: app/src/main/assets/licenses/opentaiko-mit.txt
+    The Rust workspace re-implements OpenTaiko behaviour (song-select flow,
+    difficulty transition, gauge arithmetic, judge and result timing) and
+    several Kotlin and Rust comments cite the OpenTaiko sources they follow.
+    The MIT terms apply to those derived portions.
+    They do not cover OpenTaiko skin images, sounds, Lua scripts or fonts.
+    Those are separate works; no release build ships them.
 
-Individual OpenTaiko skin images, sounds, fonts and user-supplied song files
-are tracked separately in docs/THIRD_PARTY_ASSETS.md and are not covered by
-this code license notice.
+  Lua 5.4 - MIT, Copyright (C) 1994-2026 Lua.org, PUC-Rio
+    Upstream: https://www.lua.org/
+    Full text: app/src/main/assets/licenses/texts/lua-5.4.txt
+    The interpreter mlua compiles into libtja_app.so.
 
+Everything else is an ordinary dependency: MIT, Apache-2.0, BSD-3-Clause, zlib,
+0BSD, Unicode-3.0 and the Unlicense for the Rust crates; Apache-2.0, BSD-3-Clause
+and MIT for the Android libraries; SIL OFL 1.1 for the bundled Noto Sans JP font;
+and Google's own terms for the Google Mobile Ads SDK and User Messaging Platform.
+MPL-2.0 applies to Symphonia; its source is published at
+https://github.com/pdeljanov/Symphonia and the exact package version is pinned in
+rust/Cargo.lock.
+
+Keeping this file honest
+------------------------
+  scripts/collect-licenses.ps1         rebuilds rust-crates.tsv and texts/ from
+                                       Cargo.lock and the local Cargo registry
+  scripts/collect-android-licenses.ps1 rebuilds android-libraries.tsv from the
+                                       resolved Gradle release classpath
+
+  :app:verifyLicenseAssets       fails when a resolved dependency or a notice
+                                 document is missing from those inventories
+  :app:verifyDistributionAssets  fails a release build that would bundle assets
+                                 whose rights are not recorded as cleared
+  :app:verifyReleasePackage      fails when a built release APK lacks the notice
+                                 set
+
+Run scripts/collect-licenses.ps1 and scripts/collect-android-licenses.ps1 after
+changing dependencies, review the diff, and commit the result with this file.
+
+Full upstream notices, including all packaged copyright statements and SDK
+embedded OSS notices, are in licenses/rust-notices.txt and android-notices.txt.
+Regenerate these with python scripts/collect-package-notices.py after updating
+both inventories; --check verifies them against local package caches.
+Pocket Simple character artwork is excluded from distribution. The app icon
+and note faces are retained. These original parts are not licensed to recipients
+for redistribution, modification or sublicensing; third-party exceptions remain.

@@ -129,7 +129,9 @@ fn resolve_skin_path(root: &Path, relative: &Path) -> Option<PathBuf> {
 
 pub fn load_hit_sound(root: &Path, name: &str, sample_rate: u32) -> Option<Arc<DecodedAudio>> {
     if let Some(global) = tja_skin::SkinConfig::load(root).ok().and_then(|config| config.global_directory(root, "HitSounds")) {
-        return load_skin_audio(&global, name, sample_rate);
+        if let Some(audio) = load_skin_audio(&global, name, sample_rate) {
+            return Some(audio);
+        }
     }
     if let Some(audio) = load_skin_audio(root, &format!("Sounds/Taiko/{name}"), sample_rate) {
         return Some(audio);
@@ -201,6 +203,19 @@ mod character_voice_tests {
         bytes.extend(16u32.to_le_bytes());bytes.extend(1u16.to_le_bytes());bytes.extend(1u16.to_le_bytes());
         bytes.extend(48000u32.to_le_bytes());bytes.extend(96000u32.to_le_bytes());bytes.extend(2u16.to_le_bytes());bytes.extend(16u16.to_le_bytes());
         bytes.extend(b"data");bytes.extend(4u32.to_le_bytes());bytes.extend(sample.to_le_bytes());bytes.extend(sample.to_le_bytes());std::fs::write(path,bytes).unwrap();
+    }
+    #[test]
+    fn selected_other_skin_hit_sound_decodes_instead_of_current_skin() {
+        let root=std::env::temp_dir().join(format!("shared-hit-audio-{}",std::process::id()));
+        for (name,sample) in [("A",8192),("B",16384)] {
+            let skin=root.join("System").join(name);std::fs::create_dir_all(&skin).unwrap();
+            std::fs::write(skin.join("SkinConfig.ini"),"Resolution=1280,720").unwrap();
+            wav(&skin.join("Sounds/Taiko/dong.wav"),sample);
+        }
+        std::fs::write(root.join(".tjapocket-content.ini"),"HitSounds=@content/System/B/Sounds/Taiko\n").unwrap();
+        let audio=load_hit_sound(&root.join("System/A"),"dong",48000).unwrap();
+        assert!((audio.samples[0]-0.5).abs()<0.0001);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn selected_character_menu_clear_result_voices_override_skin_audio(){

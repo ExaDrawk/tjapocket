@@ -42,6 +42,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     // 2580 ms, the curtain overlay closes over it, then the loading frame
     // hands off to NativeGameActivity (CStage曲読み込み).
     private var curtainActive = false
+    private var leaving = false
     private var curtainStartNanos = 0L
     private var curtainSkinDir: String? = null
     private var curtainOverlay: Bitmap? = null
@@ -78,8 +79,14 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     private var rasterWidth = 0
     private var rasterHeight = 0
 
+    override fun attachBaseContext(base: android.content.Context) = super.attachBaseContext(NativeLanguage.wrap(base))
+
+    private var renderedLanguage = ""
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        renderedLanguage = NativeLanguage.tag(this)
+        NativeLanguage.sync(this)
         NativeWindow.configureNoActivityTransitions(this)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         NativeWindow.enterFullscreen(window)
@@ -141,7 +148,8 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         stageHost = NativeWindow.setStageContent(this, root)
         stageHost.addWindowOverlay(drumView)
         NativeChrome.settings(this, stageHost) {
-            if (!curtainActive) startActivity(android.content.Intent(this, NativeSettingsActivity::class.java))
+            if (!curtainActive) startActivity(android.content.Intent(this, NativeSettingsActivity::class.java)
+                .putExtra("fixedScrollBaseBpm",if(handle!=0L) NativeBridge.nativeDifficultyBaseBpm(handle).toFloat() else 0f))
         }
         root.requestFocus()
 
@@ -492,7 +500,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun handlePad(kind: Int) {
-        if (handle == 0L || curtainActive) return
+        if (!activityResumed || leaving || isFinishing || handle == 0L || curtainActive) return
         if (playOptionsVisible) {
             playOptionsInput(when (kind) { 0, 1 -> 4; 2 -> 0; else -> 1 })
             return
@@ -519,7 +527,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (handle == 0L) return super.onKeyDown(keyCode, event)
-        if (curtainActive) return true
+        if (leaving || isFinishing || curtainActive) return true
         if (playOptionsVisible) {
             val command = when (keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> 0
@@ -527,7 +535,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                 KeyEvent.KEYCODE_DPAD_UP -> 2
                 KeyEvent.KEYCODE_DPAD_DOWN -> 3
                 KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_SPACE -> 4
-                KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE -> 5
+                KeyEvent.KEYCODE_ESCAPE -> 5
                 else -> -1
             }
             if (command >= 0) { playOptionsInput(command); return true }
@@ -554,6 +562,8 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         return super.onKeyDown(keyCode, event)
     }
 
+    // API 33+ uses the registered OnBackInvokedCallback; retain the legacy fallback.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         handleBack()
@@ -565,7 +575,8 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun returnToSelection(audioEvent: Int = 5) {
-        if (curtainActive) return
+        if (leaving || isFinishing || curtainActive) return
+        leaving = true
         menuAudioEvent(0)
         menuAudioEvent(audioEvent)
         rendering = false
@@ -651,6 +662,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun decide() {
+        if (leaving || isFinishing || curtainActive || handle == 0L) return
         val decideStarted = System.nanoTime()
         if (playOptionsVisible) { playOptionsInput(4); return }
         val course = NativeBridge.nativeDifficultyDecide(handle, elapsedTransitionMs(System.nanoTime()))
@@ -678,7 +690,9 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                     "audioBytes=${audio?.let { runCatching { it.length() }.getOrDefault(0L) } ?: 0L}",
             )
         }
+        val loadingMeta = NativeBridge.nativeDifficultySongMeta(handle).orEmpty()
         val next = intent.apply {
+            putExtra("loadingSongMeta", loadingMeta)
             putExtra(NativeGameActivity.EXTRA_SKIN, intent.getStringExtra(EXTRA_SKIN) ?: NativeSkin.ensure(this@NativeDifficultyActivity))
             setClass(this@NativeDifficultyActivity, NativeGameActivity::class.java)
             putExtra(NativeGameActivity.EXTRA_CHART, chart)
@@ -688,6 +702,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
                 runCatching { NativeBridge.nativeDifficultyCourseLevel(handle, course) }
                     .getOrDefault(-1),
             )
+            putExtra(NativeGameActivity.EXTRA_TRAINING, PlayOptionPreferences.training(this@NativeDifficultyActivity))
             putExtra(NativeGameActivity.EXTRA_AUTO_PLAY, autoPlayEnabled)
             intent.getStringExtra(EXTRA_AUDIO)?.let { putExtra(NativeGameActivity.EXTRA_AUDIO, it) }
         }
@@ -697,6 +712,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
         val loadingFrame = preparedLoadingFrame
         preparedLoadingFrame = null
         if (loadingFrame == null) {
+            leaving = true
             MenuTransitionFrameStore.publish(
                 rasterWorker?.latestBitmap(),
                 System.nanoTime(),
@@ -810,6 +826,7 @@ class NativeDifficultyActivity : Activity(), Choreographer.FrameCallback {
 
     override fun onResume() {
         super.onResume()
+        if (renderedLanguage != NativeLanguage.tag(this)) { recreate(); return }
         if (::stageHost.isInitialized) stageHost.setAspectMode(NativeWindow.aspectMode(this))
         if (handle != 0L && !curtainActive) {
             autoPlayEnabled = PlayOptionPreferences.autoPlay(this)

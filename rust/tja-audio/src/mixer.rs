@@ -28,6 +28,8 @@ pub struct Mixer {
     bgm: DecodedAudio,
     bgm_gain: f32,
     bgm_frame: u64,
+    bgm_fraction: f64,
+    bgm_rate: f64,
     output_frame: u64,
     voices: Vec<SeVoice>,
     background_voice: Option<BackgroundVoice>,
@@ -45,6 +47,8 @@ impl Mixer {
             bgm,
             bgm_gain,
             bgm_frame: 0,
+            bgm_fraction: 0.0,
+            bgm_rate: 1.0,
             output_frame: 0,
             // Keep hit scheduling allocation-free through the bounded voice
             // budget, including dense drum rolls.
@@ -76,7 +80,12 @@ impl Mixer {
         self.se_mixed_frames
     }
 
+    pub fn set_bgm_rate(&mut self, rate: f64) {
+        if rate.is_finite() { self.bgm_rate = rate.clamp(0.3,20.0); }
+    }
+
     pub fn seek_frame(&mut self, frame: u64) {
+        self.bgm_fraction = 0.0;
         self.bgm_frame = frame;
         self.output_frame = frame;
         self.voices.clear();
@@ -138,22 +147,23 @@ impl Mixer {
         let fill_start = self.output_frame;
 
         // BGM (mono sources duplicate into both channels).
-        let remaining = self.bgm_duration_frames().saturating_sub(self.bgm_frame) as usize;
         let delay_frames = delay_frames.min(frame_count);
-        let bgm_frames = (frame_count - delay_frames).min(remaining);
-        if bgm_frames > 0 {
-            let src = &self.bgm.samples[(self.bgm_frame as usize * self.bgm.channels as usize)..];
-            let src_ch = self.bgm.channels as usize;
-            for f in 0..bgm_frames {
-                let base = f * src_ch;
-                let (l, r) = match src_ch {
-                    1 => (src[base], src[base]),
-                    _ => (src[base], src[base + 1]),
-                };
-                out[(f + delay_frames) * 2] += l * self.bgm_gain;
-                out[(f + delay_frames) * 2 + 1] += r * self.bgm_gain;
+        let source_frames = self.bgm_duration_frames();
+        let src_ch = self.bgm.channels.max(1) as usize;
+        let mut bgm_frames = 0;
+        for f in delay_frames..frame_count {
+            if self.bgm_frame >= source_frames { break; }
+            let next = (self.bgm_frame + 1).min(source_frames - 1) as usize;
+            for channel in 0..2 {
+                let ch = channel.min(src_ch - 1);
+                let a = self.bgm.samples[self.bgm_frame as usize * src_ch + ch];
+                let b = self.bgm.samples[next * src_ch + ch];
+                out[f * 2 + channel] += (a + (b-a)*self.bgm_fraction as f32) * self.bgm_gain;
             }
-            self.bgm_frame += bgm_frames as u64;
+            let step = self.bgm_fraction + self.bgm_rate;
+            self.bgm_frame += step.floor() as u64;
+            self.bgm_fraction = step.fract();
+            bgm_frames += 1;
         }
         // The PCM timeline continues through silence after EOF. Ending SEs
         // must progress instead of replaying their first block forever.
@@ -371,5 +381,20 @@ mod tests {
         mixer.fill(&mut out);
         assert_eq!(out, [0.5, 0.5, 0.1, 0.1, 0.2, 0.2, 0.1, 0.1]);
         assert_eq!(mixer.bgm_frame(), 4);
+    }
+}
+
+#[cfg(test)]
+mod training_rate_tests {
+    use super::*;
+    #[test]
+    fn fractional_bgm_rate_keeps_effects_at_original_speed_and_seek_resets_fraction() {
+        let mut m=Mixer::new(DecodedAudio {samples:vec![0.0,0.2,0.4,0.6],channels:1,sample_rate:48000},1.0);
+        m.set_bgm_rate(0.5); let mut out=[0.0;8]; m.fill(&mut out);
+        assert_eq!(out,[0.0,0.0,0.1,0.1,0.2,0.2,0.3,0.3]);
+        assert_eq!(m.bgm_frame(),2);
+        m.seek_frame(0);m.set_bgm_rate(2.0);m.fill(&mut out);
+        assert_eq!(out,[0.0,0.0,0.4,0.4,0.0,0.0,0.0,0.0]);
+        m.set_bgm_rate(f64::NAN); m.seek_frame(0);m.fill(&mut out);assert_eq!(m.bgm_frame(),4);
     }
 }

@@ -32,7 +32,7 @@ impl EndingTiming {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EndingMode {
     Failed,
     Clear,
@@ -189,6 +189,8 @@ pub struct EndingSkin {
     gpu_paths: Vec<PathBuf>,
     metadata: HashMap<String, TextureMetadata>,
     gpu_slots: HashMap<String, u16>,
+    prepared_gpu: HashMap<EndingMode,(LuaScript,HashMap<String,TextureMetadata>,HashMap<String,u16>)>,
+    gpu_fade_slot: Option<u16>,
 }
 
 /// `CActImplClearAnimation.Activate/UpdateClearAnimation` chooses a course
@@ -214,6 +216,8 @@ impl EndingSkin {
             gpu_paths: Vec::new(),
             metadata: HashMap::new(),
             gpu_slots: HashMap::new(),
+            prepared_gpu: HashMap::new(),
+            gpu_fade_slot: None,
         }
     }
 
@@ -238,18 +242,34 @@ impl EndingSkin {
             for name in metadata.keys() {
                 paths.insert(crate::lua::resolve_asset_path(script.script_dir(), name)?);
             }
+            // Compile the actual VM now, but leave init uncalled so the real
+            // result context and non-idempotent user init run exactly once.
+            self.prepared_gpu.insert(mode,(LuaScript::load(&path)?,metadata,HashMap::new()));
         }
         if self.fade_tile.is_some() {
             paths.insert(self.fade_path.canonicalize().map_err(|e|LuaScriptError::Io(e.to_string()))?);
         }
         self.gpu_paths = paths.into_iter().collect();
+        for (script,metadata,slots) in self.prepared_gpu.values_mut() {
+            for name in metadata.keys() {
+                let path=crate::lua::resolve_asset_path(script.script_dir(),name)?;
+                if let Some(index)=self.gpu_paths.iter().position(|p|p==&path){slots.insert(name.clone(),index as u16);}
+            }
+        }
+        self.gpu_fade_slot=self.gpu_paths.iter().position(|p|p==&self.fade_path).map(|i|i as u16);
+        if self.gpu_fade_slot.is_none() && self.fade_tile.is_some(){
+            let path=self.fade_path.canonicalize().map_err(|e|LuaScriptError::Io(e.to_string()))?;
+            self.gpu_fade_slot=self.gpu_paths.iter().position(|p|p==&path).map(|i|i as u16);
+        }
         Ok(&self.gpu_paths)
     }
 
     fn prepare(&mut self, result: &PlayResultTja, course_index: i32) -> Result<bool, LuaScriptError> {
         if self.script.is_none() {
-            let path = self.script_path(EndingMode::for_result(course_index, result));
-            let mut script = LuaScript::load(&path)?;
+            let mode=EndingMode::for_result(course_index,result);
+            let mut script=if let Some((script,metadata,slots))=self.prepared_gpu.remove(&mode) {
+                self.metadata=metadata;self.gpu_slots=slots;script
+            } else {LuaScript::load(&self.script_path(mode))?};
             script.set_result_context(1, false, &[result.cleared], &[result.gauge as f32])?;
             script.init_into(&mut self.commands)?;
             // registration is lazy for these image sequences; a frame
@@ -309,11 +329,10 @@ impl EndingSkin {
         let alpha = self.timing.alpha(elapsed_ms);
         if alpha > 0.0 {
             if let Some(tile) = self.fade_tile.as_ref() {
-                let path = self.fade_path.canonicalize().map_err(|e|LuaScriptError::Io(e.to_string()))?;
-                let Some(slot) = self.gpu_paths.iter().position(|p|p==&path) else { return Ok(false); };
+                let Some(slot) = self.gpu_fade_slot else { return Ok(false); };
                 let mut draw = crate::static_gameplay_sprite(crate::GameplaySpriteTexture::EndingLua,
                     (0,0,tile.width,tile.height),(0.0,0.0,resolution.0,resolution.1),alpha);
-                draw.dynamic_texture_index = Some(slot as u16);
+                draw.dynamic_texture_index = Some(slot);
                 return Ok(emit(draw));
             }
         }
@@ -397,6 +416,28 @@ mod tests {
         }
         assert!(!gpu.visit_gpu(1.0,9599.0,&result,3,(1280.0,720.0),|_|false).unwrap(),
             "insufficient output capacity must request CPU fallback");
+    }
+
+    #[test]
+    fn gpu_ending_compiles_before_play_and_initializes_the_real_vm_once() {
+        let root=std::env::temp_dir().join(format!("tjapocket-ending-prewarm-{}",std::process::id()));
+        let folder=root.join("Graphics/5_Game/9_End/Clear");std::fs::create_dir_all(&folder).unwrap();
+        let script=folder.join("Script.lua");
+        std::fs::write(&script,"local initialized=0\nfunction init() initialized=initialized+1; func:AddGraph('frame.png') end\nfunction draw(player) func:DrawGraph(initialized,0,'frame.png') end\n").unwrap();
+        let file=std::fs::File::create(folder.join("frame.png")).unwrap();
+        let mut encoder=png::Encoder::new(file,1,1);encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[255,0,0,255]).unwrap();
+        let mut ending=EndingSkin::new(&root);ending.gpu_assets(3).unwrap();
+        // Reading/compiling the script at the transition would now fail.
+        std::fs::remove_file(script).unwrap();
+        let song=tja_core::parse_with("BPM:120\nCOURSE:Oni\n#START\n1,\n#END",tja_core::ParseOptions::new("ending.tja")).unwrap();
+        let result=tja_core::GameEngine::new(song.courses[0].clone(),tja_core::GameSettings::default()).result();
+        let mut draws=Vec::new();
+        assert!(ending.visit_gpu(1.,0.,&result,3,(1280.,720.),|d|{draws.push(d);true}).unwrap());
+        assert!(draws.iter().all(|d|d.destination.0==1.),"init must run once on the actual VM");
+        assert!(!draws.is_empty());assert!(ending.textures.is_empty());
+        assert_eq!(root.parent().unwrap().canonicalize().unwrap(),std::env::temp_dir().canonicalize().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

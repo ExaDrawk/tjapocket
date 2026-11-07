@@ -33,8 +33,12 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// Decode raw bytes: strict UTF-8 first, then Shift_JIS, then GBK.
+/// Decode BOM-marked Unicode, otherwise strict UTF-8, Shift_JIS, then GBK.
 pub fn decode(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff,0xfe]) || bytes.starts_with(&[0xfe,0xff]) {
+        let encoding=if bytes[0]==0xff {encoding_rs::UTF_16LE} else {encoding_rs::UTF_16BE};
+        return encoding.decode(&bytes[2..]).0.into_owned();
+    }
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
     }
@@ -179,7 +183,7 @@ fn first_number(value: &str) -> Option<f64> {
     for i in 0..chars.len() {
         if let Some(end) = number_token_at(&chars, i) {
             let token: String = chars[i..end].iter().collect();
-            return token.parse().ok();
+            return token.parse::<f64>().ok().filter(|value| value.is_finite());
         }
     }
     None
@@ -828,22 +832,17 @@ impl Parser {
     /// Patch an emitted note's end time through its unique id (the Rust
     /// replacement for the Kotlin oracle's shared RawNote mutation).
     fn patch_note_end(&mut self, id: u32, end: f64, roll_end: TjaRollEnd) {
-        for n in self.common.notes.iter_mut() {
-            if n.id == id {
-                n.end_time_ms = end;
-                n.roll_end = Some(roll_end);
+        // IDs increase as notes are appended; segments are not time-sorted
+        // until finish_course. Avoid rescanning every earlier chip per roll.
+        let segments = std::iter::once(&mut self.common).chain(
+            self.branch_segs.iter_mut().rev().flat_map(|branches| branches.iter_mut().flatten()),
+        );
+        for segment in segments {
+            if let Ok(index) = segment.notes.binary_search_by_key(&id, |note| note.id) {
+                let note = &mut segment.notes[index];
+                note.end_time_ms = end;
+                note.roll_end = Some(roll_end);
                 return;
-            }
-        }
-        for arr in self.branch_segs.iter_mut() {
-            for seg in arr.iter_mut().flatten() {
-                for n in seg.notes.iter_mut() {
-                    if n.id == id {
-                        n.end_time_ms = end;
-                        n.roll_end = Some(roll_end);
-                        return;
-                    }
-                }
             }
         }
     }
@@ -1611,7 +1610,7 @@ impl Parser {
                     self.next_note_id += 1;
                     if kind.is_balloon() {
                         self.close_roll(emit_clock, c.note_time(), false);
-                        let list: Vec<i32> = self.balloon_list_for(self.branch_target).to_vec();
+                        let list = self.balloon_list_for(self.branch_target);
                         let bi_idx = (self.branch_target + 1) as usize;
                         let bi =
                             (self.balloon_idx[bi_idx] as usize).min(list.len().saturating_sub(1));
@@ -2470,7 +2469,7 @@ pub fn parse_with(text: &str, opts: ParseOptions<'_>) -> Result<TjaSong, ParseEr
                     p.subtitle = stripped_value.to_string();
                 }
                 "MAKER" => p.maker = value,
-                "BPM" => p.bpm = first_number(&value).unwrap_or(120.0),
+                "BPM" => p.bpm = first_number(&value).filter(|value| *value > 0.0).unwrap_or(120.0),
                 "WAVE" => {
                     if p.wave.is_none() {
                         p.wave = Some(value);
@@ -2678,6 +2677,34 @@ mod tests {
 
     fn parse_min(text: &str) -> TjaSong {
         parse_with(text, ParseOptions::new("test.tja")).expect("parse")
+    }
+
+    #[test]
+    fn overflowing_timing_headers_do_not_poison_note_times() {
+        let song = parse_min("BPM:1e999\nOFFSET:1e999\nDEMOSTART:1e999\nCOURSE:Oni\n#START\n1111,\n#END\n");
+        assert_eq!(song.bpm, 120.0);
+        assert_eq!(song.offset_ms, 0.0);
+        assert_eq!(song.demo_start_ms, Some(0.0));
+        assert!(song.courses[0].notes.iter().all(|note| note.time_ms.is_finite()));
+    }
+
+    #[test]
+    fn many_balloons_preserve_counts_and_end_times_across_branches() {
+        let counts = (1..=1000).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
+        let measures = "7800,\n".repeat(1000);
+        let text = format!("BPM:120\nCOURSE:Oni\nBALLOON:{counts}\nBALLOONEXP:{counts}\nBALLOONMAS:{counts}\n#START\n{measures}#BRANCHSTART p,50,80\n#N\n{measures}#E\n{measures}#M\n{measures}#BRANCHEND\n#END\n");
+        let started = std::time::Instant::now();
+        let song = parse_min(&text);
+        eprintln!("4000-balloon parse: {:?}", started.elapsed());
+        let course = &song.courses[0];
+        let balloons: Vec<_> = course.notes.iter().chain(course.branch_notes.iter().flatten())
+            .filter(|n| n.kind.is_balloon()).collect();
+        assert_eq!(balloons.len(), 4000);
+        for note in balloons {
+            assert!((1..=1000).contains(&note.balloon_hits));
+            assert!((note.end_time_ms - note.time_ms - 500.0).abs() < 0.001);
+            assert_eq!(note.roll_end.as_ref().unwrap().time_ms, note.end_time_ms);
+        }
     }
 
     #[test]
@@ -2964,6 +2991,20 @@ mod tests {
         assert_eq!(decode(&[0x93, 0xFA]), "日");
         assert_eq!(decode(&[0xEF, 0xBB, 0xBF, 0x41]), "A");
         assert_eq!(decode("普通".as_bytes()), "普通");
+    }
+
+    #[test]
+    fn decode_utf16_bom_preserves_japanese_headers() {
+        let text="TITLE:日本語の曲名\nWAVE:音源.ogg\nCOURSE:Oni\n#START\n1000,\n#END\n";
+        for little in [true,false] {
+            let mut bytes=if little {vec![0xff,0xfe]} else {vec![0xfe,0xff]};
+            for unit in text.encode_utf16() {bytes.extend(if little {unit.to_le_bytes()} else {unit.to_be_bytes()});}
+            let decoded=decode(&bytes);
+            assert_eq!(decoded,text);
+            let song=parse_with(&decoded,ParseOptions::new("unicode.tja")).unwrap();
+            assert_eq!(song.title,"日本語の曲名");
+            assert_eq!(song.wave.as_deref(),Some("音源.ogg"));
+        }
     }
 
     #[test]

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-files-path name="songs" path="Songs/" />
+    <files-path name="private-songs" path="Songs/" />
+    <external-files-path name="skins" path="System/" />
+    <files-path name="private-skins" path="System/" />
+    <external-files-path name="global-resources" path="Global/" />
+    <files-path name="private-global-resources" path="Global/" />
+</paths>

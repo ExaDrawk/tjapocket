@@ -11,6 +11,7 @@ pub struct DifficultySession {
     options: PlayOptions,
     title: String,
     subtitle: String,
+    base_bpm: f64,
     bars: Vec<DifficultyBar>,
     /// OpenTaiko rows: 0 = close, 1 = play options, 2..6 = courses.
     cursor: usize,
@@ -84,6 +85,7 @@ impl DifficultySession {
             options,
             title,
             subtitle,
+            base_bpm: 0.0,
             bars,
             cursor,
             special_course: None,
@@ -109,6 +111,9 @@ impl DifficultySession {
         }
         self.save = Some(store);
     }
+
+    pub fn base_bpm(&self) -> f64 { self.base_bpm }
+    pub fn set_base_bpm(&mut self, bpm: f64) { self.base_bpm = bpm; }
 
     pub fn move_cursor(&mut self, delta: i32, now_ms: f64) {
         self.options.update(now_ms);
@@ -540,6 +545,14 @@ mod tests {
         assert!(difficulty.attach_select_stage(select.clone(), 8400.0));
         difficulty.render(&mut before, 1280, 720, 2200.0);
         difficulty.render(&mut after, 1280, 720, 2420.0);
+        let changed_background_pixels = (120..600)
+            .flat_map(|y| (1200..1280).map(move |x| y * 1280 + x))
+            .filter(|index| before[*index] != after[*index])
+            .count();
+        assert!(
+            changed_background_pixels > 50,
+            "the Nijiiro backdrop must keep scrolling while choosing a difficulty"
+        );
         let changed_character_pixels = (330..580)
             .flat_map(|y| (0..200).map(move |x| y * 1280 + x))
             .filter(|index| before[*index] != after[*index])

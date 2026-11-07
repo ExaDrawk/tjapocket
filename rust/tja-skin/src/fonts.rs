@@ -16,6 +16,26 @@ pub(crate) fn open_taiko_outline_radius(pixel_size: f32) -> f32 {
     pixel_size * 4.0 / 30.0
 }
 
+/// CSkiaSharpTextRenderer stacks each line at -25px: the final texture has
+/// 25px left/right padding, no top padding and 25px bottom padding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_panel_text(
+    font: &mut GlyphFont, frame: &mut tja_render::Frame, text: &str,
+    position: (f32, f32), anchor: (f32, f32), points: f32,
+    max_width: f32, colors: (u32, u32), outline_scale: f32, gs: f32,
+) {
+    if text.is_empty() { return; }
+    let size = open_taiko_text_size(points) * gs;
+    let padding = 25.0 * gs;
+    let width = (font.measure_text(text, size) / gs).ceil() * gs + padding * 2.0;
+    let height = (font.body_height(size) / gs).ceil() * gs + padding;
+    let scale = ((max_width * gs / width).clamp(1.0 / 1024.0, 1.0) * 1024.0).floor() / 1024.0;
+    font.draw_outlined_text_scaled(frame, text,
+        position.0 * gs - width * scale * anchor.0 + padding * scale,
+        position.1 * gs - height * anchor.1,
+        size, scale, colors.0, colors.1, open_taiko_outline_radius(size) * outline_scale);
+}
+
 #[derive(Default)]
 pub struct SkinFonts {
     pub main: Option<GlyphFont>,
@@ -251,9 +271,26 @@ fn read_overlay(dir: &Path) -> std::collections::HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{language_code, GlyphFont, SkinFonts};
+    use super::{language_code, GlyphFont, SkinFonts, draw_panel_text, open_taiko_text_size, open_taiko_outline_radius};
     use crate::SkinConfig;
     use std::path::Path;
+
+    #[test]
+    fn panel_anchors_use_the_final_cropped_texture_not_the_intermediate_bitmap() {
+        let mut font=GlyphFont::from_file(&bundle_font("MPLUSRounded1c-Medium.ttf")).unwrap();
+        let points=20.0;let size=open_taiko_text_size(points);let text="HHH";
+        let width=font.measure_text(text,size).ceil()+50.0;
+        let height=font.body_height(size).ceil()+25.0;
+        for (anchor,left,top) in [((1.0,0.0),300.0-width+25.0,70.0),
+            ((0.5,0.5),300.0-width/2.0+25.0,70.0-height/2.0)] {
+            let mut actual=vec![0;400*150];let mut expected=actual.clone();
+            draw_panel_text(&mut font,&mut tja_render::Frame::new(&mut actual,400,150),text,
+                (300.0,70.0),anchor,points,1000.0,(0xFFFFFFFF,0xFF000000),1.0,1.0);
+            font.draw_outlined_text(&mut tja_render::Frame::new(&mut expected,400,150),text,
+                left,top,size,0xFFFFFFFF,0xFF000000,open_taiko_outline_radius(size));
+            assert!(actual.iter().any(|p|*p!=0));assert_eq!(actual,expected);
+        }
+    }
 
     fn temp_skin(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("tjaskin_fonts_{name}_{}", std::process::id()));

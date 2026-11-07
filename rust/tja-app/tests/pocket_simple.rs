@@ -152,7 +152,7 @@ fn pocket_folder_open_close_keeps_stationary_background_and_empty_records() {
         level:13,course_index:4,course:"Edit".into(),path:"/songs/box/inside.tja".into(),
         audio:None,preimage:None,levels:[-1,-1,-1,-1,13],bpms:[120;3],rank_ceilings:[0;5],
         maker:String::new(),dan_songs:vec![] };
-    let folder=tja_library::BoxRecord {
+    let folder=tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),path:"/songs/box".into(),title:"日本語と English folder".into(),
         genre:String::new(),background_type:None,background_color:0xFFEAF3F6,bar_color:0xFFFFFFFF};
     let mut select=SelectSession::new_with_boxes(&root,vec![entry],vec![folder]);

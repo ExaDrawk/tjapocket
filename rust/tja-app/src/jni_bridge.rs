@@ -10,6 +10,27 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativePlayerProfileDefaults(
+    mut env: JNIEnv, _class: JClass,
+) -> jobjectArray {
+    string_array(&mut env, &tja_skin::DEFAULT_PLAYER_PROFILE.map(str::to_owned))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSetPlayerProfile(
+    mut env: JNIEnv, _class: JClass, title: JString, dan: JString, name: JString,
+) {
+    let mut values = Vec::new();
+    for value in [&title, &dan, &name] {
+        let Ok(value) = env.get_string(value) else { return; };
+        let value = String::from(value);
+        if value.chars().count() > 32 || value.chars().any(char::is_control) { return; }
+        values.push(value);
+    }
+    tja_skin::set_player_profile(values.try_into().unwrap());
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeConfiguredFontPath(
     mut env: JNIEnv, _class: JClass, skin_dir: JString,
 ) -> jstring {
@@ -325,14 +346,16 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
             session.guard_input_dispatch();
             let skin_path = skin.as_deref().map(std::path::Path::new);
             let mut renderer = GameplayRenderer::new_with_scene(skin_path, session.skin_scene());
+            if session.training_enabled() { renderer.configure_training(skin_path); }
             renderer.configure_play_options(&options);
             session.configure_renderer(&mut renderer);
             *GAMEPLAY_BACKGROUND_SPRITE_WRITER
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = renderer.background_sprite_writer();
             *GAMEPLAY_RENDERER.lock().unwrap_or_else(|e| e.into_inner()) = Some(renderer);
-            *LANE_RENDERER.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(LaneRenderer::new_with_scene(skin_path, session.skin_scene()));
+            let mut lane=LaneRenderer::new_with_scene(skin_path,session.skin_scene());
+            if session.training_enabled() { lane.configure_training(skin_path); }
+            *LANE_RENDERER.lock().unwrap_or_else(|e| e.into_inner())=Some(lane);
             clear_pending_input_events();
             *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
             1
@@ -640,8 +663,16 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeWriteH
         }
         let include_background = include_background_sprites != 0;
         let mut result_boundary = false;
+        let mut ending_snapshot = None;
         let collected: Option<usize> = if include_background {
-            let snapshot = match try_with_session(|session| {
+            let snapshot = if background_only != 0 {
+                // This caller is the dedicated background worker, never the UI
+                // or audio pump. Wait for the short snapshot handoff instead
+                // of discarding an entire vsync whenever audio owns Session.
+                // Lua and raster work still run after releasing this lock.
+                let Some(snapshot)=with_session(|session|session.render_snapshot(logical_width as usize,logical_height as usize)) else {return -1;};
+                snapshot
+            } else {match try_with_session(|session| {
                 session.render_snapshot(logical_width as usize, logical_height as usize)
             }) {
                 Ok(Some(snapshot)) => snapshot,
@@ -651,9 +682,10 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeWriteH
                     // sprite command set rather than blocking the display callback.
                     return -2;
                 }
-            };
+            }};
 
             if snapshot.end_seen { return -2; }
+            if include_ending_sprites != 0 && background_only == 0 {ending_snapshot=Some(snapshot.clone());}
             // Lua backdrop updates can be much more expensive than collecting
             // notes and HUD sprites. Run them on the independent renderer skin,
             // never while holding Session's lock that the audio pump needs.
@@ -706,12 +738,14 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeWriteH
                     result_boundary = true;
                     return None;
                 }
-                session.write_hardware_sprites(
+                let count=session.write_hardware_sprites(
                     &snapshot,
                     &mut scratch[..sprite_capacity],
                     false,
                     background_only != 0,
-                )
+                );
+                if include_ending_sprites != 0 {ending_snapshot=Some(snapshot);}
+                count
             }) {
                 Ok(collected) => collected.flatten(),
                 Err(()) => {
@@ -725,9 +759,9 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeWriteH
             return if result_boundary { -2 } else { -1 };
         };
         if include_ending_sprites != 0 && background_only == 0 {
-            let snapshot = match try_with_session(|s|s.render_snapshot(logical_width as usize,logical_height as usize)) {
-                Ok(Some(snapshot)) => snapshot, Err(()) => return -2, _ => return -1,
-            };
+            // Reuse the exact note snapshot. A second try_lock used to throw
+            // away an already-built note/ending frame on an audio collision.
+            let Some(snapshot)=ending_snapshot else {return -1;};
             if snapshot.end_seen { return -2; }
             if let Some(elapsed) = snapshot.ending_elapsed_ms {
                 let mut ending = ENDING_GPU_SKIN.lock().unwrap_or_else(|e|e.into_inner());
@@ -994,6 +1028,26 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRender
         let _ = (env, bitmap, width, height);
         0
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeBackgroundColor(
+    _env: JNIEnv,_class: JClass,_handle: jlong,
+)->jint { with_session(|session| session.background_color() as jint).unwrap_or(0xff000000u32 as jint) }
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeRenderJudgeMeter(
+    env: JNIEnv,_class: JClass,_handle: jlong,bitmap: JObject,width: jint,height: jint,
+)->jboolean {
+    #[cfg(target_os="android")]
+    { render_android_bitmap(env.get_native_interface(),bitmap.as_raw(),width,height,|pixels,w,h| {
+        let data=with_session(|session|session.judge_meter_data(w,h));
+        if let (Some((counts,scale)),Some(renderer))=(data,GAMEPLAY_RENDERER.lock().unwrap_or_else(|e|e.into_inner()).as_ref()) {
+            renderer.render_judge_meter(pixels,w,h,counts,scale);
+        } else { pixels.fill(0); }
+    }) }
+    #[cfg(not(target_os="android"))]
+    {let _=(env,bitmap,width,height);0}
 }
 
 /// Rasterizes the result scene once ahead of the song so the first
@@ -1978,7 +2032,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeResult
 
 use crate::difficulty_session::DifficultySession;
 use crate::select_session::{
-    format_scan_issue_summary, SelectEntry, SelectSession, SelectSessionSlot,
+    format_scan_issue_summary, MenuSessionSlot, SelectEntry, SelectSession, SelectSessionSlot,
 };
 
 static SELECT: Mutex<SelectSessionSlot> = Mutex::new(SelectSessionSlot::new());
@@ -2486,7 +2540,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeMenuRe
     out: JIntArray,
 ) -> jboolean {
     let resolution = if difficulty != 0 {
-        with_difficulty(|session| session.resolution())
+        with_difficulty(handle, |session| session.resolution())
     } else {
         with_select_handle(handle, |session| session.resolution())
     };
@@ -2625,7 +2679,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeMenuAu
 
 // ---- difficulty selection session ----
 
-static DIFFICULTY: Mutex<Option<DifficultySession>> = Mutex::new(None);
+static DIFFICULTY: Mutex<MenuSessionSlot<DifficultySession>> = Mutex::new(MenuSessionSlot::new());
 /// Last save path attached to the select session; reused when the difficulty
 /// session is created so its crown/score-rank page shows the same records.
 static LAST_SAVE_PATH: Mutex<Option<String>> = Mutex::new(None);
@@ -2686,9 +2740,10 @@ fn cached_song_loading_skin(
     }
 }
 
-fn with_difficulty<R>(f: impl FnOnce(&mut DifficultySession) -> R) -> Option<R> {
-    let mut guard = DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_mut().map(f)
+fn with_difficulty<R>(handle: jlong, f: impl FnOnce(&mut DifficultySession) -> R) -> Option<R> {
+    let session = DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()).get(handle)?;
+    let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    Some(f(&mut guard))
 }
 
 #[no_mangle]
@@ -2731,6 +2786,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         .map(|course| format!("{}\t{}", course.course.index, course.level))
         .collect::<Vec<_>>()
         .join("\n");
+    let base_bpm=song.courses.first().map_or(0.0,|course|course.bpm);
     let mut session = DifficultySession::new_with_genre(
         std::path::Path::new(&skin),
         song.title,
@@ -2738,6 +2794,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         &entries,
         song.genre.as_deref().unwrap_or_default(),
     );
+    session.set_base_bpm(base_bpm);
     if let Some(save) = LAST_SAVE_PATH
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2746,8 +2803,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeCreate
         let store = score_save_for(std::path::Path::new(&save));
         session.attach_save(store, &chart_path);
     }
-    *DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()) = Some(session);
-    1
+    DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()).install(session)
 }
 
 /// Star level of `course` in the loaded difficulty session (-1 when absent).
@@ -2757,20 +2813,20 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 >(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
-    _handle: jlong,
+    handle: jlong,
     course: jint,
 ) -> jint {
-    with_difficulty(|session| session.course_level(course)).unwrap_or(-1)
+    with_difficulty(handle, |session| session.course_level(course)).unwrap_or(-1)
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultySelectCourse(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     course: jint,
 ) {
-    with_difficulty(|session| session.select_course(course, 0.0));
+    with_difficulty(handle, |session| session.select_course(course, 0.0));
 }
 
 /// `title<TAB>subtitle` of the loaded chart, for the song-loading transition.
@@ -2780,9 +2836,9 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 >(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
-    _handle: jlong,
+    handle: jlong,
 ) -> JString<'local> {
-    let meta = with_difficulty(|session| {
+    let meta = with_difficulty(handle, |session| {
         let (title, subtitle) = session.song_meta();
         format!("{title}	{subtitle}")
     })
@@ -2803,7 +2859,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyRender(
     env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     pixels: JIntArray,
     width: jint,
     height: jint,
@@ -2817,7 +2873,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
     if scratch.len() < len {
         scratch.resize(len, 0);
     }
-    with_difficulty(|session| {
+    with_difficulty(handle, |session| {
         session.render(
             &mut scratch[..len],
             width as usize,
@@ -2834,7 +2890,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyRenderBitmap(
     env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     bitmap: JObject,
     width: jint,
     height: jint,
@@ -2848,7 +2904,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
             width,
             height,
             |pixels, width, height| {
-                with_difficulty(|session| {
+                with_difficulty(handle, |session| {
                     session.render(pixels, width, height, transition_elapsed_ms)
                 });
             },
@@ -2865,11 +2921,11 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyMove(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     delta: jint,
     transition_elapsed_ms: jdouble,
 ) -> jboolean {
-    with_difficulty(|session| {
+    with_difficulty(handle, |session| {
         let previous = session.selection();
         session.move_cursor(delta, transition_elapsed_ms);
         previous != session.selection()
@@ -2881,10 +2937,10 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyDecide(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     transition_elapsed_ms: jdouble,
 ) -> jint {
-    with_difficulty(|session| session.begin_decision(transition_elapsed_ms))
+    with_difficulty(handle, |session| session.begin_decision(transition_elapsed_ms))
         .flatten()
         .unwrap_or(-1)
 }
@@ -2893,24 +2949,74 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultySetMenuLoopOffset(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     elapsed_ms: jdouble,
 ) {
-    with_difficulty(|session| session.set_menu_loop_offset(elapsed_ms));
+    with_difficulty(handle, |session| session.set_menu_loop_offset(elapsed_ms));
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultySetPlayOptions(
     mut env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     encoded: JString,
 ) -> jboolean {
     let Ok(encoded) = env.get_string(&encoded) else {
         return 0;
     };
     let encoded: String = encoded.into();
-    with_difficulty(|session| session.restore_play_options(&encoded)).unwrap_or(false) as u8
+    with_difficulty(handle, |session| session.restore_play_options(&encoded)).unwrap_or(false) as u8
+}
+
+fn library_box_color(genre: &str, record: Option<&tja_library::BoxRecord>) -> u32 {
+    record.map(|b|if b.bar_color!=0xffff_ffff {b.bar_color}else{b.background_color})
+        .filter(|c|*c!=0xffff_ffff).unwrap_or_else(||tja_skin::genre_panel_color(genre))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeFolderBoxes(mut env:JNIEnv,_class:JClass,root:JString)->jstring {
+    let root:String=match env.get_string(&root){Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut()};
+    let mut boxes=Vec::new();let mut failures=Vec::new();
+    let thread=env.call_static_method("java/lang/Thread","currentThread","()Ljava/lang/Thread;",&[]).and_then(|value|value.l()).ok();
+    if let Ok(entries)=std::fs::read_dir(&root) {
+        for (index,entry) in entries.flatten().take(50_000).enumerate() {
+            if index%64==0 && thread.as_ref().is_some_and(|thread|env.call_method(thread,"isInterrupted","()Z",&[]).and_then(|value|value.z()).unwrap_or(false)){break;}
+            if !entry.file_type().is_ok_and(|kind|kind.is_dir()){continue;}
+            let Some(definition)=tja_library::box_definition(&entry.path()) else {continue;};
+            match tja_library::parse_box_def(&definition) {
+                Ok(record)=>boxes.push(serde_json::json!({"path":record.path,"title":record.title,"genre":record.genre,"color":library_box_color(&record.genre,Some(&record))})),
+                Err(reason)=>failures.push(serde_json::json!({"path":definition,"reason":reason})),
+            }
+        }
+    }
+    env.new_string(serde_json::json!({"boxes":boxes,"failures":failures}).to_string()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSongLibrary(mut env:JNIEnv,_class:JClass,root:JString)->jstring {
+    let root:String=match env.get_string(&root){Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut()};
+    let report=tja_library::SongIndex::scan(std::path::Path::new(&root));
+    let indices=report.boxes.iter().enumerate().map(|(i,b)|(b.path.clone(),i)).collect();
+    let parent=|path:&std::path::Path|crate::select_session::nearest_box_index(path,&indices).map(|i|report.boxes[i].path.to_string_lossy().into_owned());
+    let color=|genre:&str,index:Option<usize>|library_box_color(genre,index.map(|i|&report.boxes[i]));
+    let json=serde_json::json!({
+        "boxes":report.boxes.iter().enumerate().map(|(i,b)|serde_json::json!({"path":b.path,"title":b.title,"genre":b.genre,"color":color(&b.genre,Some(i)),"parent":b.path.parent().and_then(parent)})).collect::<Vec<_>>(),
+        "songs":report.records.iter().filter(|r|!r.courses.is_empty()).map(|r| {
+            let box_index=r.path.parent().and_then(|path|crate::select_session::nearest_box_index(path,&indices));
+            let (genre,panel_genre)=tja_library::resolve_song_genres(&r.genre,box_index.map(|i|report.boxes[i].genre.as_str()));
+            serde_json::json!({"path":r.path,"title":r.title,"genre":genre,"color":color(genre,box_index),"panelGenre":panel_genre,"chartGenre":r.genre,"box":r.path.parent().and_then(parent),"courses":r.courses.iter().map(|c|c.index).collect::<Vec<_>>()})
+        }).collect::<Vec<_>>(),
+        "failures":report.failures.iter().map(|f|serde_json::json!({"path":f.path,"reason":f.reason})).collect::<Vec<_>>()});
+    env.new_string(json.to_string()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeHitSoundChoices(mut env:JNIEnv,_class:JClass,root:JString)->jstring {
+    let root:String=match env.get_string(&root){Ok(s)=>s.into(),Err(_)=>return std::ptr::null_mut()};
+    let entries=tja_skin::play_options::hit_sound_entries(&std::path::Path::new(&root).join("System/_catalog"));
+    let json=serde_json::Value::Array(entries.into_iter().map(|e|serde_json::json!({"id":e.id,"label":e.label,"directory":e.directory})).collect());
+    env.new_string(json.to_string()).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -2953,24 +3059,29 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativePlayOp
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyBaseBpm(
+    _env: JNIEnv, _class: JClass, handle: jlong,
+) -> jdouble { with_difficulty(handle, |session|session.base_bpm()).unwrap_or(0.0) }
+
+#[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyPlayOptionsInput(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     command: jint,
     now_ms: jdouble,
 ) -> jboolean {
-    with_difficulty(|session| session.play_options_input(command, now_ms)).unwrap_or(false) as u8
+    with_difficulty(handle, |session| session.play_options_input(command, now_ms)).unwrap_or(false) as u8
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyPlayOptionsState(
     env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     now_ms: jdouble,
 ) -> jstring {
-    let state = with_difficulty(|session| session.play_options_state(now_ms)).unwrap_or_default();
+    let state = with_difficulty(handle, |session| session.play_options_state(now_ms)).unwrap_or_default();
     env.new_string(state)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -2980,7 +3091,7 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyAttachSelect(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
     select_handle: jlong,
     epoch_ms: jdouble,
 ) -> jboolean {
@@ -2991,16 +3102,17 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDiffic
     let Some(select) = select else {
         return 0;
     };
-    with_difficulty(|session| session.attach_select_stage(select, epoch_ms)).unwrap_or(false) as u8
+    with_difficulty(handle, |session| session.attach_select_stage(select, epoch_ms)).unwrap_or(false) as u8
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeDifficultyDestroy(
     _env: JNIEnv,
     _class: JClass,
-    _handle: jlong,
+    handle: jlong,
 ) {
-    *DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let retired = DIFFICULTY.lock().unwrap_or_else(|e| e.into_inner()).retire(handle);
+    drop(retired);
 }
 
 #[cfg(test)]
@@ -3092,4 +3204,44 @@ pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelect
 #[no_mangle]
 pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSelectTextSearch(mut env:JNIEnv,_class:JClass,handle:jlong,query:JString,field:jint){
     if let Ok(query)=env.get_string(&query){with_select_handle(handle,|session|session.set_text_search(&String::from(query),field.max(0) as usize));}
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeInvalidateSongLoading(_env:JNIEnv,_class:JClass) {
+    *SONG_LOADING_SKIN.lock().unwrap_or_else(|e|e.into_inner())=None;
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTrainingCommand(
+    _env: JNIEnv, _class: JClass, _handle: jlong, command: jint, value: jdouble,
+) { clear_pending_input_events(); with_session(|s|s.training_command(command,value)); }
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeSongBaseBpm(
+    _env: JNIEnv, _class: JClass, _handle: jlong,
+) -> jdouble { with_session(|s|s.base_bpm()).unwrap_or(0.0) }
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTrainingState(
+    env: JNIEnv, _class: JClass, _handle: jlong,
+) -> jni::sys::jstring {
+    let text=with_session(|s|s.training_state()).unwrap_or_else(||"{}".into());
+    env.new_string(text).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_drawk_tjapocket_native_NativeBridge_nativeTrainingSkinConfig(
+    mut env: JNIEnv, _class: JClass, directory: JString,
+) -> jni::sys::jstring {
+    let text = (|| {
+        let dir=String::from(env.get_string(&directory).ok()?);
+        let config=tja_skin::config::SkinConfig::load(std::path::Path::new(&dir)).ok()?;
+        let keys=["Resolution","Game_Training_DownBG","Game_Training_BigTaiko","Game_Training_Speed_Measure",
+            "Game_Training_ScrollTime","Game_Training_ProgressBar_XY","Game_Training_GoGoPoint_Y","Game_Training_JumpPoint_Y",
+            "Game_Training_MaxMeasureCount_XY","Game_Training_CurrentMeasureCount_XY","Game_Training_SpeedDisplay_XY",
+            "Game_Training_SmallNumber_Width","Game_Training_BigNumber_Width",
+            "Game_MusicName_X","Game_MusicName_Y","Game_MusicName_MaxWidth","Game_MusicName_FontSize","Game_Lane_Y"];
+        let values: serde_json::Map<String,serde_json::Value>=keys.into_iter().filter_map(|k|config.get(k).map(|v|(k.to_owned(),serde_json::json!(v)))).collect();
+        Some(serde_json::Value::Object(values).to_string())
+    })().unwrap_or_else(||"{}".into());
+    env.new_string(text).map(|s|s.into_raw()).unwrap_or(std::ptr::null_mut())
 }

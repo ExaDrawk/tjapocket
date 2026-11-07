@@ -1,0 +1,17 @@
+licenses/tjapocket.txt	TJA Pocket 本体のライセンス
+licenses/opentaiko-mit.txt	OpenTaiko（MIT ライセンス）
+licenses/texts/lua-5.4.txt	Lua 5.4（MIT ライセンス）
+licenses/texts/mpl-2.0.txt	Mozilla Public License 2.0（Symphonia）
+licenses/texts/mit.txt	MIT ライセンス
+licenses/texts/apache-2.0.txt	Apache License 2.0
+licenses/texts/bsd-3-clause.txt	BSD 3-Clause ライセンス
+licenses/texts/zlib.txt	zlib ライセンス
+licenses/texts/0bsd.txt	BSD Zero Clause ライセンス
+licenses/texts/unlicense.txt	The Unlicense
+licenses/texts/unicode-3.0.txt	Unicode ライセンス v3
+skins/pocket-simple/Fonts/NotoSansJP.txt	Noto Sans JP（SIL Open Font License 1.1）
+licenses/google-mobile-ads-sdk.txt	Google Mobile Ads SDK
+licenses/rust-crates.tsv	Rust クレートの帰属表示
+licenses/android-libraries.tsv	Android ライブラリの帰属表示
+licenses/rust-notices.txt	Rust ライブラリの配布元通知全文
+licenses/android-notices.txt	Android・広告SDKの配布元通知全文

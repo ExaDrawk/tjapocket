@@ -72,14 +72,9 @@ import org.junit.Test
 
 class GameInputTest {
     @Test
-    fun characterFollowsAllLitDrumPadsIncludingWhenNoPadIsLit() {
-        assertFalse(isGameplayCharacterBoundary(228,10))
-        assertFalse(isGameplayCharacterBoundary(10,11))
-        assertFalse(isGameplayCharacterBoundary(11,10))
-        assertTrue(isGameplayCharacterBoundary(11,1607))
-        assertTrue(isGameplayCharacterBoundary(10,2))
-        assertTrue(isGameplayCharacterBoundary(228,2))
-        assertFalse(isGameplayCharacterBoundary(2,3))
+    fun characterPassUsesTheMarkerAfterJudgementText() {
+        assertTrue(isGameplayCharacterBoundary(1613))
+        for (slot in listOf(10,11,23,228,1612,1614,1615)) assertFalse(isGameplayCharacterBoundary(slot))
     }
 
     @Test fun bundledRevisionSavesEditsAndUnknownSkinsBeforeUpdating() {
@@ -188,6 +183,43 @@ class GameInputTest {
             com.drawk.tjapocket.native.NativeContent.select(root, "Characters", "None")
             assertEquals(revision, java.io.File(root, ".tjapocket-content.ini").readText())
             assertTrue(runCatching { com.drawk.tjapocket.native.NativeContent.select(root, "Characters", "../../outside") }.isFailure)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun nestedSkinsAreDiscoveredWithTheirOwnCharactersAndFolderPolicy() {
+        val root = java.nio.file.Files.createTempDirectory("nested-skins").toFile()
+        try {
+            fun skin(path: String): java.io.File = java.io.File(root, "System/$path").apply {
+                mkdirs()
+                java.io.File(this, "SkinConfig.ini").writeText("Name=$path\n")
+            }
+            val nested = skin("OpenTaiko-Skins-main/System/SimpleStyle (1080p)")
+            skin("Other/SimpleStyle (1080p)")
+            skin("Direct")
+            for (path in listOf(".hidden/Skin", "Archive_previous/Skin", "Archive_extracting/Skin")) skin(path)
+            val actor = java.io.File(nested, "Graphics/5_Game/1_Chara/Normal").apply { mkdirs() }
+            java.io.File(actor, "0.png").writeText("fixture")
+            val found = com.drawk.tjapocket.native.discoverSystemSkins(root)
+            assertEquals(listOf("System/Direct", "System/OpenTaiko-Skins-main/System/SimpleStyle (1080p)",
+                "System/Other/SimpleStyle (1080p)"), found.map { it.id })
+            assertEquals(3, found.map { it.directory }.distinct().size)
+            val content = com.drawk.tjapocket.native.NativeContent
+            assertEquals(listOf("@content/System/OpenTaiko-Skins-main/System/SimpleStyle (1080p)/Graphics/5_Game/1_Chara"),
+                content.skinChoices(root, "Characters", nested).map { it.id })
+            content.activateSkin(root, nested)
+            assertEquals(content.skinChoices(root, "Characters", nested).single().id, content.selected(root, "Characters", nested))
+            java.io.File(root, "System/.tjapocket-folders").writeText("default=0\n")
+            assertTrue(com.drawk.tjapocket.native.discoverSystemSkins(root).isEmpty())
+            val source = com.drawk.tjapocket.native.NativeFolderSources.Source(
+                "00000000-0000-0000-0000-000000000001", "System", "content://fixture/tree/skins", "Skins")
+            val prefix = com.drawk.tjapocket.native.NativeFolderSources.cacheName(source, "")
+            val registered = skin("${prefix}Archive/System/Registered Skin")
+            java.io.File(root, "System/.tjapocket-folders").writeText("default=0\n+$prefix\n")
+            assertEquals(listOf(registered.canonicalFile), com.drawk.tjapocket.native.discoverSystemSkins(root).map { it.directory })
+            val tooDeep = (1..com.drawk.tjapocket.native.NativeDocumentTree.MAX_DEPTH).joinToString("/") { "d" } + "/Skin"
+            skin(tooDeep)
+            java.io.File(root, "System/.tjapocket-folders").writeText("default=1\n")
+            assertTrue(com.drawk.tjapocket.native.discoverSystemSkins(root).none { it.id.endsWith("/Skin") })
         } finally { root.deleteRecursively() }
     }
 
@@ -357,8 +389,8 @@ class GameInputTest {
 
         assertEquals(0, nativeTouchKind(cx - 50f, cy, cx, cy, radius, innerRatio))
         assertEquals(1, nativeTouchKind(cx + 50f, cy, cx, cy, radius, innerRatio))
-        assertEquals(2, nativeTouchKind(cx - 97f, cy, cx, cy, radius, innerRatio))
-        assertEquals(3, nativeTouchKind(cx + 97f, cy, cx, cy, radius, innerRatio))
+        assertEquals(0, nativeTouchKind(cx - 97f, cy, cx, cy, radius, innerRatio))
+        assertEquals(1, nativeTouchKind(cx + 97f, cy, cx, cy, radius, innerRatio))
         assertEquals(2, nativeTouchKind(0f, cy, cx, cy, radius, innerRatio))
         assertEquals(3, nativeTouchKind(1000f, cy, cx, cy, radius, innerRatio))
     }
@@ -385,8 +417,8 @@ class GameInputTest {
         val radius = 100f
         assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_D), nativeTouchKind(cx - 50f, cy, cx, cy, radius))
         assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_K), nativeTouchKind(cx + 50f, cy, cx, cy, radius))
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_F), nativeTouchKind(cx - 97f, cy, cx, cy, radius))
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_J), nativeTouchKind(cx + 97f, cy, cx, cy, radius))
+        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_D), nativeTouchKind(cx - 97f, cy, cx, cy, radius))
+        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_K), nativeTouchKind(cx + 97f, cy, cx, cy, radius))
     }
 
     @Test fun gameplayDrumInputIsBlockedBeforePlayDuringPauseLoadingAndResult() {
@@ -698,6 +730,19 @@ class GameInputTest {
         assertEquals(-1, firstAvailableRenderBuffer(-1, -1, -1, -1))
     }
 
+    @Test fun trainingResumeCannotReusePublishedSpritesFromBeforeSeek() {
+        val pool=HardwareSpriteFramePool(4)
+        val slot=pool.beginWrite()!!
+        pool.publish(slot,1)
+        assertEquals(true,pool.hasPublishedFrame())
+        pool.discardPublishedFrame()
+        assertEquals(false,pool.hasPublishedFrame())
+        assertEquals(null,pool.acquire())
+        val next=pool.beginWrite()!!
+        pool.publish(next,1)
+        assertEquals(true,pool.hasPublishedFrame())
+    }
+
     @Test fun hardwareSpriteFramesCannotBeOverwrittenUntilTheirCanvasReaderReleasesTheSlot() {
         val pool = HardwareSpriteFramePool(capacity = 4)
         assertEquals(false, pool.hasPublishedFrame())
@@ -778,8 +823,8 @@ class GameInputTest {
     @Test fun nativeDrumMapsFaceAndRimToOpenTaikoFourPadKinds() {
         assertEquals(0, nativeTouchKind(900f, 1030f, 960f, 1030f, 434.5f, 0.95f))
         assertEquals(1, nativeTouchKind(1020f, 1030f, 960f, 1030f, 434.5f, 0.95f))
-        assertEquals(2, nativeTouchKind(542f, 1030f, 960f, 1030f, 434.5f, 0.95f))
-        assertEquals(3, nativeTouchKind(1378f, 1030f, 960f, 1030f, 434.5f, 0.95f))
+        assertEquals(0, nativeTouchKind(542f, 1030f, 960f, 1030f, 434.5f, 0.95f))
+        assertEquals(1, nativeTouchKind(1378f, 1030f, 960f, 1030f, 434.5f, 0.95f))
         assertEquals(2, nativeTouchKind(0f, 0f, 960f, 1030f, 434.5f, 0.95f))
         assertEquals(3, nativeTouchKind(1919f, 0f, 960f, 1030f, 434.5f, 0.95f))
     }

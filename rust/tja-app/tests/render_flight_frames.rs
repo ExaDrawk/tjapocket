@@ -61,7 +61,7 @@ fn render_ctboxopen_flight_frames() {
         })
         .collect();
     // Root list: 9 songs, the folder at index 9, then Random (11 nodes).
-    let folders = vec![tja_library::BoxRecord {
+    let folders = vec![tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),
         path: "/songs/box".into(),
         title: "交換フォルダ".into(),

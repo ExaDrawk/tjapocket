@@ -158,15 +158,25 @@ impl SkinConfig {
     /// Global assets belong to the content root, independently of the selected skin.
     pub fn global_directory(&self, dir: &Path, kind: &str) -> Option<std::path::PathBuf> {
         if !matches!(kind, "Characters" | "PuchiChara" | "HitSounds") { return None; }
+        if kind=="HitSounds" {
+            let root=dir.parent()?.parent()?;
+            let selected=crate::read_kv_ini(&root.join(".tjapocket-content.ini")).get(kind).cloned();
+            let entries=crate::play_options::hit_sound_entries(dir);
+            return entries.iter().find(|e|Some(&e.id)==selected.as_ref())
+                .or_else(||entries.iter().find(|e|!e.id.starts_with("@content/")))
+                .or_else(||entries.first()).map(|e|e.directory.clone());
+        }
         if self.selected_content_asset(dir, kind).is_some() { return None; }
         let system = dir.parent()?;
         if system.file_name()? != "System" { return None; }
         let root = system.parent()?;
         let parent = root.join("Global").join(kind).canonicalize().ok()?;
         let values = crate::read_kv_ini(&root.join(".tjapocket-content.ini"));
+        let folder_policy = std::fs::read_to_string(parent.join(".tjapocket-folders")).ok();
         let mut choices = std::fs::read_dir(&parent).ok()?.filter_map(Result::ok)
             .map(|entry| entry.path()).filter(|path| {
-                path.is_dir() && path.canonicalize().ok().and_then(|p| p.parent().map(Path::to_owned)) == Some(parent.clone())
+                path.is_dir() && tja_core::content_folder_enabled(folder_policy.as_deref(), &path.file_name().unwrap().to_string_lossy())
+                    && path.canonicalize().ok().and_then(|p| p.parent().map(Path::to_owned)) == Some(parent.clone())
                     && (path.join(match kind { "Characters" => "CharaConfig.txt", "HitSounds" => "HitSounds.json", _ => "PuchiConfig.txt" }).is_file()
                         || path.join("Metadata.json").is_file())
             }).collect::<Vec<_>>();

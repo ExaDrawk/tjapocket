@@ -1,5 +1,17 @@
 # OpenTaiko Skin compatibility matrix
 
+Gameplay title and genre text follow `CAct演奏パネル文字列`: the title texture
+is anchored at its top right, and genre text is centered at `Game_Genre_X/Y`
+plus `Game_GenreText_Offset`. Width fitting preserves glyph height. Both paths
+include the final texture's 25px left/right/bottom padding (top padding is
+removed when Skia stacks the lines), point-to-pixel size
+conversion and outline radius. Genre uses the BOX font; title uses the main
+font and `Game_MusicName_ForeColor/BackColor`. Font rasterization still differs
+between SkiaSharp and fontdue; this is not a pixel-identical font rendering claim.
+Nameplate text uses the same final-texture anchor calculation. The four title/dan
+presence combinations select the module's normal, with-title and full-name
+offsets, widths and font sizes; a dan without a title moves to the upper plate.
+
 Current local reference (2026-10-16): `OpenTaiko`,
 Reference source file hashes are recorded in the verification manifest; this
 reference directory is not a separate Git checkout.
@@ -13,6 +25,36 @@ difficulty selection, loading, gameplay and results. Entry, Dan, Tower, AI and
 online stages are outside this pass. An optional image missing from the bundled
 skin does **not** exclude its actor from implementation: retain the source load,
 trigger, animation and null guard so another skin can supply the image.
+
+### Input, pause and foreground follow-up, 2026-10-18
+
+- Big-note acceptance no longer synthesizes a second lit Mtaiko hand. Live input
+  uses its actual pad, and autoplay keeps the regular alternating hand sequence.
+- The physical touch drum's complete circle, including its visible edge, is Don;
+  outside the circle remains Ka. Its drawn border is reduced independently of
+  the hit region and retains window-based size/height under FIT/STRETCH.
+- Native settings accept decimal scroll and playback rates (0.1..20), retaining
+  the shared engine/audio transformation. Difficulty selection keeps its preset
+  choices. Retrying reads current player/skin/auto settings and regenerates the
+  song-loading title scene, invalidating its old font/skin cache.
+- Pausing retains one complete CPU composition under the pause sheet. Its image
+  is released on resume/destruction instead of clearing live HUD layers.
+- The normal character pass stays behind score; the balloon pass follows judge
+  text. Only the floating score increment is promoted above characters/Puchi;
+  the total score retains its regular HUD stage.
+- FPS is an optional small physical-window overlay. It samples application
+  Window frames and successful Surface canvas frames over elapsed time, retaining
+  the higher presentation-layer cadence rather than reporting the refresh hint.
+  No callback timer is scheduled for the overlay while the option is disabled.
+- Box decorations use the actual box-transition counter rather than the unrelated
+  bar-open counter. Omote/Ura branch marks no longer remain stacked through the
+  shared-card transition.
+- Pocket Simple's header is shifted left, score digits have original outlined
+  art, and its combo milestone plates/numbers are generated original assets.
+- Audio diagnosis: the current regular SE mixer and native drum callback both
+  apply an additional 0.5 gain. OpenTaiko defaults are SE 80 / song 90 through its
+  sound-level pipeline; direct acoustic equivalence has not been measured. This
+  follow-up does not silently change the user's volume settings.
 
 ### Optional skin files added, 2026-10-18
 
@@ -38,16 +80,18 @@ preset, menu badge, character-voice and optional normal-play asset entries.
 - ModIcons share option mapping and configured offsets across song selection,
   gameplay and results. Config BGM and Error/Skip cues are connected. Selected
   character menu, clear and result voices precede skin sound fallbacks.
-- `Combo_1P.png`, `Number_Combo.png` and best-score voice are loaded without an
-  invented trigger: the inspected reference loads them but has no 1P play caller.
+- `Combo_1P.png` and `Number_Combo.png` drive CActImplComboBalloon's 50/100-multiple
+  milestones, three plate cells, 70ms counter and digit/text rectangles. Earlier
+  classification as load-only was incorrect; UpdateComboMilestone is a 1P caller.
+  Best-score voice remains loaded without an invented trigger.
   `Notes_Arm.png` is excluded because its reference draw caller is multiplayer only.
 - Automatic missed notes retain bad count/gauge damage without a judgement popup,
   as in the reference's `eJudgeResult != Miss` guard. A struck Bad still displays.
 - Roll number cells derive from actual image width/10 and image height. SimpleStyle
   ships 945x112 art with an INI size of 95x113; the earlier rectangle check skipped
   every digit. Fractional cell boundaries now round independently without drift.
-- Character composition follows the complete Mtaiko pass (base, lit Don/Ka pads,
-  labels), in both CPU and Android command rendering. No lit-pad image can be
+- Character composition follows the complete Mtaiko and judgement-text passes,
+  in both CPU and Android command rendering. No lit-pad image can be
   inserted over the balloon character between those passes.
 
 Evidence and exact build/device boundaries are recorded in
@@ -254,6 +298,108 @@ only when external storage is unusable). It follows the reference executable:
   settings choices shared across skins. `.tjapocket-content.ini` stores names,
   which are resolved only among canonical children of the appropriate folder.
 
+The settings header links directly to ファイル管理 and 曲管理. Both use the same
+registered song folders and own song import and folder registration.
+The compact file manager also switches among System skins and Global character,
+puchi, hit-sound and font resources, using the same create/rename/copy/move/delete,
+undo, sorting and file-properties operations. Resource types stay separate during
+transfers. Their Add menu accepts ZIPs, directory trees or multiple files, previews
+the contents, avoids name collisions and verifies published bytes before success.
+Skin/resource banks are detected inside archive wrapper directories and imported
+as complete banks. All operations retain the selected provider's logical names;
+generated native cache prefixes are not user-facing names. Existing source cache
+layout metadata distinguishes a direct bank from a collection without a second
+copy of the source. Read-only grants expose the existing write-grant route and
+resume the chosen resource import after a matching grant. Selected kind, logical
+folder and pending import survive Activity state saving.
+Deleting or moving a migrated legacy skin keeps the System copy authoritative
+instead of re-importing an old private copy. Bundled skin roots cannot be moved,
+renamed or deleted; user content keeps recoverable deletion backups.
+Song rows show a colored genre badge and matching stripe, and the genre picker
+uses the same colors. The JNI library report supplies colors from BOX metadata
+(bar color, then background color), falling back to the gameplay genre palette;
+Android does not keep a second genre palette. BOX titles, classification and
+ordinary directory names remain independent.
+The file view uses folder and document-type icons, file sizes, modification dates,
+clickable breadcrumbs, a dedicated parent button and header/system back navigation.
+Every breadcrumb, including the storage label, navigates directly; the adjacent
+drop-down changes storage. File directories and their metadata are read on a
+cancellable worker and the current snapshot is reused for search and sorting.
+Rows, icons and badges are rebound instead of rebuilt during scrolling; UI
+typeface creation is cached. File mode reads only immediate BOX definitions via
+the gameplay metadata parser, without parsing the full chart library. File
+mutations and returning from another screen invalidate the directory snapshot.
+Song/file switching is a vertical rail on the left. Manager rows use 48dp height
+at the normal font scale, 13sp titles and smaller metadata/icons; larger system
+font scales expand row height. Creation, sorting and import share one header row,
+leaving more vertical room for the virtualized list. Discovery candidates use the
+same compact row height with two lines, support selecting by tapping the row,
+and retain full-path/missing-file details on long press. Select-all includes
+off-screen entries in both management and discovery.
+Folders remain first when sorting by name, modification date, size or type in
+either direction. Hidden files can be toggled, while app-owned import staging and
+registered-source mirrors stay excluded. Per-row actions include opening,
+renaming, copying, moving, deleting and properties; folders also expose BOX
+settings. Delete retains the existing undo route. External file opening grants
+read access through a non-exported FileProvider scoped to Songs directories.
+Settings → コンテンツ → 参照フォルダ registers the other SAF directory trees independently
+for System, Characters, PuchiChara, HitSounds and Fonts. The six paths
+above (plus Global/Fonts) start enabled as the standard registrations.
+Registered trees are mirrored into namespaced native
+caches; registration and refresh leave original documents intact, while explicit
+file-management operations change the original provider documents. A skin/actor bank
+itself or a parent containing several banks can be selected. ZIP archives must
+be extracted first. Persistent URI grants survive process restarts.
+
+`登録を解除` removes a registration and excludes its cached files from discovery;
+it does not delete original files. Standard directories can also be disabled
+and restored with `標準フォルダを追加`. If no skin remains, the application retains
+its built-in Pocket Simple fallback so that selection/settings stay usable.
+The per-directory `.tjapocket-folders` policy is applied to both Kotlin choices
+and the Rust chart/Global sound-bank scanners. Invalid saved selections are
+reconciled after a registration changes. `再読み込み` refreshes an individual
+tree; a cold process start also refreshes registered trees once on the library
+worker. Settings/difficulty recreation does not repeat the source copy in the
+same process. If a provider/grant fails, the previous cache is retained and the
+unavailable folder is reported. Copies are bounded by 64 directory levels,
+50,000 entries and 8 GiB per source; staged updates restore the previous cache
+on a caught copy/activation failure.
+
+The song selection screen has no import or management shortcuts. The settings header links
+to `曲管理` and `ファイル管理`; their `曲を追加` menu contains `フォルダを検索して選ぶ`, `ZIPを取り込む`,
+`フォルダを取り込む` and `参照するフォルダを登録`. Import preview and results
+stay in song management, and `追加した曲を見る` updates that same screen.
+Both pickers start at Download. ZIP picking enables Android's multiple selection;
+folder picking uses the single-tree Android contract. The enabled standard Songs
+directory and registered Songs trees are import destinations: one destination is
+selected automatically, while several show one destination picker for the batch.
+An old read-only tree grant requests write access to the same tree before import.
+The import copies data rather than deleting the original archive/directory.
+Folder discovery recursively indexes the selected tree and ZIP contents, parses
+TJA charts with the native library, and checks referenced audio, images, movies
+and lyrics before selection. Missing dependencies or invalid charts disable the
+candidate; complete songs can be filtered and selected individually or together.
+Only selected charts and their dependencies are packaged for the existing import
+preview. Parent-relative assets stay within the selected tree/archive and are
+rewritten into the portable package. Case-insensitive asset names are supported
+when unambiguous. Discovery runs off the UI thread, supports cancellation and
+uses the shared entry/depth/byte limits. Android 11+ does not grant the Download
+root through the standard tree picker; a child directory can be selected.
+Conflicting names receive a numeric suffix. ZIPs support UTF-8 and legacy MS932
+entry names, reject traversal/absolute/duplicate paths and apply the shared copy
+limits to the expanded stream. A failed item does not overwrite existing songs;
+other items in a batch continue and the final error lists failed items. External
+destination imports stage under an app-owned temporary document, rename when
+complete, then refresh the native cache once per batch.
+
+Scoring settings expose four independent rules: combo progression plus the
+100-combo bonus, doubled big-note judgements, GoGo ×1.2, and legacy roll/balloon
+rewards. `均一配点` disables all four by default (OpenTaiko Gen4-style fixed-note
+normalization, all roll/balloon hits 100, no balloon-pop bonus). `加点あり` enables
+all four and uses the AC15.2+ order of truncating judgement/GoGo before doubling
+big notes. Existing explicit low-level GameSettings without these rules retain
+their previous chart-scoring behavior.
+
 Character configuration, menu/game/result frames and balloon/kusudama assets
 resolve through the same selected character (Global or an explicit skin-local choice). Missing dedicated menu or
 result strips use the Normal/10combo substitutes from CMenuCharacter and
@@ -355,3 +501,77 @@ preserves the configured typeface and offsets and applies those source texture
 metrics.
 
 Evidence: `docs/verification/Android device-settings-followup-20261016.json`.
+
+
+## Training mode (2026-10-23)
+
+Training uses the official `19_Training` textures, `Tokkun_Frame`, and
+`1P_Background_Tokkun`, with recursive SkinConfig includes and atlas coordinates.
+Session, independent gameplay renderer, and lane renderer all receive the same
+training skin configuration before the background sprite tables are uploaded.
+The normal Lua backdrop is replaced by the training backdrop.
+
+Both Pocket Simple and unmodified Open-World Memories passed the same Android
+Activity/AudioTrack acceptance runner on the existing API 35 ebataseimei AVD.
+The official backdrop is also checked in the actual frozen screenshot, which
+catches a normal background surviving in an independent renderer. See
+`docs/verification/training-20261023/manifest.json` for source revision, device,
+checks, build artifacts, UI XML, screenshots, logcat and hashes. Usage and keys
+are documented in `docs/TRAINING_MODE.md`.
+
+### Optional release hits
+
+Settings → 操作 → 操作用太鼓と表示 → 離したときの入力 enables one extra
+hit at the released finger's final position. There is no hold-time requirement.
+Face↔rim transitions bypass the distance threshold; releases within the same zone
+require displacement from the press position (24 dp by default, adjustable 4–100 dp).
+Left/right changes within the face or within the rim still require that distance.
+The control is off by default. Normal gameplay and timing practice share the input
+path; menus, pause, loading, results and cancelled gestures do not add release hits.
+Pointers are tracked independently and cleared when pausing or losing focus.
+
+### Cross-skin hit sounds
+
+The `音色` picker includes installed skins' `Sounds/Taiko` standard bank and each
+playable set under `Global/HitSounds`, labelled `skin name / bank name`, alongside
+registered shared banks. The native catalog supplies Android settings, native play
+options and session audio lookup with one stable ordering. Qualified selection IDs
+persist across visual skin changes; removed or disabled sources fall back safely.
+Only canonical assets inside a registered System skin are accepted.
+
+### Two management views
+
+`曲一覧` lists only songs across all enabled roots, with a separate genre filter.
+It uses native SongIndex and nearest BOX ancestry, while keeping BOX title, folder
+path, TJA GENRE and resolved genre separate. `box.def` takes precedence over
+`genre.ini`; ordinary directories are traversed without creating a synthetic BOX.
+Paths identify the actual source/destination BOX; BOXs are not genre-list entries. `ファイル`
+shows the actual directories and all file types in the chosen registered root.
+The settings header opens either view directly. Lists create only visible rows.
+
+Moving an individual song across roots packages its chart, audio and referenced
+images in the destination genre folder and rewrites parent-relative references.
+The destination files are read back and SHA-256 checked before source deletion.
+Assets referenced by unselected source charts remain at the source. Raw file mode
+copies/moves the selected files without song packaging. Genre folders retain
+`box.def`/`genre.ini`. Collisions fail before writing; after source deletion begins,
+verified destination copies and recoverable source backups remain on failure.
+
+Genre precedence follows `OpenTaiko/src/Songs/CSong管理.cs`: `songGenre` prefers a
+nonempty immediate parent BOX `#GENRE`, then TJA `GENRE`; `songGenrePanel` prefers
+nonempty TJA `GENRE`, then that parent BOX genre. Ordinary folders retain the same
+parent BOX. `#TITLE`/`#TITLEJA` set BOX labels independently of `#GENRE`. The file
+manager's BOX settings edit these independently and do not equate folder names
+with genre values. Song transfers preserve TJA metadata and acquire destination
+BOX membership through the actual file move.
+
+
+## 2026-10-26 ZIP/TJA文字コードと共有音源
+
+AndroidのZipFileは非UTF-8名を例外にせず置換文字へ変換する場合があった。ZIPをUTF-8で開いた時点で全エントリ名を検証し、必要ならMS932で開き直す。再読込でも置換文字が出る場合は破損した名前で展開せず失敗させる。既存の件数、容量、パス境界検査は保持。
+
+管理・検索・取り込みの参照探索はSongFiles.referencePathを共用。同名音源を共有する別形式TJA向けに、裸のファイル名に限り取り込み範囲の親フォルダまで確認する。Rustの選曲索引も同じ境界とファイル名で解決する。別名の音源・範囲外の親・拡張子だけの推測は使用しない。packageSongではcanonicalパスを統一し、Androidの/data/dataと/data/user/0の別名により不要な../が生成される問題も修正。元のダウンロードは変更せず、取り込むコピーの音源参照だけを書き換える。
+
+TJAは既存UTF-8/MS932に加え、BOM付きUTF-16LE/BEをAndroidの管理側とRustパーサー側で読む。Android実行検証で実ZIP3件＋文字コードfixture1件、全8譜面のファイル名・TITLE・依存解決・portableコピーを確認し、各音源のネイティブデコードと非ゼロPCM出力に合格。Rust core68件・library21件・Android単体100件合格、APK/test APK/lint成功。
+
+案内ページhttps://develop-chronos.com/game-blog/nosfer/は取得できたが、その時点のダウンロードリンクはZIPではなくHTMLを返したためNosferatu自体は未検証。実配布Coquette・Doom Noiz・イオシス秋の爆食祭2024で再現・修正を確認した。既に誤展開されたファイル名の不可逆変換は行わず、元ZIPからの再取り込みを必要とする。Android device未接続につき既存AVDで検証、製品版再送信は未実施。証拠: app/build/verification/nosfer-import-20261026/manifest.json。

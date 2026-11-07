@@ -2,6 +2,8 @@ package com.drawk.tjapocket.native
 
 /** JNI surface of the Rust core (rust/tja-app). One gameplay session at a time. */
 object NativeBridge {
+    external fun nativePlayerProfileDefaults(): Array<String>
+    external fun nativeSetPlayerProfile(title: String, dan: String, name: String)
     external fun nativeSelectTextSearchFolder(handle: Long): Boolean
     external fun nativeSelectTextSearch(handle: Long, query: String, field: Int)
     external fun nativeSelectCancelSearch(handle: Long): Boolean
@@ -46,6 +48,8 @@ object NativeBridge {
     /** Playback head from the platform audio output, in frames since start. */
     external fun nativeReportPlayed(handle: Long, playedFrames: Long)
 
+    external fun nativeSongBaseBpm(handle: Long): Double
+
     /** Input phase completed through this vsync; queued taps precede the boundary. */
     external fun nativeInputDispatched(handle: Long, throughNanos: Long, sampledNanos: Long, playedFrames: Long)
 
@@ -71,6 +75,12 @@ object NativeBridge {
     external fun nativeResetInputTimeline(handle: Long)
 
     external fun nativeNowMs(handle: Long): Double
+    external fun nativeTrainingCommand(handle: Long, command: Int, value: Double)
+    external fun nativeSongLibrary(root: String): String
+    external fun nativeFolderBoxes(root: String): String
+    external fun nativeHitSoundChoices(root: String): String
+    external fun nativeTrainingState(handle: Long): String
+    external fun nativeTrainingSkinConfig(directory: String): String
     /** Debug probe from the same snapshot/commands as CPU and GPU judge/bar rendering. */
     external fun nativeJudgeBarGeometry(handle: Long, out: FloatArray, width: Int, height: Int): Int
 
@@ -119,6 +129,9 @@ object NativeBridge {
 
     /** Warms the result scene's glyph caches while the loading screen shows,
      *  so the ending→result swap does not hitch on first-use rasterization. */
+    external fun nativeBackgroundColor(handle: Long): Int
+    external fun nativeRenderJudgeMeter(handle: Long, bitmap: android.graphics.Bitmap, width: Int, height: Int): Boolean
+
     external fun nativePrewarmResult(handle: Long, width: Int, height: Int)
     external fun nativeHoldResultPresentation(handle: Long, held: Boolean)
 
@@ -243,6 +256,8 @@ object NativeBridge {
     external fun nativeDifficultySetPlayOptions(handle: Long, encoded: String): Boolean
     /** Left/right rim, up/down keyboard, face, close, open = 0..6. */
     external fun nativeDifficultyPlayOptionsInput(handle: Long, command: Int, nowMs: Double): Boolean
+
+    external fun nativeDifficultyBaseBpm(handle: Long): Double
     /** Active flag followed by semicolon and the source option indexes. */
     external fun nativeDifficultyPlayOptionsState(handle: Long, nowMs: Double): String
 
@@ -285,6 +300,8 @@ object NativeBridge {
     external fun nativeDifficultySelectCourse(handle: Long, course: Int)
 
     /** Renders one OpenTaiko song-loading transition frame into the bitmap. */
+    external fun nativeInvalidateSongLoading()
+
     external fun nativeRenderSongLoadingBitmap(
         skinDir: String,
         title: String,

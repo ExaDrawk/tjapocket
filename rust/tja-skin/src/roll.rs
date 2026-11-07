@@ -7,9 +7,12 @@ use tja_core::NoteType;
 use tja_render::{BalloonActorDraw, BlendMode, RollHudDraw, Texture};
 
 pub(crate) struct RollSkin {
-    // TextureLoader reads these, but the reference has no 1P draw caller.
-    _combo: Option<Texture>,
-    _combo_number: Option<Texture>,
+    pub combo: Option<Texture>,
+    pub combo_number: Option<Texture>,
+    combo_positions: [(f32,f32);5],
+    combo_cell:(u32,u32),
+    combo_interval:(f32,f32),
+    combo_text_rect:(u32,u32,u32,u32),
     pub fireworks: Option<Texture>,
     pub fireworks_cell: (usize, usize, usize),
     pub fireworks_blend: BlendMode,
@@ -42,7 +45,6 @@ pub(crate) struct RollSkin {
     balloon_number: (f32, f32),
     kusudama_number_pos: (f32, f32),
     number_interval: (f32, f32),
-    number_centered: bool,
     roll_scale: f32,
     balloon_scale: f32,
     actor_pos: (f32, f32),
@@ -63,6 +65,10 @@ impl RollSkin {
                 config.int2(&format!("{prefix}_Y"), y as i32) as f32,
             )
         };
+        let interval=|key:&str,defaults:&[f32]| {
+            let values=parse_f32_list(config.get(key),defaults);
+            (values[0],*values.get(1).unwrap_or(&values[0]))
+        };
         let root = config.character_directory(dir);
         let cfg = config.character_values(dir);
         let first = |key: &str, default: f32| {
@@ -72,8 +78,12 @@ impl RollSkin {
                 .unwrap_or(default)
         };
         Self {
-            _combo: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Combo_1P.png")).ok(),
-            _combo_number: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Number_Combo.png")).ok(),
+            combo: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Combo_1P.png")).ok(),
+            combo_number: super::texture::from_file(&dir.join("Graphics/5_Game/11_Balloon/Number_Combo.png")).ok(),
+            combo_positions:[pos("Game_Balloon_Combo",253.,-11.),pos("Game_Balloon_Combo_Number",257.,54.),pos("Game_Balloon_Combo_Number_Ex",257.,54.),pos("Game_Balloon_Combo_Text",440.,85.),pos("Game_Balloon_Combo_Text_Ex",440.,85.)],
+            combo_cell:config.size2("Game_Balloon_Combo_Number_Size",(53,62)),
+            combo_interval:interval("Game_Balloon_Combo_Number_Interval",&[45.,0.]),
+            combo_text_rect:config.rect4("Game_Balloon_Combo_Text_Rect",(0,124,100,30)),
             fireworks: super::texture::from_file(
                 &dir.join("Graphics/5_Game/10_Effects/Hit/FireWorks.png"),
             )
@@ -124,15 +134,11 @@ impl RollSkin {
             kusudama_actor_pos: (first("Game_Chara_Kusudama_X", 290.0), first("Game_Chara_Kusudama_Y", 420.0)),
             roll_pos: pos("Game_Balloon_Roll_Frame", 218.0, -3.0),
             roll_number: pos("Game_Balloon_Roll_Number", 313.0, 122.0),
-            number_centered: config.get("Game_Balloon_Number_Centered") == Some("1"),
             balloon_pos: pos("Game_Balloon_Balloon", 382.0, 115.0),
             balloon_frame: pos("Game_Balloon_Balloon_Frame", 382.0, 80.0),
             balloon_number: pos("Game_Balloon_Balloon_Number", 423.0, 187.0),
             kusudama_number_pos: pos("Game_Kusudama_Number", 960.0, 530.0),
-            number_interval: {
-                let (x, y) = config.size2("Game_Balloon_Number_Interval", (55, 0));
-                (x as f32, y as f32)
-            },
+            number_interval:interval("Game_Balloon_Number_Interval",&[55.,0.]),
             roll_scale: parse_f32_single(config.get("Game_Balloon_Roll_Number_Scale"), 1.0),
             balloon_scale: parse_f32_single(config.get("Game_Balloon_Balloon_Number_Scale"), 0.879),
             actor_pos: (
@@ -155,6 +161,28 @@ impl RollSkin {
             actor_bounds: config.get("Game_Chara_Bounds").map(|_|config.rect4("Game_Chara_Bounds",(0,0,0,0)))
                 .filter(|r|r.2>0 && r.3>0),
         }
+    }
+    pub fn visit_combo(&self,cue:Option<(i64,f32)>,gs:f32,visit:&mut impl FnMut(GameplaySpriteDraw)->bool)->bool {
+        let Some((combo,elapsed))=cue.filter(|(_,t)|*t>=0. && *t<2870.) else{return true};
+        let (Some(plate),Some(_number))=(&self.combo,&self.combo_number)else{return true};
+        let tick=1+(elapsed/70.).floor() as usize;
+        let edge=tick.min(43-tick);
+        let cell=if edge<=2{0}else if edge==3{1}else{2};
+        let alpha=if edge==1{64./255.}else if edge==2{128./255.}else{1.};
+        let na=if edge<=2{0.}else if edge==3{128./255.}else{1.};
+        let w=plate.width/3;let p=self.combo_positions[0];
+        if !visit(static_gameplay_sprite(GameplaySpriteTexture::ComboBalloon,(cell*w,0,w,plate.height),(p.0*gs,p.1*gs,w as f32*gs,plate.height as f32*gs),alpha)){return false;}
+        let digits=open_taiko_digit_order(combo);let n=digits.len() as f32;
+        let p=self.combo_positions[if combo<1000{1}else{2}];
+        for (i,d) in digits.bytes().enumerate(){
+            let x=p.0-self.combo_interval.0 as f32*(i as f32-n);
+            let y=p.1-self.combo_interval.1 as f32*(i as f32-n);
+            let (cw,ch)=self.combo_cell;
+            if !visit(static_gameplay_sprite(GameplaySpriteTexture::ComboBalloonNumber,((d-b'0') as usize*cw as usize,0,cw as usize,ch as usize),(x*gs,y*gs,cw as f32*gs,ch as f32*gs),na)){return false;}
+        }
+        let p=self.combo_positions[if combo<1000{3}else{4}];let r=self.combo_text_rect;
+        let text_x=p.0+6.-cell as f32*3.;
+        visit(static_gameplay_sprite(GameplaySpriteTexture::ComboBalloonNumber,(r.0 as usize,r.1 as usize,r.2 as usize,r.3 as usize),(text_x*gs,p.1*gs,r.2 as f32*gs,r.3 as f32*gs),na))
     }
     pub fn start_particle(&mut self, now: f64) {
         if self.roll_characters.is_empty() || self.particles.len() >= 128 {
@@ -481,10 +509,7 @@ impl RollSkin {
                 }
                 let offset = index as f32 - (count as f32 - if kusudama { 2.0 } else { 0.0 }) / 2.0;
                 let interval = if kusudama { (cw, 0.0) } else { self.number_interval };
-                let x = if self.number_centered && !kusudama && hud.kind != NoteType::FuseRoll {
-                    pos.0 + interval.0 * ((count as f32 - 1.0) / 2.0 - index as f32)
-                        - cw * number_scale / 2.0
-                } else { pos.0 - interval.0 * offset };
+                let x = pos.0 - interval.0 * offset;
                 let y = pos.1 - interval.1 * offset;
                 let height = ch as f32 * (number_scale + bump);
                 if !visit(static_gameplay_sprite(
@@ -519,6 +544,55 @@ fn open_taiko_digit_order(number: i64) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn number_intervals_keep_negative_values_like_cskin() {
+        let root=std::env::temp_dir().join(format!("tja-negative-interval-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("SkinConfig.ini"),"Game_Balloon_Combo_Number_Interval=-45,-3\nGame_Balloon_Number_Interval=-55,-4\n").unwrap();
+        let skin=RollSkin::load(Path::new("__missing_skin__"),&SkinConfig::load(&root).unwrap());
+        assert_eq!(skin.combo_interval,(-45.,-3.));assert_eq!(skin.number_interval,(-55.,-4.));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn combo_digits_use_reference_coordinates_for_every_skin_and_digit_count() {
+        for name in ["skins/pocket-simple","open-taiko","skins/jpn-nijiiro"] {
+            let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets").join(name);
+            let mut skin=RollSkin::load(&dir,&SkinConfig::load(&dir).unwrap());
+            // Exercise both Y spacing and distinct four-digit coordinates.
+            skin.combo_interval.1=-3.;
+            skin.combo_positions[2]=(191.,67.);
+            skin.combo_positions[4]=(333.,91.);
+            for combo in [50,100,1200,12300] {
+                for (elapsed,cell) in [(140.,1),(210.,2),(500.,2),(2730.,1)] {
+                    for gs in [0.5,1.0] {
+                        let mut draws=Vec::new();
+                        skin.visit_combo(Some((combo,elapsed)),gs,&mut |d|{draws.push(d);true});
+                        let digits=combo.to_string();let n=digits.len();
+                        let p=skin.combo_positions[if combo<1000{1}else{2}];
+                        assert_eq!(draws.len(),n+2);
+                        for (i,digit) in digits.bytes().rev().enumerate() {
+                            let d=draws[i+1];let delta=(n-i) as f32;
+                            assert_eq!(d.source,((digit-b'0') as usize*skin.combo_cell.0 as usize,0,skin.combo_cell.0 as usize,skin.combo_cell.1 as usize));
+                            assert_eq!(d.destination,((p.0+skin.combo_interval.0 as f32*delta)*gs,(p.1+skin.combo_interval.1 as f32*delta)*gs,skin.combo_cell.0 as f32*gs,skin.combo_cell.1 as f32*gs));
+                        }
+                        let text=skin.combo_positions[if combo<1000{3}else{4}];
+                        assert_eq!(draws[n+1].destination.0,(text.0+6.-cell as f32*3.)*gs);
+                        assert_eq!(draws[n+1].destination.1,text.1*gs);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn combo_balloon_shows_milestone_digits_then_expires() {
+        let dir=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro");
+        let skin=RollSkin::load(&dir,&SkinConfig::load(&dir).unwrap());
+        let mut commands=Vec::new();
+        skin.visit_combo(Some((100,500.)),1.,&mut |c|{commands.push(c);true});
+        assert_eq!(commands.iter().filter(|c|c.texture==GameplaySpriteTexture::ComboBalloonNumber).count(),4);
+        assert_eq!(commands[0].texture,GameplaySpriteTexture::ComboBalloon);
+        let mut after=0;skin.visit_combo(Some((100,2870.)),1.,&mut |_|{after+=1;true});assert_eq!(after,0);
+    }
+    #[test]
     fn current_balloon_character_uses_source_two_tenths_of_a_second() {
         let dir = Path::new("../../app/src/main/assets/skins/pocket-simple");
         let skin = RollSkin::load(dir, &SkinConfig::load(dir).unwrap());
@@ -544,22 +618,26 @@ mod tests {
         assert_eq!(count,3);
     }
     #[test]
-    fn centered_roll_digits_keep_the_same_center_for_every_digit_count() {
+    fn roll_and_balloon_digits_use_reference_anchors_for_every_digit_count() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../app/src/main/assets/skins/pocket-simple");
         let config = SkinConfig::load(&dir).unwrap();
         let skin = RollSkin::load(&dir, &config);
-        for hits in [1, 12, 123, 1234] {
-            let hud = RollHudDraw { kind: NoteType::Roll, hits, total: 0,
-                frame_elapsed_ms: 400.0, hit_elapsed_ms: 200.0, position_offset: (0.0, 0.0) };
-            let mut digits = Vec::new();
-            skin.visit_hud(hud, 1.0, &mut |draw| {
-                if draw.texture == GameplaySpriteTexture::RollNumber { digits.push(draw.destination); }
-                true
-            });
-            let left = digits.iter().map(|d|d.0).fold(f32::INFINITY, f32::min);
-            let right = digits.iter().map(|d|d.0+d.2).fold(f32::NEG_INFINITY, f32::max);
-            assert!(((left+right)/2.0 - 357.0).abs() < 0.01);
+        for kind in [NoteType::Roll,NoteType::Balloon,NoteType::FuseRoll] {
+            for number in [1,12,123,1234] {
+                let hud = RollHudDraw {kind,hits:if kind.is_balloon(){1}else{number},total:if kind.is_balloon(){(number+1) as i32}else{0},
+                    frame_elapsed_ms:400.0,hit_elapsed_ms:200.0,position_offset:(0.0,0.0)};
+                let mut digits=Vec::new();
+                skin.visit_hud(hud,1.0,&mut |d|{if matches!(d.texture,GameplaySpriteTexture::RollNumber|GameplaySpriteTexture::FuseBalloonNumber){digits.push(d)}true});
+                let n=number.to_string().len();assert_eq!(digits.len(),n);
+                let pos=if kind.is_balloon(){skin.balloon_number}else{skin.roll_number};
+                let scale=if kind.is_balloon(){skin.balloon_scale}else{skin.roll_scale};
+                for (i,d) in digits.iter().enumerate() {
+                    let offset=i as f32-n as f32/2.;
+                    assert_eq!(d.destination.0,pos.0-skin.number_interval.0*offset);
+                    assert_eq!(d.destination.1,pos.1-skin.number_interval.1*offset-d.source.3 as f32*scale);
+                }
+            }
         }
     }
 

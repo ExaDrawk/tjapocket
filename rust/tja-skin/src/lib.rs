@@ -36,6 +36,7 @@ use crate::lua::{LuaDrawCommand, LuaScript, LuaScriptError, ResolvedLuaDraw};
 use crate::nameplate::NameplateSkin;
 
 pub use config::SkinConfig;
+pub use nameplate::{set_player_profile, DEFAULT_PLAYER_PROFILE};
 pub use difficulty::{DifficultyBar, DifficultySkin};
 pub use fonts::SkinFonts;
 pub use menu_character::MenuCharacterCue;
@@ -57,7 +58,7 @@ fn fitted_actor_rect(texture: &Texture, bounds: (u32,u32,u32,u32), gs: f32) -> (
     ((x as f32+(w as f32-width)/2.0)*gs,(y as f32+h as f32-height)*gs,width*gs,height*gs)
 }
 
-fn genre_panel_color(genre: &str) -> u32 {
+pub fn genre_panel_color(genre: &str) -> u32 {
     match genre.trim() {
         "アニメ" | "Anime" => 0xFFFF_A0FF,
         "クラシック" | "Classical" => 0xFFEC_B414,
@@ -542,6 +543,8 @@ impl GameSkin {
             GameplaySpriteTexture::BranchTextNormal => self.branch_texts[0].as_ref(),
             GameplaySpriteTexture::BranchTextExpert => self.branch_texts[1].as_ref(),
             GameplaySpriteTexture::BranchTextMaster => self.branch_texts[2].as_ref(),
+            GameplaySpriteTexture::ComboBalloon => self.roll_skin.combo.as_ref(),
+            GameplaySpriteTexture::ComboBalloonNumber => self.roll_skin.combo_number.as_ref(),
             GameplaySpriteTexture::Runner => self.runner.as_ref().map(|runner|&runner.texture),
             GameplaySpriteTexture::HitBomb => self.hit_bomb.as_ref(),
             GameplaySpriteTexture::GaugeNormaBase => self.gauge_norma_base.as_ref(),
@@ -586,7 +589,7 @@ impl GameSkin {
             | GameplaySpriteTexture::FifoPlate
             | GameplaySpriteTexture::FifoChara
             | GameplaySpriteTexture::PanelLabels
-            | GameplaySpriteTexture::TaikoHud => None,
+            | GameplaySpriteTexture::TaikoHud | GameplaySpriteTexture::CharacterLayer => None,
         };
         let Some(texture) = texture else { return false };
         draw_texture_gameplay_sprite(frame, texture, command)
@@ -1260,10 +1263,10 @@ impl GameSkin {
         }
         let right_x = match digit_count {
             1 => position.0,
-            2 => position.0 + padding / 2.0,
+            2 => position.0 + (padding / 2.0).trunc(),
             3 => position.0 + padding,
             count if count % 2 == 0 => {
-                position.0 + padding / 2.0 + padding * (count / 2 - 1) as f32
+                position.0 + (padding / 2.0).trunc() + padding * (count / 2 - 1) as f32
             }
             count => position.0 + padding * ((count - 1) / 2) as f32,
         };
@@ -1535,6 +1538,9 @@ pub enum GameplaySpriteTexture {
     PanelLabels = 167,
     /// Four 15-frame judge-face sequences, slots 168..227.
     HitFace = 168,
+    CharacterLayer = 1613,
+    ComboBalloon = 1614,
+    ComboBalloonNumber = 1615,
     TaikoHud = 228,
     RollFrame = 229,
     BalloonFrame = 230,
@@ -1612,12 +1618,20 @@ struct StaticGameplayBackgroundLayer {
     height: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrainingBackgroundLayout {
+    width: f32,
+    up_y: f32,
+    down: (f32, f32),
+}
+
 /// Immutable layout for the OpenTaiko static gameplay background layers.
 /// Keeping this small value separate lets Android emit GPU sprite commands
 /// without contending with the mutable skin renderer that rasterizes actors.
 #[derive(Clone, Copy, Debug)]
 pub struct StaticGameplayBackgroundSpriteWriter {
     resolution_y: f32,
+    training: Option<TrainingBackgroundLayout>,
     layers: [Option<StaticGameplayBackgroundLayer>; 5],
 }
 
@@ -1631,6 +1645,7 @@ impl StaticGameplayBackgroundSpriteWriter {
         let mut emitted = 0;
         let complete = visit_static_gameplay_background_layout(
             self.resolution_y,
+            self.training,
             self.layers,
             scale,
             now_ms,
@@ -1665,11 +1680,29 @@ impl StaticGameplayBackgroundSpriteWriter {
 
 fn visit_static_gameplay_background_layout(
     resolution_y: f32,
+    training: Option<TrainingBackgroundLayout>,
     layers: [Option<StaticGameplayBackgroundLayer>; 5],
     scale: f32,
     now_ms: f64,
     visit: &mut impl FnMut(usize, Option<u16>, usize, usize, f32, f32) -> bool,
 ) -> bool {
+    if let Some(training) = training {
+        // CActImplTrainingMode: one horizontal row, then Down. The static
+        // Play/Pause instruction image is omitted; Android supplies the drum.
+        if let Some(layer) = layers[0] {
+            let width = layer.width.max(1) as f32;
+            let scroll = (now_ms.max(0.0) / 16.0).floor().rem_euclid(width as f64) as f32;
+            for tile in 0..(training.width / width).ceil() as usize + 2 {
+                if !visit(0,layer.texture_slot,layer.width,layer.height,
+                    (tile as f32*width-scroll)*scale,training.up_y*scale) {return false;}
+            }
+        }
+        if let Some(layer)=layers[3] {
+            if !visit(3,layer.texture_slot,layer.width,layer.height,
+                training.down.0*scale,training.down.1*scale) {return false;}
+        }
+        return true;
+    }
     let seconds = (now_ms.max(0.0) / 1000.0) as f32;
     let loop_width = layers[0]
         .map(|layer| layer.width as f32)
@@ -2158,6 +2191,7 @@ pub struct GameSkin {
     /// OpenTaiko gameplay judge meter and its 11-column number sheet.
     pub judge_meter: Option<Texture>,
     pub result_number: Option<Texture>,
+    result_number_large_row: bool,
     pub judge_meter_pos: (f32, f32),
     pub judge_count_pos: [(f32, f32); 4],
     pub judge_rate_pos: [(f32, f32); 4],
@@ -2182,6 +2216,7 @@ pub struct GameSkin {
     /// Gameplay genre label template and fonts from the SimpleStyle skin.
     pub genre_template: Option<Texture>,
     pub title_font: Option<GlyphFont>,
+    genre_font: Option<GlyphFont>,
     pub music_name_pos: (f32, f32),
     pub music_name_max_width: f32,
     pub music_name_font_size: f32,
@@ -2237,6 +2272,8 @@ pub struct GameSkin {
     background_sprite_assets: Vec<BackgroundSpriteAsset>,
     static_background_sprite_slots: [Option<u16>; 5],
     static_background_sprite_stream_enabled: bool,
+    training_background: Option<TrainingBackgroundLayout>,
+    training_background_ms: Option<f64>,
     background_up_script_last_ms: Option<f64>,
     background_down_script_last_ms: Option<f64>,
     mob_script_last_ms: Option<f64>,
@@ -4373,7 +4410,10 @@ impl GameSkin {
             )
         };
         let result_number_interval = config_pair("Result_Number_Interval", (33.0, 0.0));
-        let title_font = SkinFonts::load(dir, &config).main;
+        let result_number=texture::from_file(&dir.join("Graphics/6_Result/Number.png")).ok();
+        let result_number_large_row=result_number.as_ref().is_some_and(|t|
+            t.pixels[t.width*(t.height/2)..].iter().any(|pixel|pixel>>24!=0));
+        let SkinFonts { main: title_font, boxed: genre_font } = SkinFonts::load(dir, &config);
         let background_script = |section: &str, legacy_source: &str| {
             let set=if section=="Up" {scene.up.as_deref()} else {scene.down.as_deref()};
             let authored=scene.asset(dir,&format!("5_Background/Normal/{section}"),set,"Script.lua");
@@ -4653,7 +4693,8 @@ impl GameSkin {
             gauge: texture::from_file(&dir.join("Graphics/5_Game/7_Gauge/1P.png")).ok(),
             score: texture::from_file(&dir.join("Graphics/5_Game/6_Taiko/Score.png")).ok(),
             judge_meter: texture::from_file(&dir.join("Graphics/5_Game/Judge_Meter.png")).ok(),
-            result_number: texture::from_file(&dir.join("Graphics/6_Result/Number.png")).ok(),
+            result_number,
+            result_number_large_row,
             judge_meter_pos: config_pair("Game_Judge_Meter", (0.0, 540.0)),
             judge_count_pos: [
                 config_pair("Game_Judge_Meter_Perfect", (153.0, 741.0)),
@@ -4707,10 +4748,15 @@ impl GameSkin {
             genre_template: texture::from_file(&dir.join("Graphics/5_Game/13_GENRE/Template.png"))
                 .ok(),
             title_font,
+            genre_font,
             music_name_pos: config_point("Game_MusicName_X", "Game_MusicName_Y", (1890.0, 36.0)),
             music_name_max_width: config_single("Game_MusicName_MaxWidth", 990.0),
             music_name_font_size: config_single("Game_MusicName_FontSize", 41.0),
-            panel_text_colors: config.text_colors((0xFFFFFFFF, 0xFF101010)),
+            panel_text_colors: {
+                let defaults = config.text_colors((0xFFFFFFFF, 0xFF000000));
+                (config.get("Game_MusicName_ForeColor").and_then(tja_render::ini::parse_hex_color).unwrap_or(defaults.0),
+                 config.get("Game_MusicName_BackColor").and_then(tja_render::ini::parse_hex_color).unwrap_or(defaults.1))
+            },
             chara_bounds: config.get("Game_Chara_Bounds").map(|_|config.rect4("Game_Chara_Bounds",(0,0,0,0)))
                 .filter(|r|r.2>0 && r.3>0),
             genre_pos: config_point("Game_Genre_X", "Game_Genre_Y", (1523.0, 105.0)),
@@ -4781,6 +4827,8 @@ impl GameSkin {
             background_sprite_assets: Vec::new(),
             static_background_sprite_slots: [None; 5],
             static_background_sprite_stream_enabled: false,
+            training_background: None,
+            training_background_ms: None,
             background_up_script_last_ms: None,
             background_down_script_last_ms: None,
             mob_script_last_ms: None,
@@ -4802,6 +4850,47 @@ impl GameSkin {
         };
         skin.prime_background_sprite_assets(dir);
         Ok(skin)
+    }
+
+    /// Training seeks and pauses its chart clock; visual actors keep their own
+    /// continuous epoch. Ordinary gameplay retains the chart clock.
+    fn animation_time_ms(&self, chart_ms: f64) -> f64 {
+        self.training_background_ms.unwrap_or(chart_ms)
+    }
+
+    /// Training replaces the normal Lua scene before gameplay background assets are uploaded.
+    pub fn activate_training(&mut self, root: &std::path::Path) {
+        let config=SkinConfig::load(root).ok();
+        let pair=|key:&str,default:(f32,f32)| {
+            let mut parts=config.as_ref().and_then(|c|c.get(key)).unwrap_or("").split(',')
+                .map(|v|v.trim().parse::<f32>().ok().filter(|v|v.is_finite()));
+            (parts.next().flatten().unwrap_or(default.0),parts.next().flatten().unwrap_or(default.1))
+        };
+        self.training_background=Some(TrainingBackgroundLayout {
+            width:self.resolution.0,up_y:pair("Background_Scroll_Y",(0.0,0.0)).0,
+            down:pair("Game_Training_DownBG",(0.0,self.resolution.1/2.0)),
+        });
+        self.background_up_2nd=None;self.background_up_3rd=None;
+        self.background_up_script=None;self.background_down_script=None;
+        self.mob_script=None;self.mob_sprite_stream_disabled=true;self.footer=None;
+        let mut paths=HashMap::new();
+        self.static_background_sprite_slots=[None;5];
+        let mut load=|filename:&str,index:usize| {
+            let path=root.join("Graphics/5_Game/19_Training").join(filename);
+            let texture=texture::from_file(&path).ok()?;
+            self.static_background_sprite_slots[index]=register_background_sprite_path(&path,&texture,root,&mut self.background_sprite_assets,&mut paths);
+            Some(texture)
+        };
+        self.background_up_1st=load("Background_Up.png",0);
+        self.background_down=load("Down.png",3);
+        // BigTaiko.png is a static Play/Pause guide, separate from the enabled
+        // Android touch drum. Do not display duplicate transport instructions.
+        self.background_down_scroll=None;
+        self.static_background_sprite_stream_enabled=self.static_background_sprite_slots.iter().any(Option::is_some);
+        self.background_sprite_stream_disabled=!self.static_background_sprite_stream_enabled;
+        if let Ok(t)=texture::from_file(&root.join("Graphics/5_Game/6_Taiko/Tokkun_Frame.png")) { self.taiko_frame=Some(t); }
+        if let Ok(t)=texture::from_file(&root.join("Graphics/5_Game/6_Taiko/1P_Background_Tokkun.png")) { self.taiko_background=Some(t); }
+        self.gameplay_background_cache=None; self.gameplay_background_overlay_cache=None; self.gameplay_static_cache=None;
     }
 
     fn prime_background_sprite_assets(&mut self, skin_root: &std::path::Path) {
@@ -4987,6 +5076,7 @@ impl GameSkin {
         self.static_background_sprite_stream_enabled
             .then_some(StaticGameplayBackgroundSpriteWriter {
                 resolution_y: self.resolution.1,
+                training: self.training_background,
                 layers: self.static_gameplay_background_layers(),
             })
     }
@@ -5034,6 +5124,7 @@ impl GameSkin {
         include_mob: bool,
         mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
     ) -> bool {
+        let now_ms=self.animation_time_ms(now_ms);
         if self.static_background_sprite_stream_enabled {
             let mut emitted = 0;
             let complete = self.visit_static_game_background_sprites(
@@ -5183,29 +5274,11 @@ impl GameSkin {
     /// Draw title and genre at OpenTaiko's late `actPanel` layer.
     pub fn draw_game_panel_labels(&mut self, frame: &mut Frame, title: &str, genre: &str, gs: f32) {
         if let Some(font) = self.title_font.as_mut() {
-            let base_size = self.music_name_font_size * gs;
-            let max_width = self.music_name_max_width * gs;
-            let measured = font.measure_text(title, base_size);
-            let size = if measured > max_width && measured > 0.0 {
-                (base_size * max_width / measured).max(1.0)
-            } else {
-                base_size
-            };
-            let right = self.music_name_pos.0 * gs;
-            let top = self.music_name_pos.1 * gs;
-            let title_center = right - font.measure_text(title, size) / 2.0;
-            numbers::draw_outlined_text(
-                font,
-                frame,
-                title,
-                title_center,
-                top,
-                size,
-                self.panel_text_colors.0,
-                self.panel_text_colors.1,
-                2.0 * gs,
-            );
-
+            fonts::draw_panel_text(font, frame, title, self.music_name_pos,
+                (1.0, 0.0), self.music_name_font_size, self.music_name_max_width,
+                self.panel_text_colors, 1.0, gs);
+        }
+        if let Some(font) = self.genre_font.as_mut() {
             if let Some(template) = self.genre_template.as_ref().filter(|_| !genre.trim().is_empty()) {
                 let (gx, gy) = self.genre_pos;
                 template.blit_tinted(
@@ -5220,20 +5293,10 @@ impl GameSkin {
                     template.height as f32 * gs,
                     genre_panel_color(genre),
                 );
-                let text_x = (gx + self.genre_text_offset.0) * gs;
-                let text_y = (gy + self.genre_text_offset.1) * gs;
-                let genre_size = self.genre_text_font_size * gs;
-                numbers::draw_outlined_text(
-                    font,
-                    frame,
-                    genre,
-                    text_x,
-                    text_y,
-                    genre_size,
-                    0xFFFFFFFF,
-                    0xFF202020,
-                    1.5 * gs,
-                );
+                fonts::draw_panel_text(font, frame, genre,
+                    (gx + self.genre_text_offset.0, gy + self.genre_text_offset.1),
+                    (0.5, 0.5), self.genre_text_font_size, 1000.0,
+                    (0xFFFFFFFF, 0xFF000000), 1.0, gs);
             }
         }
     }
@@ -5370,10 +5433,11 @@ impl GameSkin {
         bpm: f32,
         course_index: i32,
     ) {
+        let now_ms=self.animation_time_ms(now_ms);
         let dimensions_changed = cache.width != frame.width || cache.height != frame.height;
         let clock_due = cache
             .last_ms
-            .map(|last| now_ms - last >= 16.0)
+            .map(|last| now_ms < last || now_ms - last >= 16.0)
             .unwrap_or(true);
         let context_changed = cache.is_clear != is_clear
             || cache.is_gogo != is_gogo
@@ -5513,7 +5577,9 @@ impl GameSkin {
         // visible pixel.
         if dimensions_changed || cache.last_ms.is_none() {
             let mut cached = Frame::new(&mut cache.pixels, cache.width, cache.height);
-            if course_index == 6 {
+            if self.training_background.is_some() {
+                cached.fill(0);
+            } else if course_index == 6 {
                 cached.fill(fallback);
             } else {
                 self.draw_game_background_for_course(
@@ -5539,7 +5605,15 @@ impl GameSkin {
             );
             cache.last_ms = Some(now_ms);
         }
-        frame.pixels.copy_from_slice(&cache.pixels);
+        if self.training_background.is_some() {
+            self.draw_game_background_for_course(frame,fallback,gs,now_ms,gauge,is_clear,bpm,is_gogo,course_index);
+            for (dst,&src) in frame.pixels.iter_mut().zip(&cache.pixels) {
+                match src>>24 {
+                    0=>{},255=>*dst=src,
+                    alpha=>*dst=tja_render::blend_colors(*dst,(src>>16)&255,(src>>8)&255,src&255,alpha as f32/255.0),
+                }
+            }
+        } else {frame.pixels.copy_from_slice(&cache.pixels);}
         self.gameplay_static_cache = Some(cache);
     }
 
@@ -5915,7 +5989,6 @@ impl GameSkin {
                 draw_decimal(frame, combo, cx, cy, cs, 0xFFFFFFFF);
             }
             self.draw_score(frame, scene.score, scene.score_pulse_elapsed_ms, gs);
-            self.draw_score_add(frame, scene.score_add, scene.score_add_elapsed_ms, gs);
             if let Some(actor) = scene.balloon_actor.filter(|a| a.phase == 1 && a.kind != tja_core::NoteType::Kusudama) {
                 if let Some(cmd) = self.balloon_rainbow_sprite(actor.elapsed_ms, gs) {
                     self.draw_gameplay_sprite(frame, cmd);
@@ -6323,6 +6396,7 @@ impl GameSkin {
     /// center-based (`t2D中心基準描画`) at `Game_Dancer_X/Y`.
     ///
     fn draw_game_dancer(&mut self, frame: &mut Frame, gs: f32, now_ms: f64, gauge: f32, bpm: f32) {
+        let now_ms = self.animation_time_ms(now_ms);
         let Some(dancer) = self.dancer.as_mut() else {
             return;
         };
@@ -6424,6 +6498,7 @@ impl GameSkin {
         is_gogo: bool,
         is_max: bool,
     ) {
+        let now_ms = self.animation_time_ms(now_ms);
         let Some(chara) = self.chara.as_mut() else {
             return;
         };
@@ -6640,6 +6715,7 @@ impl GameSkin {
         ];
         visit_static_gameplay_background_layout(
             self.resolution.1,
+            self.training_background,
             self.static_gameplay_background_layers(),
             gs,
             now_ms,
@@ -6711,12 +6787,20 @@ impl GameSkin {
     pub fn balloon_rainbow_sprite(&self, elapsed: f32, gs: f32) -> Option<GameplaySpriteDraw> {
         self.roll_skin.rainbow_sprite(elapsed, gs)
     }
+    pub fn has_active_balloon_actor(&self)->bool {self.balloon_actor_active}
     pub fn set_balloon_actor(&mut self, actor: Option<tja_render::BalloonActorDraw>) {
+        let changed=self.balloon_actor.map(|a|(a.kind,a.phase))!=actor.map(|a|(a.kind,a.phase));
+        if changed {
+            self.gameplay_background_cache=None;
+            self.gameplay_background_overlay_cache=None;
+            self.gameplay_static_cache=None;
+        }
         self.balloon_actor = actor;
         self.balloon_actor_active = actor.is_some_and(|actor| self.roll_skin.actor_active(actor));
         self.balloon_actor_offset = actor.map_or((0.0,0.0), |actor|actor.position_offset);
     }
     pub fn set_gameplay_actor_state(&mut self, scene: &tja_render::SceneState) {
+        self.training_background_ms=scene.training_background_ms;
         for script in [&self.background_up_script, &self.background_down_script].into_iter().flatten() {
             if let Err(error) = script.set_gogo_state(scene.gogo) { eprintln!("TjaSkin background context: {error}"); }
         }
@@ -6790,6 +6874,7 @@ impl GameSkin {
     ) -> bool {
         self.roll_skin.visit_hud(hud, gs, visit)
     }
+    pub fn visit_combo_balloon(&self,cue:Option<(i64,f32)>,gs:f32,visit:&mut impl FnMut(GameplaySpriteDraw)->bool)->bool {self.roll_skin.visit_combo(cue,gs,visit)}
     pub fn visit_balloon_actor(
         &self,
         actor: tja_render::BalloonActorDraw,
@@ -7127,7 +7212,8 @@ impl GameSkin {
         }
         let step_x = interval_x * if large { 1.27 } else { 1.0 };
         let step_y = interval_y * if large { 1.27 } else { 1.0 };
-        let source_top = if large { cell_h } else { 0.0 };
+        // Some official skins leave the optional large-number row transparent.
+        let source_top = if large && self.result_number_large_row { cell_h } else { 0.0 };
         let mut draw_digit = |digit: usize, x: f32, y: f32| {
             let source_left = (digit as f32 * cell_w) as usize;
             let source_right = (((digit + 1) as f32 * cell_w) as usize).min(texture.width);
@@ -7152,7 +7238,7 @@ impl GameSkin {
         }
         let mut digits = [0u8; 20];
         let count = decimal_digits(value.max(0) as u64, &mut digits);
-        for (index, digit) in digits[..count].iter().enumerate() {
+        for (index, digit) in digits[..count].iter().rev().enumerate() {
             let offset = index as f32 - 1.5;
             draw_digit(
                 *digit as usize,
@@ -7925,6 +8011,110 @@ mod tests {
 #[cfg(test)]
 mod local_probe {
     #[test]
+    fn training_number_cells_match_pocket_sprite_sheets() {
+        let root=std::path::Path::new("../../app/src/main/assets/skins/pocket-simple");
+        let config=super::SkinConfig::load(root).unwrap();
+        for (name,default) in [("BigNumber",20),("SmallNumber",17)] {
+            let file=std::fs::File::open(root.join(format!("Graphics/5_Game/19_Training/{name}.png"))).unwrap();
+            let reader=png::Decoder::new(file).read_info().unwrap();
+            let cell=config.int2(&format!("Game_Training_{name}_Width"),default);
+            assert_eq!(reader.info().width,cell as u32*10,"{name}: prevent neighbouring digits from entering the crop");
+        }
+    }
+    #[test]
+    fn training_background_moves_under_retained_foreground_at_fixed_song_time() {
+        let root=std::path::Path::new("../../app/src/main/assets/skins/pocket-simple");
+        let mut skin=super::GameSkin::load(root).unwrap();
+        skin.activate_training(root);
+        skin.background_up_1st=Some(tja_render::Texture::from_argb(2,1,vec![0xffff0000,0xff0000ff]));
+        skin.training_background.as_mut().unwrap().up_y=0.0;
+        let layout=tja_render::GameplayLayout::default();
+        let mut first=vec![0;1280*720];let mut second=first.clone();
+        skin.training_background_ms=Some(0.0);
+        skin.draw_gameplay_static(&mut super::Frame::new(&mut first,1280,720),&layout,0xff000000,1.0,2000.0,0.0,false,120.0,false,"","",3,false);
+        skin.training_background_ms=Some(16.0);
+        skin.draw_gameplay_static(&mut super::Frame::new(&mut second,1280,720),&layout,0xff000000,1.0,2000.0,0.0,false,120.0,false,"","",3,false);
+        assert_ne!(first[0],second[0],"cached foreground must not freeze paused background");
+    }
+    #[test]
+    fn training_background_keeps_skin_title_and_matches_cpu_gpu_layers() {
+        for name in ["open-taiko","skins/pocket-simple"] {
+            let root=std::path::Path::new("../../app/src/main/assets").join(name);
+            let mut skin=super::GameSkin::load(&root).unwrap();
+            let title=(skin.music_name_pos,skin.music_name_max_width);
+            skin.activate_training(&root);
+            assert_eq!((skin.music_name_pos,skin.music_name_max_width),title,"training must not reposition the song title");
+            let layout=skin.training_background.unwrap();
+            let writer=skin.static_gameplay_background_sprite_writer().unwrap();
+            let paths=skin.background_sprite_asset_paths().map(str::to_owned).collect::<Vec<_>>();
+            for now in [0.0,16.0,1000.0] {
+                let mut draws=Vec::new();assert!(writer.write(0.5,now,|d|{draws.push(d);true}));
+                let path=|d:&super::GameplaySpriteDraw|paths[d.dynamic_texture_index.unwrap() as usize].as_str();
+                let up=draws.iter().filter(|d|path(d).ends_with("19_Training/Background_Up.png")).collect::<Vec<_>>();
+                assert!(!up.is_empty());assert!(up.iter().all(|d|d.destination.1==layout.up_y*0.5),"no vertical tiling");
+                for (filename,position) in [("Down.png",layout.down)] {
+                    let draw=draws.iter().find(|d|path(d).ends_with(&format!("19_Training/{filename}"))).unwrap();
+                    assert_eq!((draw.destination.0,draw.destination.1),(position.0*0.5,position.1*0.5));
+                }
+                assert!(!draws.iter().any(|d|path(d).ends_with("19_Training/BigTaiko.png")),"no static Play/Pause guide");
+                let w=(skin.resolution.0*0.5) as usize;let h=(skin.resolution.1*0.5) as usize;
+                let mut cpu=vec![0;w*h];let mut gpu=cpu.clone();
+                skin.draw_static_game_background(&mut super::Frame::new(&mut cpu,w,h),0,0.5,now);
+                for draw in draws {assert!(skin.draw_gameplay_sprite(&mut super::Frame::new(&mut gpu,w,h),draw));}
+                assert_eq!(cpu,gpu,"{name}: background CPU/GPU parity at {now}");
+            }
+            skin.background_up_1st=None;skin.static_background_sprite_slots[0]=None;
+            let mut count=0;assert!(skin.static_gameplay_background_sprite_writer().unwrap().write(1.0,0.0,|_|{count+=1;true}));
+            assert_eq!(count,1,"missing upper image must not suppress Down");
+        }
+    }
+
+    #[test]
+    fn game_panel_keeps_title_height_and_centers_box_font_at_skin_coordinates() {
+        fn bounds(pixels: &[u32], width: usize) -> (usize, usize, usize, usize) {
+            let visible: Vec<_> = pixels.iter().enumerate().filter(|(_, p)| **p >> 24 != 0)
+                .map(|(i, _)| (i % width, i / width)).collect();
+            assert!(!visible.is_empty());
+            (visible.iter().map(|p|p.0).min().unwrap(), visible.iter().map(|p|p.1).min().unwrap(),
+             visible.iter().map(|p|p.0).max().unwrap(), visible.iter().map(|p|p.1).max().unwrap())
+        }
+        for name in ["open-taiko", "skins/pocket-simple", "skins/jpn-nijiiro"] {
+            let root = std::path::Path::new("../../app/src/main/assets").join(name);
+            let mut skin = super::GameSkin::load(&root).unwrap();
+            let config = super::SkinConfig::load(&root).unwrap();
+            let fonts = super::SkinFonts::load(&root, &config);
+            assert_eq!(skin.genre_font.as_ref().unwrap().name(), fonts.boxed.as_ref().unwrap().name());
+            for gs in [1.0, 0.75] {
+                skin.music_name_pos = (900.0, 20.0);
+                skin.music_name_max_width = 220.0;
+                let mut short = vec![0; 1000 * 240];
+                let mut long = short.clone();
+                skin.draw_game_panel_labels(&mut super::Frame::new(&mut short,1000,240), "HHH", "", gs);
+                skin.draw_game_panel_labels(&mut super::Frame::new(&mut long,1000,240), &"H".repeat(60), "", gs);
+                let a = bounds(&short,1000); let b = bounds(&long,1000);
+                assert_eq!((a.1,a.3),(b.1,b.3), "{name}: width fitting must keep glyph height");
+                assert!(b.2-b.0 <= (220.0*gs) as usize, "{name}: maximum title width");
+                assert!(a.2 < (900.0*gs) as usize && b.2 < (900.0*gs) as usize);
+                assert!(a.1 < (45.0*gs) as usize, "{name}: final texture has no top padding");
+
+                // Isolate the text from its panel image and from the main font.
+                skin.genre_template = Some(tja_render::Texture::from_argb(1,1,vec![0]));
+                skin.genre_pos = (500.0, 100.0);
+                skin.genre_text_offset = (0.0, 0.0);
+                let main = skin.title_font.take();
+                let mut genre = vec![0;1000*240];
+                skin.draw_game_panel_labels(&mut super::Frame::new(&mut genre,1000,240), "", "アニメ", gs);
+                let g = bounds(&genre,1000);
+                assert!((g.1+g.3) as f32/2.0 < 100.0*gs,
+                    "{name}: bottom padding participates in texture centering: {g:?}");
+                assert!(((g.0+g.2) as f32/2.0-500.0*gs).abs()<5.0*gs,
+                    "{name}: genre horizontal center");
+                skin.title_font = main;
+            }
+        }
+    }
+
+    #[test]
     fn yuberz_skin_keeps_hardware_hud_with_optional_combo_huge_missing() {
         let skin = super::GameSkin::load(std::path::Path::new(
             "../../app/src/main/assets/skins/yuberz-opentaiko",
@@ -8176,6 +8366,18 @@ mod local_probe {
         }
     }
 
+    #[test]
+    fn normal_combo_odd_padding_uses_reference_integer_halves() {
+        let mut skin=super::GameSkin::load(std::path::Path::new("../../app/src/main/assets/skins/pocket-simple")).unwrap();
+        skin.combo_padding=(51.,45.,37.);
+        for value in [12,1234,123456] {
+            let mut draws=Vec::new();
+            assert!(skin.visit_combo_sprites(value,1.,ComboAnimationFrame::default(),2,|d|{draws.push(d);true}));
+            let digit=draws.iter().find(|d|matches!(d.texture,super::GameplaySpriteTexture::Combo|super::GameplaySpriteTexture::ComboMidium|super::GameplaySpriteTexture::ComboBig|super::GameplaySpriteTexture::ComboHuge)).unwrap();
+            let expected=match value {12=>skin.combo_pos.0+25.,1234=>skin.combo_ex4_pos.0+18.+37.,_=>skin.combo_ex4_pos.0+18.+74.};
+            assert_eq!(digit.destination.0+digit.destination.2/2.,expected);
+        }
+    }
     #[test]
     fn combo_sheets_switch_at_50_and_300_and_long_numbers_keep_reference_height() {
         let dir = std::path::Path::new("../../app/src/main/assets/skins/pocket-simple");
@@ -9274,6 +9476,31 @@ function draw() func:DrawGraph(0, 0, "tiles/ground.png") end
     /// before the frame pick, so the last motion entry never shows;
     /// CActImplCharacter loops through every motion entry instead.
     #[test]
+    fn training_character_and_dancer_keep_animating_after_rewind() {
+        let mut skin = nijiiro_skin();
+        let mut first = vec![0u32; 1280 * 720];
+        skin.training_background_ms = Some(1000.0);
+        skin.draw_gameplay_characters(&mut Frame::new(&mut first,1280,720),1.0,20000.0,0.0,false,120.0,false);
+        skin.draw_game_dancer(&mut Frame::new(&mut first,1280,720),1.0,20000.0,0.0,120.0);
+        let before_character = skin.chara.as_ref().unwrap().legacy_counters;
+        let before_dancer = skin.dancer.as_ref().unwrap().counter;
+        let mut after = vec![0u32; 1280 * 720];
+        for step in 1..=6 {
+            after.fill(0);
+            skin.training_background_ms = Some(1000.0 + step as f64 * 100.0);
+            skin.draw_gameplay_characters(&mut Frame::new(&mut after,1280,720),1.0,1000.0+step as f64*100.0,0.0,false,120.0,false);
+            skin.draw_game_dancer(&mut Frame::new(&mut after,1280,720),1.0,1000.0+step as f64*100.0,0.0,120.0);
+        }
+        assert_ne!(skin.chara.as_ref().unwrap().legacy_counters,before_character,"rewinding must not freeze the character until song time catches up");
+        assert_ne!(skin.dancer.as_ref().unwrap().counter,before_dancer,"dancer must use the same continuous animation clock");
+        assert_ne!(first,after,"actual actor pixels must change after rewind");
+        let before_pause = skin.chara.as_ref().unwrap().legacy_counters;
+        skin.training_background_ms = Some(1900.0);
+        skin.draw_gameplay_characters(&mut Frame::new(&mut after,1280,720),1.0,1600.0,0.0,false,120.0,false);
+        assert_ne!(skin.chara.as_ref().unwrap().legacy_counters,before_pause,"character must animate with fixed chart time while training is paused");
+    }
+
+    #[test]
     fn dancer_and_character_frames_follow_the_bpm_counter() {
         assert!((advance_beat_counter(0.0, 120.0, 1.0, 15.0) - 2.0 / 15.0).abs() < 1e-6);
         assert_eq!(
@@ -9441,6 +9668,30 @@ function draw() func:DrawGraph(0, 0, "tiles/ground.png") end
         scene.character_misses = 0;
         skin.set_gameplay_actor_state(&scene);
         assert_eq!(draw(&mut skin, 2300.0, false, false), 0xFF000009, "Return");
+    }
+
+    #[test]
+    fn judgement_meter_uses_small_digits_when_optional_large_row_is_empty() {
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let mut skin=GameSkin::load(&root).unwrap();
+        skin.result_number_large_row=false;
+        let numbers=Texture::from_argb(44,8,(0..352).map(|i|if i<176 {0xFFFFFFFF} else {0}).collect());
+        let mut pixels=vec![0;40*8];
+        skin.draw_game_number(&mut Frame::new(&mut pixels,40,8),&numbers,0,(10.,0.),4.,0.,true,false,1.);
+        assert!(pixels.contains(&0xFFFFFFFF));
+    }
+
+    #[test]
+    fn judgement_meter_multidigit_counts_read_left_to_right() {
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let skin=GameSkin::load(&root).unwrap();
+        let numbers=Texture::from_argb(44,8,(0..352).map(|i|0xFF000000|(((i%44/4+1) as u32)<<8)|1).collect());
+        let mut pixels=vec![0;40*8];
+        skin.draw_game_number(&mut Frame::new(&mut pixels,40,8),&numbers,123,(16.,0.),4.,0.,false,false,1.);
+        // OpenTaiko anchors the least significant digit at the right edge.
+        assert_eq!(pixels[2*40+15],0xFF000201);
+        assert_eq!(pixels[2*40+19],0xFF000301);
+        assert_eq!(pixels[2*40+23],0xFF000401);
     }
 
     #[test]

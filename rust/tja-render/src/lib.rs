@@ -1923,6 +1923,8 @@ pub struct RunnerDraw {pub x:f32,pub elapsed_ms:f32,pub miss:bool,pub seed:u32}
 
 #[derive(Clone)]
 pub struct SceneState {
+    /// Independent training background clock; notes continue to use audio time.
+    pub training_background_ms: Option<f64>,
     pub runners: Vec<RunnerDraw>,
     /// (previous route, target route, audio-clock age in milliseconds).
     pub branch: Option<(i32, i32, f32)>,
@@ -1955,6 +1957,7 @@ pub struct SceneState {
     /// CStage Chara_MissCount, independent of score counters and rolls.
     pub character_misses: u32,
     pub combo_animation: ComboAnimationFrame,
+    pub combo_balloon: Option<(i64,f32)>,
     /// Current score shown by the gameplay skin.
     pub score: u64,
     /// CActImplScore bounce counter age (13ms steps); absent before any add.
@@ -2096,6 +2099,7 @@ pub const GAMEPLAY_DRAW_ORDER: [GameplayLayer; 7] = [
 impl SceneState {
     pub fn empty() -> SceneState {
         SceneState {
+            training_background_ms: None,
             branch: None,
             runners: Vec::new(),
             judge_popups: Vec::new(),
@@ -2116,6 +2120,7 @@ impl SceneState {
             combo: 0,
             character_misses: 0,
             combo_animation: ComboAnimationFrame::default(),
+            combo_balloon:None,
             score: 0,
             score_rank_elapsed_ms: [None; 7],
             score_add: 0,
@@ -2158,6 +2163,7 @@ impl SceneState {
         self.gogo_effect = None;
         self.combo = 0;
         self.combo_animation = ComboAnimationFrame::default();
+        self.combo_balloon=None;
         self.score = 0;
         self.score_rank_elapsed_ms = [None; 7];
         self.score_add = 0;

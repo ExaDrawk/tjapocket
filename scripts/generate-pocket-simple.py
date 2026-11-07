@@ -7,8 +7,7 @@ from pathlib import Path
 import math
 import colorsys
 import shutil
-import struct
-import wave
+import runpy
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +22,10 @@ COURSES = (("かんたん", "#dc6949"), ("ふつう", "#6c9d4c"),
 FONT = REFERENCE / "Fonts/NotoSansJP-Medium.ttf"
 GOLD = "#e6b83d"
 CANVAS = (1280, 720)
+JUDGE_METER_CONFIG = dict(Game_Judge_Meter="8,418",Game_Judge_Meter_Perfect="115,493",
+    Game_Judge_Meter_Good="115,545",Game_Judge_Meter_Miss="115,597",Game_Judge_Meter_Roll="115,649",
+    Game_Judge_Meter_HitRate="197,430",Game_Judge_Meter_PerfectRate="197,493",
+    Game_Judge_Meter_GoodRate="197,545",Game_Judge_Meter_MissRate="197,597")
 NOTE_CELL = 130
 JUDGE_CENTER = (414, 256)
 JUDGE_ORIGIN = tuple(v-NOTE_CELL//2 for v in JUDGE_CENTER)
@@ -94,12 +97,32 @@ def panel(draw, size):
     draw.rounded_rectangle((2, 2, w-3, h-3), radius=16, fill="white", outline=INK, width=3)
 
 
+def nameplate_artwork():
+    def base(draw,size):
+        # Row 3 is always visible; row 7 is only the optional dan background.
+        draw.rounded_rectangle((1,3*54+1,218,3*54+52),8,fill="white",outline=INK,width=2)
+    image("NamePlate.png",(220,648),base)
+
+
+def combo_balloon_artwork():
+    def plate(draw,size):
+        for i,scale in enumerate((0.82,0.92,1.0)):
+            left=i*270+135-125*scale
+            draw.rounded_rectangle((left,8,i*270+135+125*scale,112),14,fill="white",outline=INK,width=2)
+    image("5_Game/11_Balloon/Combo_1P.png",(810,120),plate)
+    def numbers(draw,size):
+        for row in range(2):
+            for i in range(10):label(draw,(i*40+20,row*48+24),str(i),36)
+        label(draw,(60,112),"コンボ",22)
+    image("5_Game/11_Balloon/Number_Combo.png",(400,128),numbers)
+
+
 def digits(path, cell, rows=1, columns=11, fill=INK, stroke=0):
     w, h = cell
     def paint(draw, size):
         for row in range(rows):
             for col in range(columns):
-                word = str(col) if col < 10 else "+" if path.endswith(("Score.png", "Score_1P.png")) else ""
+                word = str(col) if col < 10 else "+" if path.endswith(("Score.png", "Score_1P.png")) else "%" if path=="6_Result/Number.png" else ""
                 label(draw, (col*w+w/2, row*h+h/2), word, int(h*.78), fill, stroke)
     image(path, (w*columns, h*rows), paint)
 
@@ -131,13 +154,23 @@ def crown_mark(draw, center, size, state, flash=0):
             t=step/8
             shape.append(tuple((1-t)**2*ends[0][axis]+2*t*(1-t)*vertex[axis]+t*t*ends[1][axis] for axis in (0,1)))
     draw.polygon(shape,fill=fill)
+    if state == 2:
+        # Clip a continuous spectrum to the same rounded silhouette as silver/gold.
+        factor = draw.factor
+        left, top = math.floor(cx-w/2), math.floor(cy-h/2)
+        width, height = math.ceil(w*factor), math.ceil(h*factor)
+        rainbow = Image.new("RGBA", (width,height))
+        pixels = rainbow.load()
+        for y in range(height):
+            for x in range(width):
+                hue = .82*max(0, min(1, (y/max(1,height-1)-.30)/.64))
+                rgb = colorsys.hsv_to_rgb(hue, .70 if not flash else .55, 1.0)
+                pixels[x,y] = tuple(round(channel*255) for channel in rgb)+(255,)
+        mask = Image.new("L", rainbow.size)
+        ImageDraw.Draw(mask).polygon([((x-left)*factor,(y-top)*factor) for x,y in shape],fill=255)
+        draw.draw._image.paste(rainbow,(left*factor,top*factor),mask)
     draw.line((*shape,shape[0]),fill=INK,width=max(1.4,w*.035),joint="curve")
     draw.line((point(.19,.76),point(.81,.76)),fill=INK,width=max(1.2,w*.027))
-    if state==2:
-        for x,y,color in ((.22,.51,RED),(.5,.38,BLUE),(.78,.51,RED)):
-            r=w*.065
-            px,py=point(x,y)
-            draw.ellipse((px-r,py-r,px+r,py+r),fill=color)
 
 
 def rank_mark(draw, center, diameter, rank, flash=0):
@@ -218,12 +251,13 @@ def round_note(draw, cx, cy, radius, color):
 def roll_strip(draw, x, radius, color):
     """OpenTaiko's head/body/tail columns, each 130 pixels wide."""
     top, bottom = 65-radius, 65+radius
+    # One capsule silhouette keeps the straight outline tangent to the end cap.
+    # A centred line stroke extended outside the arc and left a step at this seam.
+    draw.rectangle((x+130,top,x+260,bottom),fill=INK)
+    draw.ellipse((x+260-radius,top,x+260+radius,bottom),fill=INK)
+    draw.rectangle((x+130,top+3,x+260,bottom-3),fill=color)
+    draw.ellipse((x+260-radius+3,top+3,x+260+radius-3,bottom-3),fill=color)
     round_note(draw,x+64,65,radius,color)
-    draw.rectangle((x+130,top,x+260,bottom),fill=color)
-    draw.line((x+130,top,x+260,top),fill=INK,width=3)
-    draw.line((x+130,bottom,x+260,bottom),fill=INK,width=3)
-    draw.pieslice((x+260-radius,top,x+260+radius,bottom),270,90,fill=color)
-    draw.arc((x+260-radius,top,x+260+radius,bottom),270,90,fill=INK,width=3)
 
 
 def balloon_body(draw, mouth, bounds, color, neck=10):
@@ -315,7 +349,6 @@ def balloon_artwork():
         image(f"5_Game/11_Balloon/Breaking_{phase}.png",(280,280),lambda d,s,phase=phase: breaking(d,s,phase))
     def counter(draw,size):
         draw.rounded_rectangle((5,52,190,132),20,fill="#FFF5E5",outline=INK,width=4)
-        draw.polygon(((165,54),(179,33),(181,56)),fill="#FFF5E5",outline=INK,width=3)
         label(draw,(99,28),"あと",25,INK)
     image("5_Game/11_Balloon/Balloon.png",(200,160),counter)
     def roll(draw,size):
@@ -522,12 +555,18 @@ def generate_notes():
             radius = 35 if col < 3 else 53
             cx = col*NOTE_CELL+NOTE_CELL//2-1
             round_note(draw,cx,65,radius,color)
-        for first, radius in ((5,35),(8,53)):
-            roll_strip(draw, first*NOTE_CELL, radius, "#f1be38")
         balloon_note(draw, 11*NOTE_CELL)
     image("5_Game/Notes.png", (13*NOTE_CELL,NOTE_CELL), notes)
     target = DEST/"Graphics/5_Game/Notes.png"
     row = Image.open(target).convert("RGBA")
+    # Supersample each capsule together so its straight body and curved cap
+    # share the same coverage at their boundary; retain the other note artwork.
+    for first,radius in ((5,35),(8,53)):
+        factor=8
+        strip=Image.new("RGBA",(3*NOTE_CELL*factor,NOTE_CELL*factor))
+        roll_strip(SmoothDraw(ImageDraw.Draw(strip),factor),0,radius,"#f1be38")
+        strip=strip.convert("RGBa").resize((3*NOTE_CELL,NOTE_CELL),Image.Resampling.BOX).convert("RGBA")
+        row.paste(strip,(first*NOTE_CELL,0))
     # The body is stretched by the renderer. Atlas resampling against the
     # transparent head cell must not turn its boundary into a translucent band.
     for column in (6,9):
@@ -642,6 +681,32 @@ function draw(player)
     func:DrawGraphCenter(814, 256, "Rays.png")
 end
 ''',encoding="utf-8")
+
+
+def judge_meter_artwork():
+    def paint(draw,size):
+        draw.rounded_rectangle((1,1,size[0]-2,size[1]-2),8,fill="#edf3f5",outline="#c7d8df",width=2)
+        label(draw,(70,28),"叩けた率",16)
+        for y,text,color in ((91,"良",RED),(143,"可",BLUE),(195,"不可",INK),(247,"連打",INK)):
+            label(draw,(34,y),text,18,color)
+    image("5_Game/Judge_Meter.png",(328,286),paint)
+
+
+def training_artwork():
+    image("5_Game/19_Training/Down.png", (1280,360), lambda d,s: d.rectangle((0,0,*s),fill=PAPER))
+    image("5_Game/19_Training/Background_Up.png", (1280,180), lambda d,s: d.rectangle((0,0,*s),fill=PAPER))
+    image("5_Game/19_Training/BigTaiko.png", (1,1), lambda d,s: None)
+    for name,color in (("Red",RED),("White","#c6d9e1")):
+        image(f"5_Game/19_Training/ProgressBar_{name}.png",(900,12),lambda d,s,c=color:d.rounded_rectangle((0,0,900,12),5,fill=c))
+    image("5_Game/19_Training/GoGoRange.png",(8,3),lambda d,s:d.rectangle((0,0,*s),fill=GOLD),supersample=1)
+    image("5_Game/19_Training/GoGoPoint.png",(14,16),lambda d,s:d.polygon(((0,16),(7,0),(14,16)),fill=GOLD))
+    image("5_Game/19_Training/JumpPoint.png",(14,18),lambda d,s:d.polygon(((0,0),(14,0),(7,18)),fill=BLUE))
+    image("5_Game/19_Training/Speed_Measure.png",(330,50),lambda d,s:[label(d,(35,28),"x",19),label(d,(108,28),".",19),label(d,(165,28),"小節",18),label(d,(272,28),"/",19)])
+    image("5_Game/19_Training/BigNumber.png",(200,30),lambda d,s:[label(d,(i*20+10,15),str(i),25) for i in range(10)])
+    image("5_Game/19_Training/SmallNumber.png",(170,23),lambda d,s:[label(d,(i*17+8,11),str(i),19) for i in range(10)])
+    for source,target in (("1P_Frame.png","Tokkun_Frame.png"),("1P_Background.png","1P_Background_Tokkun.png")):
+        original=DEST / "Graphics/5_Game/6_Taiko" / source
+        if original.exists(): shutil.copyfile(original,original.with_name(target))
 
 
 def main():
@@ -850,6 +915,8 @@ Result_Soul_Fire_Y=144
                   Game_Taiko_Background_X="0",Game_Taiko_Background_Y="191",
                   Game_PuchiChara_BalloonX="340",Game_PuchiChara_BalloonY="105",
                   NamePlate_Title_Offset="110,25",NamePlate_Dan_Offset="38,48",NamePlate_Name_Offset_Full="142,48",
+                  NamePlate_Name_Offset_Normal="110,36",NamePlate_Name_Offset_WithTitle="110,48",
+                  NamePlate_Name_Width_Normal="180",NamePlate_Font_Name_Size_Normal="15",
                   NamePlate_Font_Title_Size="10",NamePlate_Font_Dan_Size="11",NamePlate_Font_Name_Size_WithTitle="12")
     config.update(Game_Effect_NotesFlash="64,64,12",Game_Score_Add_Plus="1",Game_Judge_Overlap="0",
                   SongSelect_Bar_SubTitle_Offset="316,65",Result_Gauge_Rect="0,0,487,35",
@@ -919,8 +986,8 @@ Result_Soul_Fire_Y=144
                   Result_Gauge_Base_X="137",Result_Gauge_Base_Y="160",Result_Gauge_ClearText_X="496",Result_Gauge_ClearText_Y="138",
                   Result_Soul_Text_X="656",Result_Soul_Text_Y="177",Result_Soul_Fire_X="656",Result_Soul_Fire_Y="177")
     config.update(Game_Chara_X="0",Game_Chara_Balloon_X="0",Result_NamePlate_X="110")
-    config.update(Game_Balloon_Number_Centered="1",Game_Balloon_Roll_Number_X="357",
-                  Game_Balloon_Roll_Number_Y="126",Game_Balloon_Balloon_Number_X="481",Game_Balloon_Balloon_Number_Y="204",
+    config.update(Game_Balloon_Roll_Number_X="298",
+                  Game_Balloon_Roll_Number_Y="126",Game_Balloon_Balloon_Number_X="426",Game_Balloon_Balloon_Number_Y="204",
                   SongLoading_Transition="fade",
                   SongLoading_Plate_X="640",SongLoading_Plate_Y="350",SongLoading_Plate_ReferencePoint="Center",
                   SongLoading_Title_ReferencePoint="Center",SongLoading_SubTitle_ReferencePoint="Center",
@@ -935,6 +1002,28 @@ Result_Soul_Fire_Y=144
     for key, shift in (("SongSelect_Difficulty_Crown_1P_X",6), ("SongSelect_Difficulty_Crown_1P_Y",5),
                        ("SongSelect_Difficulty_ScoreRank_1P_X",5), ("SongSelect_Difficulty_ScoreRank_1P_Y",4)):
         config[key] = ",".join(str(float(v)-shift) for v in config[key].split(","))
+    combo_balloon_artwork()
+    # Author INI anchors for OpenTaiko's draw formula; no renderer-only centering.
+    # Center the visible digit + label block inside the bubble, including
+    # the font's actual ink margins rather than the atlas cell padding.
+    combo_center = (220+270/2, 30+120/2)
+    atlas = Image.open(DEST / "Graphics/5_Game/11_Balloon/Number_Combo.png")
+    digit_boxes = [atlas.crop((i*40,0,(i+1)*40,48)).getbbox() for i in range(10)]
+    digit_top, digit_bottom = min(b[1] for b in digit_boxes), max(b[3] for b in digit_boxes)
+    label_box = atlas.crop((0,96,120,128)).getbbox()
+    digit_height, label_height = digit_bottom-digit_top, label_box[3]-label_box[1]
+    group_top = combo_center[1]-(digit_height+10+label_height)/2
+    digit_y = group_top-digit_top
+    label_x = round(combo_center[0]-(label_box[0]+label_box[2])/2)
+    label_y = group_top+digit_height+10-label_box[1]
+    config.update(Game_Balloon_Combo_X="220",Game_Balloon_Combo_Y="30",
+                  Game_Balloon_Combo_Number_X=f"{combo_center[0]-36*2-40/2:g}",Game_Balloon_Combo_Number_Y=f"{digit_y:g}",
+                  Game_Balloon_Combo_Number_Ex_X=f"{combo_center[0]-36*2.5-40/2:g}",Game_Balloon_Combo_Number_Ex_Y=f"{digit_y:g}",
+                  Game_Balloon_Combo_Number_Size="40,48",Game_Balloon_Combo_Number_Interval="36,0",
+                  Game_Balloon_Combo_Text_X=f"{label_x:g}",Game_Balloon_Combo_Text_Y=f"{label_y:g}",
+                  Game_Balloon_Combo_Text_Ex_X=f"{label_x:g}",Game_Balloon_Combo_Text_Ex_Y=f"{label_y:g}",
+                  Game_Balloon_Combo_Text_Rect="0,96,120,32")
+    config.update(JUDGE_METER_CONFIG)
     (DEST / "SkinConfig.ini").write_text("\n".join(f"{k}={v}" for k,v in config.items())+"\n", encoding="utf-8")
     (DEST / "TjaPocketSkin.ini").write_text("id=pocket-simple\nname=Pocket Simple\ninstallDirectory=skins/pocket-simple\ndefault=true\n", encoding="utf-8")
     (DEST / "TjaPocketConfig.ini").write_text("[TjaPocket]\nfont_locale=ja\nfont_main=Fonts/NotoSansJP-Medium.ttf\nfont_box=Fonts/NotoSansJP-Medium.ttf\ntouch_drum_visible=1\n", encoding="utf-8")
@@ -975,15 +1064,13 @@ show_adlib=false
     for path in ("3_SongSelect/Background.png", "6_Result/Background.png"):
         image(path, (1280,720), lambda d,s: d.rectangle((0,0,1280,8), fill=RED), PAPER)
     loading_artwork()
-    def nameplates(draw,size):
-        draw.rounded_rectangle((1,7*54+1,218,7*54+52),8,fill="white",outline=INK,width=2)
-    image("NamePlate.png",(220,648),nameplates)
+    nameplate_artwork()
     image("Modules/NamePlate/Textures/Base.png",(330,81),panel)
     for name in ("1P.png", "Dan_Base.png", "Title/0/0.png"):
         image("Modules/NamePlate/Textures/"+name,(1,1),lambda d,s: None)
     def list_background(draw,size):
         draw.rectangle((0,0,1280,5),fill=RED)
-        label(draw,(204,57),"曲をえらぶ",30)
+        label(draw,(130,57),"曲をえらぶ",30)
         draw.line((40,90,1240,90),fill="#CDDEE5",width=1)
     image("3_SongSelect/List_Background.png",CANVAS,list_background,PAPER)
     image("3_SongSelect/Song_Panel/Song_Panel_Song.png",CANVAS,
@@ -1052,8 +1139,8 @@ show_adlib=false
     image("5_Game/6_Taiko/1P_Background.png",(JUDGE_ORIGIN[0],LANE_SUB_Y+LANE_SUB_HEIGHT-JUDGE_ORIGIN[1]),lambda d,s:None,"#CEDFE9")
     image("5_Game/6_Taiko/Don.png",(120,120),lambda d,s: d.ellipse((19,19,100,100),fill=RED))
     image("5_Game/6_Taiko/Ka.png",(120,120),lambda d,s: d.ellipse((5,5,114,114),outline=BLUE,width=12))
-    digits("5_Game/6_Taiko/Score.png",(26,34))
-    digits("5_Game/6_Taiko/Score_1P.png",(26,34),columns=11)
+    digits("5_Game/6_Taiko/Score.png",(26,34),fill="white",stroke=1)
+    digits("5_Game/6_Taiko/Score_1P.png",(26,34),columns=11,fill="white",stroke=1)
     for name in ("Combo.png", "Combo_Big.png"):
         digits("5_Game/6_Taiko/"+name,(40,48),columns=10,fill="white",stroke=2)
     image("5_Game/6_Taiko/Combo_Text.png",(100,24),lambda d,s: label(d,(50,12),"コンボ",18,"white",1))
@@ -1113,14 +1200,10 @@ show_adlib=false
     gauge_artwork()
     play_options_artwork()
     balloon_artwork()
-    character_artwork()
-    # Short, synthesized drum transients; no large music loops or video.
-    sound = DEST / "Sounds/Taiko"
-    sound.mkdir(parents=True, exist_ok=True)
-    for name,frequency in (("dong.wav",160),("ka.wav",1300)):
-        with wave.open(str(sound / name),"wb") as output:
-            output.setparams((1,2,48000,0,"NONE","not compressed"))
-            output.writeframes(b"".join(struct.pack("<h",int(22000*math.sin(2*math.pi*frequency*i/48000)*math.exp(-i/650))) for i in range(4800)))
+    training_artwork()
+    judge_meter_artwork()
+    # Character artwork is a local design fixture, excluded from distribution.
+    runpy.run_path(str(ROOT / "scripts/generate-pocket-sounds.py"))["generate"](DEST / "Sounds")
     # Retire known output of earlier generator revisions only.
     for old in (DEST / "Sounds/dong.wav", DEST / "Sounds/ka.wav", DEST / "Sounds/Taiko/don.wav", DEST / "Graphics/5_Game/7_Gauge/1P_Clear.png",
                 DEST / "Fonts/MPLUSRounded1c-Medium.ttf", DEST / "Fonts/MPlusRounded1c.txt"):

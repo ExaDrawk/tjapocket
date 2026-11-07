@@ -2,12 +2,13 @@
 name = "tja-app"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 
 [lib]
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
+serde_json = "1"
 tja-core = { path = "../tja-core" }
 tja-audio = { path = "../tja-audio" }
 tja-input = { path = "../tja-input" }

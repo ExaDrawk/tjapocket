@@ -1080,18 +1080,14 @@ mod tests {
     }
 
     #[test]
-    fn genre_background_clock_pauses_and_resumes_at_the_same_position() {
+    fn genre_background_clock_keeps_advancing_after_song_selection() {
         let mut skin = SelectSkin::empty();
 
-        assert_eq!(skin.background_elapsed_ms(1_000.0, false), 0.0);
-        assert_eq!(skin.background_elapsed_ms(1_300.0, true), 300.0);
-        assert_eq!(skin.background_elapsed_ms(1_800.0, true), 300.0);
-        assert_eq!(skin.background_elapsed_ms(2_000.0, false), 300.0);
-        assert_eq!(skin.background_elapsed_ms(2_050.0, false), 350.0);
-        assert_eq!(skin.background_elapsed_ms(2_060.0, true), 360.0);
-        assert_eq!(skin.background_elapsed_ms(3_060.0, true), 360.0);
-        assert_eq!(skin.background_elapsed_ms(3_100.0, false), 360.0);
-        assert_eq!(skin.background_elapsed_ms(3_125.0, false), 385.0);
+        assert_eq!(skin.background_elapsed_ms(1_000.0), 0.0);
+        assert_eq!(skin.background_elapsed_ms(1_300.0), 300.0);
+        assert_eq!(skin.background_elapsed_ms(1_800.0), 800.0);
+        assert_eq!(skin.background_elapsed_ms(2_000.0), 1_000.0);
+        assert_eq!(skin.background_elapsed_ms(3_125.0), 2_125.0);
     }
 
     #[test]
@@ -1898,8 +1894,6 @@ pub struct SelectSkin {
     timer_position: (f32, f32),
     timer_interval: (f32, f32),
     select_epoch_ms: Option<f64>,
-    background_pause_started_ms: Option<f64>,
-    background_paused_total_ms: f64,
     selection_hud: SelectionHud,
     bpm_number: Option<Texture>,
     frame_score: Option<Texture>,
@@ -2111,8 +2105,6 @@ impl SelectSkin {
             timer_position: (1722.0, 86.0),
             timer_interval: (62.0, 0.0),
             select_epoch_ms: None,
-            background_pause_started_ms: None,
-            background_paused_total_ms: 0.0,
             selection_hud: SelectionHud::empty(),
             bpm_number: None,
             frame_score: None,
@@ -2442,14 +2434,19 @@ impl SelectSkin {
             tower_script = None;
         }
 
-        let fonts = SkinFonts::load(dir, &config);
+        // Both assets are needed for the first frame, but can load independently.
+        let (fonts, puchi) = std::thread::scope(|scope| {
+            let puchi = scope.spawn(|| crate::puchi::PuchiChara::load(dir, &config));
+            let fonts = SkinFonts::load(dir, &config);
+            (fonts, puchi.join().expect("puchi asset loader panicked"))
+        });
         let title_font = fonts.main;
         let box_font = fonts.boxed;
 
         Ok(SelectSkin {
             menu_assets: crate::menu_assets::MenuAssets::load(dir,&config),
             menu_character: crate::menu_character::MenuCharacter::load(dir, &config),
-            puchi: crate::puchi::PuchiChara::load(dir, &config),
+            puchi,
             menu_epoch_ms: None,
             resolution: config.resolution(),
             background: texture::from_file(&base.join("Background.png"))
@@ -2470,8 +2467,6 @@ impl SelectSkin {
             timer_position: config_pair("SongSelect_Timer", (1722.0, 86.0)),
             timer_interval: config_pair("SongSelect_Timer_Interval", (62.0, 0.0)),
             select_epoch_ms: None,
-            background_pause_started_ms: None,
-            background_paused_total_ms: 0.0,
             selection_hud: SelectionHud::load(dir, &config),
             bpm_number: optional(base.join("Bpm_Number.png")),
             frame_score: optional(base.join("Frame_Score.png")),
@@ -3525,17 +3520,9 @@ impl SelectSkin {
         self.draw_animated_with_preimage(frame, gs, songs, cursor, now_ms, animation, None);
     }
 
-    fn background_elapsed_ms(&mut self, now_ms: f64, difficulty_active: bool) -> f64 {
+    fn background_elapsed_ms(&mut self, now_ms: f64) -> f64 {
         let select_epoch_ms = *self.select_epoch_ms.get_or_insert(now_ms);
-        if difficulty_active {
-            let pause_started_ms = *self.background_pause_started_ms.get_or_insert(now_ms);
-            (pause_started_ms - select_epoch_ms - self.background_paused_total_ms).max(0.0)
-        } else {
-            if let Some(pause_started_ms) = self.background_pause_started_ms.take() {
-                self.background_paused_total_ms += (now_ms - pause_started_ms).max(0.0);
-            }
-            (now_ms - select_epoch_ms - self.background_paused_total_ms).max(0.0)
-        }
+        (now_ms - select_epoch_ms).max(0.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3549,8 +3536,7 @@ impl SelectSkin {
         animation: SelectAnimation,
         selected_preimage: Option<&std::path::Path>,
     ) {
-        let background_elapsed_ms =
-            self.background_elapsed_ms(now_ms, animation.difficulty_counter.is_some());
+        let background_elapsed_ms = self.background_elapsed_ms(now_ms);
         let content_opacity = animation
             .difficulty_counter
             .map_or(1.0, difficulty_content_opacity);
@@ -3907,7 +3893,7 @@ impl SelectSkin {
                 if scrolling.is_none() {
                     if let Some(song) = songs.get(cursor) {
                         if song.kind == SongBarKind::Box {
-                            self.menu_assets.folder(frame,&song.box_character,gs,center_progress,center_open.map(|open|i32::from(open.counter)));
+                            self.menu_assets.folder(frame,&song.box_character,gs,center_progress,box_transition.map(|_|box_value as i32));
                         }
                         if song.kind == SongBarKind::Song {
                             let show_cards = center_open
@@ -4637,11 +4623,8 @@ impl SelectSkin {
             // OpenTaiko keeps the Ura card at the Oni slot while Omote exists
             // and drives its opacity from ctScoreFrameAnime instead.
             let switching_ura = self.list_rect.is_none() && course == 4 && song.levels[3] >= 0;
-            let alpha = if switching_ura {
-                score_frame_anime.map_or(0.0, score_frame_breathing)
-            } else {
-                opacity
-            };
+            let ura_alpha=score_frame_anime.map_or(0.0,score_frame_breathing);
+            let alpha = if switching_ura {opacity*ura_alpha} else {opacity};
             let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
             if alpha == 0 {
                 continue;
@@ -4665,7 +4648,12 @@ impl SelectSkin {
                 alpha as f32 / 255.0,
                 0x00FF_FFFF,
             );
-            if song.metadata.branches[course] { self.menu_assets.branch(frame,(x,y),gs,false,alpha as f32/255.); }
+            if song.metadata.branches[course] {
+                // Omote and Ura occupy one card. Retire the underlying mark as
+                // Ura appears so an Omote-only branch label cannot leak through.
+                let branch_alpha=if self.list_rect.is_none() && course==3 && song.levels[4]>=0 {1.-ura_alpha}else{1.};
+                self.menu_assets.branch(frame,(x,y),gs,false,alpha as f32/255.*branch_alpha);
+            }
             let level_x = self
                 .level_number_x
                 .get(displaying)

@@ -76,6 +76,8 @@ pub fn round_gauge_delta(value: f64, mode: GaugeIncreaseMode) -> f64 {
 
 #[derive(Clone, Debug, Default)]
 pub struct GameSettings {
+    /// Explicit scoring rules; None keeps the chart/OpenTaiko legacy contract.
+    pub scoring: Option<ScoringRules>,
     /// Base scroll speed multiplier (user setting, 0.5..4.0).
     pub scroll_speed: f32,
     /// Positive values make the judged time later to compensate for input latency.
@@ -90,6 +92,8 @@ pub struct GameSettings {
     pub shinuchi_mode: bool,
     /// Override windows; None = derive from SCOREMODE.
     pub windows_override: Option<(f64, f64, f64)>,
+    /// False follows OpenTaiko's past non-BAD note priority; true uses distance.
+    pub judge_nearest: bool,
     /// Runtime playback rate (practice).
     pub speed: f32,
     /// OpenTaiko Config.ini `BigNotesJudge`; when enabled, judged big notes
@@ -98,6 +102,14 @@ pub struct GameSettings {
     /// OpenTaiko Config.ini `BigNotesWaitTime`, clamped to 1..100 ms.
     /// `None` uses OpenTaiko's default 50 ms.
     pub big_note_wait_ms: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScoringRules {
+    pub combo_bonus: bool,
+    pub big_bonus: bool,
+    pub gogo_bonus: bool,
+    pub legacy_roll: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +250,8 @@ pub struct GameEngine {
     pending_multi_hits: HashMap<u32, PendingMultiHit>,
     roll_hits: HashMap<u32, i64>,
     manual_roll_last_hit: HashMap<u32, f64>,
+    autoplay_roll_anchors: HashMap<u32, (f64, i64)>,
+    autoplay_started_ms: f64,
     roll_effects: HashMap<u32, (u32, f64)>,
     popped_rolls: HashSet<u32>,
     active_roll_key: Option<u32>,
@@ -257,6 +271,7 @@ pub struct GameEngine {
     count_mine_avoid: i64,
     gauge: f64,
     current_branch: i32,
+    training_branch: Option<i32>,
 
     last_judge: Option<Judge>,
     last_judge_time: f64,
@@ -302,7 +317,7 @@ impl GameEngine {
             .windows_override
             .unwrap_or_else(|| judge_windows(course.score_mode));
         let score_parameters = ShinuchiScoreParameters::for_course(&course);
-        let shinuchi_score_per_note = if settings.shinuchi_mode {
+        let shinuchi_score_per_note = if settings.shinuchi_mode || settings.scoring.is_some_and(|rules| !rules.combo_bonus) {
             score_parameters.score_per_note
         } else {
             0
@@ -321,6 +336,8 @@ impl GameEngine {
             pending_multi_hits: HashMap::with_capacity(4),
             roll_hits: HashMap::new(),
             manual_roll_last_hit: HashMap::new(),
+            autoplay_roll_anchors: HashMap::new(),
+            autoplay_started_ms: f64::NEG_INFINITY,
             roll_effects: HashMap::new(),
             popped_rolls: HashSet::new(),
             active_roll_key: None,
@@ -339,6 +356,7 @@ impl GameEngine {
             count_mine_avoid: 0,
             gauge: 0.0,
             current_branch: 0,
+            training_branch: None,
             last_judge: None,
             last_judge_time: -1e9,
             judge_events: Vec::new(),
@@ -375,6 +393,13 @@ impl GameEngine {
 
     pub fn course(&self) -> &TjaCourse {
         &self.course
+    }
+
+    /// Replace visual chart properties while preserving judgement and branch state.
+    pub fn training_replace_visual_course(&mut self, course: TjaCourse) {
+        self.course = course;
+        self.built_for_choices.push(i32::MIN);
+        self.rebuild_active();
     }
 
     pub fn windows(&self) -> (f64, f64, f64) {
@@ -711,6 +736,46 @@ impl GameEngine {
         }
     }
 
+    pub fn training_live_options(&mut self, auto_play: bool, branch: Option<i32>) {
+        if self.settings.auto_play!=auto_play {
+            self.autoplay_started_ms=self.now_ms;
+            self.autoplay_roll_anchors.clear();
+        }
+        self.settings.auto_play=auto_play;
+        let Some(branch)=branch.filter(|b|(0..=2).contains(b)) else { return; };
+        self.training_branch=Some(branch); self.current_branch=branch;
+        self.branch_choices.iter_mut().for_each(|choice|*choice=branch);
+        self.rebuild_active();
+        for (i,note) in self.active_notes.iter().enumerate() {
+            if note.time_ms<self.now_ms && !(note.kind.is_roll() && note.end_time_ms>self.now_ms) {
+                self.note_state[i]=NoteState::Done;
+                self.state_by_key.insert(Self::key_of(note),NoteState::Done);
+            }
+        }
+        self.pending_from=self.note_state.iter().position(|s|*s==NoteState::Pending).unwrap_or(self.active_notes.len());
+    }
+
+    /// Restore a practice position without judging notes before that position.
+    pub fn training_seek(&mut self, time: f64, auto_play: bool, branch: i32) {
+        self.start();
+        self.settings.auto_play = auto_play;
+        self.autoplay_started_ms=time;
+        self.current_branch = branch.clamp(0,2);
+        self.training_branch = Some(self.current_branch);
+        self.branch_choices = self.course.branch_points.iter().take_while(|p| p.time_ms <= time)
+            .map(|_| self.current_branch).collect();
+        self.rebuild_active();
+        for (i,note) in self.active_notes.iter().enumerate() {
+            if note.time_ms < time && !(note.kind.is_roll() && note.end_time_ms>time) {
+                self.note_state[i] = NoteState::Done;
+                self.state_by_key.insert(Self::key_of(note), NoteState::Done);
+            }
+        }
+        self.pending_from = self.note_state.iter().position(|s| *s == NoteState::Pending).unwrap_or(self.active_notes.len());
+        self.applied_section_events = self.course.section_events.iter().map(|e| e.time_ms < time).collect();
+        self.now_ms = time;
+    }
+
     pub fn start(&mut self) {
         self.branch_choices.clear();
         self.built_for_choices = vec![i32::MIN];
@@ -720,6 +785,8 @@ impl GameEngine {
         self.pending_multi_hits.clear();
         self.roll_hits.clear();
         self.manual_roll_last_hit.clear();
+        self.autoplay_roll_anchors.clear();
+        self.autoplay_started_ms=f64::NEG_INFINITY;
         self.roll_effects.clear();
         self.popped_rolls.clear();
         self.active_roll_key = None;
@@ -989,7 +1056,10 @@ impl GameEngine {
         }
         let key = Self::key_of(&n);
         let previous = self.roll_hits.get(&key).copied().unwrap_or(0);
-        let duration = (n.end_time_ms - n.time_ms).max(1.0);
+        let (start,baseline)=*self.autoplay_roll_anchors.entry(key)
+            .or_insert((n.time_ms.max(self.autoplay_started_ms),previous));
+        if t<start {return;}
+        let duration = (n.end_time_ms - start).max(1.0);
         if n.kind.is_balloon() && n.balloon_hits <= 0 {
             if t >= n.end_time_ms {
                 self.finish_roll(idx);
@@ -999,7 +1069,7 @@ impl GameEngine {
         let target = if n.kind.is_balloon() {
             (n.balloon_hits as i64).max(1)
         } else {
-            autoplay_regular_roll_budget(duration)
+            baseline+autoplay_regular_roll_budget(duration)
         };
         if previous >= target {
             if n.kind.is_balloon() {
@@ -1011,15 +1081,15 @@ impl GameEngine {
         }
 
         let step = if n.kind.is_balloon() {
-            duration / target as f64
+            duration / (target-baseline).max(1) as f64
         } else {
             AUTOPLAY_ROLL_INTERVAL_MS
         };
         let until = t.min(n.end_time_ms - 0.000001);
-        let desired = (((until - n.time_ms) / step).floor() as i64 + 1).clamp(0, target);
+        let desired = baseline+(((until - start) / step).floor() as i64 + 1).clamp(0, target-baseline);
         let mut hits = previous;
         while hits < desired {
-            let event_time = n.time_ms + hits as f64 * step;
+            let event_time = start + (hits-baseline) as f64 * step;
             if !self.register_roll_hit(idx, event_time, true) {
                 break;
             }
@@ -1056,7 +1126,8 @@ impl GameEngine {
         self.roll_effects.insert(key, (level, event_time));
         self.manual_roll_last_hit.insert(key, event_time);
         let hits = self.roll_hits[&key];
-        let points = if self.settings.shinuchi_mode {
+        let points = if self.settings.scoring.is_some_and(|rules| !rules.legacy_roll) ||
+            (self.settings.scoring.is_none() && self.settings.shinuchi_mode) {
             100
         } else if n.kind.is_balloon() {
             if hits >= n.balloon_hits as i64 {
@@ -1064,7 +1135,7 @@ impl GameEngine {
             } else {
                 300
             }
-        } else if self.course.score_mode <= 1 {
+        } else if self.settings.scoring.is_none() && self.course.score_mode <= 1 {
             if n.kind.big() {
                 360
             } else {
@@ -1075,7 +1146,7 @@ impl GameEngine {
         } else {
             100
         };
-        let points = if self.shinuchi_score_per_note > 0 {
+        let points = if self.settings.scoring.is_none() && self.shinuchi_score_per_note > 0 {
             points
         } else {
             self.apply_gogo(points as f64, n.gogo) as i64
@@ -1120,8 +1191,13 @@ impl GameEngine {
             if n.kind == NoteType::FuseRoll {
                 self.count_mine_avoid += 1;
             }
-            let bonus_points = if !self.settings.shinuchi_mode {
-                let bonus = 5000.0;
+            let bonus_points = if self.settings.scoring.map_or(!self.settings.shinuchi_mode, |rules| rules.legacy_roll) {
+                let hit_time = self.judge_events.iter().rev().find(|event| event.note_id == n.id && event.roll)
+                    .map_or(self.now_ms, |event| event.time_ms);
+                // CTja's default kusudama bonus border is 60% of the roll duration.
+                let late_kusudama = self.settings.scoring.is_some() && n.kind == NoteType::Kusudama &&
+                    hit_time >= n.time_ms + (n.end_time_ms - n.time_ms) * 0.6;
+                let bonus = if late_kusudama { 1000.0 } else { 5000.0 };
                 self.apply_gogo(bonus, n.gogo) as i64
             } else {
                 0
@@ -1284,7 +1360,7 @@ impl GameEngine {
         }
         self.max_combo = self.max_combo.max(self.combo);
         let score_delta = if judge != Judge::Bad {
-            self.judge_score(judge, &n, self.combo)
+            self.judge_score(judge, &n, self.combo, big_input)
         } else {
             0
         };
@@ -1370,7 +1446,18 @@ impl GameEngine {
     }
 
     /// OpenTaiko-style score ladders for the three TJA score modes.
-    fn judge_score(&self, judge: Judge, n: &TjaNote, combo: i64) -> i64 {
+    fn judge_score(&self, judge: Judge, n: &TjaNote, combo: i64, big_input: bool) -> i64 {
+        if let Some(rules) = self.settings.scoring {
+            let base = if rules.combo_bonus {
+                let step = match combo { c if c < 10 => 0, c if c < 30 => 1, c if c < 50 => 2, c if c < 100 => 4, _ => 8 };
+                (self.course.score_init as i64 + self.course.score_diff as i64 * step) / 10 * 10
+            } else { self.shinuchi_score_per_note.max(10) };
+            // AC15.2+ truncates 可 and GoGo before applying the big-note multiplier.
+            let quality = if judge == Judge::Good { base / 20 * 10 } else { base };
+            let gogo = self.apply_gogo(quality as f64, n.gogo) as i64 / 10 * 10;
+            let normal = gogo * if rules.big_bonus && n.kind.big() && big_input { 2 } else { 1 };
+            return normal + if rules.combo_bonus && combo > 0 && combo % 100 == 0 { 10_000 } else { 0 };
+        }
         if self.shinuchi_score_per_note > 0 {
             return if judge == Judge::Perfect {
                 self.shinuchi_score_per_note
@@ -1414,7 +1501,7 @@ impl GameEngine {
     }
 
     fn apply_gogo(&self, value: f64, active: bool) -> f64 {
-        if active {
+        if active && self.settings.scoring.is_none_or(|rules| rules.gogo_bonus) {
             value * 1.2
         } else {
             value
@@ -1543,6 +1630,7 @@ impl GameEngine {
 
         let mut best_idx: i64 = -1;
         let mut best_dt = f64::MAX;
+        let mut best_priority = (true, true, usize::MAX);
         for i in self.pending_from..self.active_notes.len() {
             let n = &self.active_notes[i];
             if n.time_ms > judge_time + bad_window {
@@ -1558,9 +1646,11 @@ impl GameEngine {
                 continue;
             }
             let dt = (n.time_ms - judge_time).abs();
-            if dt <= bad_window && dt < best_dt {
+            let priority = (dt > self.windows.1, n.time_ms > judge_time, i);
+            if dt <= bad_window && (if self.settings.judge_nearest { dt < best_dt } else { priority < best_priority }) {
                 best_idx = i as i64;
                 best_dt = dt;
+                best_priority = priority;
             }
         }
         if best_idx >= 0 {
@@ -1674,6 +1764,7 @@ impl GameEngine {
     }
 
     fn evaluate_branch(&self, point: &crate::model::BranchPoint) -> i32 {
+        if let Some(branch) = self.training_branch { return branch; }
         if point.cond_type.trim().is_empty() {
             return self.current_branch;
         }
@@ -2747,6 +2838,28 @@ mod tests {
         assert_eq!(result.bad, 0);
         assert!(result.roll_hits > 0);
         assert_eq!(result.max_combo, 2);
+    }
+
+    #[test]
+    fn training_auto_resume_inside_roll_keeps_future_hits_without_catch_up() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n5000,\n0008,\n1000,\n#END\n";
+        let mut resumed=engine_for(chart,GameSettings::default());
+        resumed.training_seek(1000.0,true,0);resumed.update(1001.0);
+        assert_eq!(resumed.result().roll_hits,1,"an unfinished roll must survive resume");
+        assert_eq!(resumed.result().bad,0);
+        let mut live=engine_for(chart,GameSettings::default());
+        live.update(1000.0);live.training_live_options(true,None);live.update(1001.0);
+        assert_eq!(live.result().roll_hits,1,"turning auto on must not replay earlier roll hits");
+        live.update(1071.0);assert_eq!(live.result().roll_hits,2);
+        resumed.update(4001.0);assert_eq!(resumed.result().perfect,1);assert_eq!(resumed.result().bad,0);
+    }
+
+    #[test]
+    fn training_auto_finishes_remaining_balloon_without_a_past_hit_burst() {
+        let mut engine=engine_for("BPM:120\nCOURSE:Oni\nBALLOON:8\n#START\n7000,\n0008,\n1000,\n#END\n",GameSettings::default());
+        engine.training_seek(1000.0,true,0);engine.update(1001.0);
+        assert_eq!(engine.result().roll_hits,1);assert_eq!(engine.balloon_pop_count(),0);
+        engine.update(3499.0);assert_eq!(engine.result().roll_hits,8);assert_eq!(engine.balloon_pop_count(),1);
     }
 
     #[test]

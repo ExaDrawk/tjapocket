@@ -19,15 +19,18 @@ use tja_skin::{
 pub type SharedScoreStore = std::sync::Arc<std::sync::Mutex<ScoreStore>>;
 pub type SharedSelectSession = std::sync::Arc<std::sync::Mutex<SelectSession>>;
 
-/// A retired Activity must not render or destroy a newer selection session.
+/// A retired Activity must not render or destroy a newer menu session.
 #[cfg(any(target_os = "android", test))]
-pub(crate) struct SelectSessionSlot {
+pub(crate) struct MenuSessionSlot<T> {
     generation: i64,
-    session: Option<SharedSelectSession>,
+    session: Option<std::sync::Arc<std::sync::Mutex<T>>>,
 }
 
 #[cfg(any(target_os = "android", test))]
-impl SelectSessionSlot {
+pub(crate) type SelectSessionSlot = MenuSessionSlot<SelectSession>;
+
+#[cfg(any(target_os = "android", test))]
+impl<T> MenuSessionSlot<T> {
     pub const fn new() -> Self {
         Self {
             generation: 0,
@@ -35,27 +38,27 @@ impl SelectSessionSlot {
         }
     }
 
-    pub fn install(&mut self, session: SelectSession) -> i64 {
+    pub fn install(&mut self, session: T) -> i64 {
         self.generation = self
             .generation
             .checked_add(1)
-            .expect("select handle exhausted");
+            .expect("menu handle exhausted");
         self.session = Some(std::sync::Arc::new(std::sync::Mutex::new(session)));
         self.generation
     }
 
-    pub fn current(&self) -> Option<SharedSelectSession> {
+    pub fn current(&self) -> Option<std::sync::Arc<std::sync::Mutex<T>>> {
         self.session.clone()
     }
 
-    pub fn get(&self, handle: i64) -> Option<SharedSelectSession> {
+    pub fn get(&self, handle: i64) -> Option<std::sync::Arc<std::sync::Mutex<T>>> {
         if handle != self.generation || handle == 0 {
             return None;
         }
         self.session.clone()
     }
 
-    pub fn retire(&mut self, handle: i64) -> Option<SharedSelectSession> {
+    pub fn retire(&mut self, handle: i64) -> Option<std::sync::Arc<std::sync::Mutex<T>>> {
         if handle != self.generation || handle == 0 {
             return None;
         }
@@ -1211,7 +1214,7 @@ impl SelectSession {
     }
 }
 
-fn nearest_box_index(mut directory: &Path, folders: &HashMap<PathBuf, usize>) -> Option<usize> {
+pub(crate) fn nearest_box_index(mut directory: &Path, folders: &HashMap<PathBuf, usize>) -> Option<usize> {
     loop {
         if let Some(index) = folders.get(directory) {
             return Some(*index);
@@ -1283,7 +1286,7 @@ fn box_bar(
         background_type,
         background_color: folder.background_color,
         bar_color: folder.bar_color,
-        text_colors,
+        text_colors: folder.font_color.map(|color| (color, text_colors.1)).unwrap_or(text_colors),
         clears: [0; 5],
         ranks: [0; 5],
     }
@@ -1343,7 +1346,7 @@ mod tests {
     fn source_searchd_folder_drives_difficulty_level_filter_and_back(){
         let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
         let mut song=entry_at("/songs/chart.tja","Search target","");song.levels[2]=8;song.levels[3]=10;
-        let folder=tja_library::BoxRecord{box_character:"0".into(),path:"/songs/search".into(),title:"Search".into(),genre:"SearchD".into(),
+        let folder=tja_library::BoxRecord{font_color:None,box_character:"0".into(),path:"/songs/search".into(),title:"Search".into(),genre:"SearchD".into(),
             background_type:None,background_color:0xffffffff,bar_color:0xffffffff};
         let mut select=SelectSession::new_with_boxes(&root,vec![song],vec![folder]);
         select.cursor=select.nodes.iter().position(|node|matches!(node,super::SelectNode::Box(_))).unwrap();
@@ -1510,7 +1513,7 @@ mod tests {
     #[test]
     fn folder_decide_flies_bars_and_swaps_halfway_through_ctboxopen() {
         let outer = std::path::PathBuf::from("/songs/box");
-        let folders = vec![tja_library::BoxRecord {
+        let folders = vec![tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),
             path: outer.clone(),
             title: "Folder".into(),
@@ -1577,7 +1580,7 @@ mod tests {
         let outer = std::path::PathBuf::from("/songs/box");
         let nested = outer.join("nested");
         let folders = vec![
-            tja_library::BoxRecord {
+            tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),
                 path: outer.clone(),
                 title: "Folder".into(),
@@ -1586,7 +1589,7 @@ mod tests {
                 background_color: 0xFFFF_FFFF,
                 bar_color: 0xFFFF_FFFF,
             },
-            tja_library::BoxRecord {
+            tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),
                 path: nested.clone(),
                 title: "Nested".into(),
@@ -1839,7 +1842,7 @@ mod tests {
     #[test]
     fn box_decide_flashes_the_selection_frame_too() {
         let outer = std::path::PathBuf::from("/songs/box");
-        let folders = vec![tja_library::BoxRecord {
+        let folders = vec![tja_library::BoxRecord { font_color: None,
             box_character: "0".into(),
             path: outer.clone(),
             title: "Folder".into(),

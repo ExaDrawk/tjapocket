@@ -7,10 +7,15 @@ import com.google.android.gms.ads.MobileAds
 import com.google.android.ump.ConsentInformation
 import com.google.android.ump.ConsentRequestParameters
 import com.google.android.ump.UserMessagingPlatform
+import com.applovin.sdk.AppLovinSdk
+import com.applovin.sdk.AppLovinSdkInitializationConfiguration
+import com.applovin.sdk.AppLovinMediationProvider
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Owns consent gating and one-time Mobile Ads SDK initialization. */
 internal object NativeAds {
+    val useMax: Boolean get() = BuildConfig.MAX_SDK_KEY.isNotBlank() &&
+        BuildConfig.MAX_BANNER_UNIT_ID.isNotBlank() && BuildConfig.MAX_NATIVE_UNIT_ID.isNotBlank()
     private val stateLock = Any()
     private val initializationStarted = AtomicBoolean(false)
     @Volatile private var consentReady = false
@@ -52,7 +57,8 @@ internal object NativeAds {
                     finishConsent(activity.applicationContext, consentInformation)
                 }
             },
-            {
+            { error ->
+                if(BuildConfig.DEBUG) android.util.Log.d("TjaAds","Consent update failed: ${error.errorCode} ${error.message}")
                 // A previously stored consent can still permit ads when the update request fails.
                 finishConsent(activity.applicationContext, consentInformation)
             },
@@ -79,6 +85,7 @@ internal object NativeAds {
             ConsentInformation.PrivacyOptionsRequirementStatus.REQUIRED
         adsAllowed = consentInformation.canRequestAds()
         consentReady = true
+        if(BuildConfig.DEBUG) android.util.Log.d("TjaAds","Consent ready; canRequestAds=$adsAllowed")
         val callbacks = synchronized(stateLock) {
             consentRequestInProgress = false
             consentCallbacks.toList().also { consentCallbacks.clear() }
@@ -98,12 +105,19 @@ internal object NativeAds {
             }
         }
         if (startInitialization) {
-            MobileAds.initialize(context) {
+            val initialized = {
                 val readyCallbacks = synchronized(stateLock) {
                     sdkInitialized = true
                     initializationCallbacks.toList().also { initializationCallbacks.clear() }
                 }
                 readyCallbacks.forEach { it() }
+            }
+            if (useMax) {
+                val config = AppLovinSdkInitializationConfiguration.builder(BuildConfig.MAX_SDK_KEY)
+                    .setMediationProvider(AppLovinMediationProvider.MAX).build()
+                AppLovinSdk.getInstance(context).initialize(config) { initialized() }
+            } else {
+                MobileAds.initialize(context) { initialized() }
             }
         }
         if (BuildConfig.DEBUG && callbacks.isEmpty()) {

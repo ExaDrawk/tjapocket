@@ -5,6 +5,7 @@
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/Theme.TJAPocket"
         android:hardwareAccelerated="true"
+        android:appCategory="game"
         android:allowBackup="true"
         android:supportsRtl="false">
         <meta-data
@@ -61,12 +62,26 @@
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity android:name=".native.NativeSongsActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
+            android:exported="false" android:screenOrientation="sensorLandscape" />
+        <activity
+            android:name=".native.NativeLicensesActivity"
+            android:theme="@style/Theme.TJAPocket.Native"
+            android:exported="false"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity
             android:name=".native.NativeGameActivity"
             android:theme="@style/Theme.TJAPocket.Native"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.song-files"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/song_file_paths" />
+        </provider>
     </application>
 </manifest>
 

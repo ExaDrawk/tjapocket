@@ -1,0 +1,59 @@
+Copyright (c) 2026 Drawk. All rights reserved.
+
+TJA Pocket（以下「本アプリ」）は、権利者による許諾のない限り再配布または改変を
+許諾していないソフトウェアです。本アプリのソースコードとバイナリに関する著作権
+その他の権利は、第三者の権利が適用される部分を除き、権利者に帰属します。
+
+同梱するPocket Simpleスキンの独自の画像・音声・Lua・設定等についても、
+権利者による許諾なく再配布・改変・再許諾する権利を付与しません。
+同梱フォントおよび第三者由来部分には、以下の独立した条件が適用されます。
+
+本アプリに含まれる第三者のソフトウェアおよび素材には、それぞれの権利者による
+ライセンスが適用されます。それらは本アプリ本体のライセンスとは独立しており、
+本画面の各項目に示す条件に従います。本アプリのライセンス表示は、第三者に本アプリ
+自体の再配布・改変を許諾するものではありません。
+
+本アプリは、OpenTaiko その他の第三者プロジェクトの承認・後援・提携を受けたもの
+ではありません。BANDAI NAMCO Entertainment Inc. をはじめとする各社の
+商標に関する権利はそれぞれの権利者に帰属します。
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--------------------------------------------------------------------------
+
+TJA Pocket is proprietary software. Copyright (c) 2026 Drawk.
+All rights reserved. The source code and binaries of this application may not
+be redistributed or modified without the express permission of the copyright
+holder. The same reservation applies to original Pocket Simple artwork,
+audio, Lua scripts and configuration. Third-party fonts and derived portions
+are excluded from this reservation. Third-party components listed alongside this notice remain under their
+own licenses, which are independent of this notice and do not grant any right
+to redistribute this application.
+
+MPL-covered source code / MPL対象部分のソースコード
+--------------------------------------------------
+The Symphonia 0.5.5 components listed in the Rust inventory are used without
+modification. Their complete original source is available in the following
+versioned upstream archives, under MPL-2.0. Each archive includes its Cargo
+manifest and source files. This offer concerns those components, not the
+proprietary application or Pocket Simple assets.
+
+https://static.crates.io/crates/symphonia/symphonia-0.5.5.crate
+https://static.crates.io/crates/symphonia-bundle-flac/symphonia-bundle-flac-0.5.5.crate
+https://static.crates.io/crates/symphonia-bundle-mp3/symphonia-bundle-mp3-0.5.5.crate
+https://static.crates.io/crates/symphonia-codec-aac/symphonia-codec-aac-0.5.5.crate
+https://static.crates.io/crates/symphonia-codec-adpcm/symphonia-codec-adpcm-0.5.5.crate
+https://static.crates.io/crates/symphonia-codec-pcm/symphonia-codec-pcm-0.5.5.crate
+https://static.crates.io/crates/symphonia-codec-vorbis/symphonia-codec-vorbis-0.5.5.crate
+https://static.crates.io/crates/symphonia-core/symphonia-core-0.5.5.crate
+https://static.crates.io/crates/symphonia-format-isomp4/symphonia-format-isomp4-0.5.5.crate
+https://static.crates.io/crates/symphonia-format-mkv/symphonia-format-mkv-0.5.5.crate
+https://static.crates.io/crates/symphonia-format-ogg/symphonia-format-ogg-0.5.5.crate
+https://static.crates.io/crates/symphonia-format-riff/symphonia-format-riff-0.5.5.crate
+https://static.crates.io/crates/symphonia-metadata/symphonia-metadata-0.5.5.crate
+https://static.crates.io/crates/symphonia-utils-xiph/symphonia-utils-xiph-0.5.5.crate

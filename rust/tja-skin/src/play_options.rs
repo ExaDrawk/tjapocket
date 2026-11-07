@@ -24,16 +24,48 @@ const LABELS: [&str; 13] = [
     "余分なモード",
     "ボイス",
 ];
-/// Shared ordering for the option row and audio bank lookup.
-pub fn hit_sound_choices(dir: &Path) -> Vec<std::path::PathBuf> {
-    let Some(system) = dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "System")) else { return Vec::new(); };
-    let Some(root) = system.parent() else { return Vec::new(); };
-    let Ok(parent) = root.join("Global/HitSounds").canonicalize() else { return Vec::new(); };
-    let mut paths = std::fs::read_dir(&parent).into_iter().flatten().filter_map(Result::ok).map(|e| e.path())
-        .filter(|p| p.is_dir() && p.canonicalize().ok().and_then(|p| p.parent().map(Path::to_owned)) == Some(parent.clone())
-            && (p.join("HitSounds.json").is_file() || p.join("Metadata.json").is_file())).collect::<Vec<_>>();
-    paths.sort(); paths
+/// Single catalog for Android settings, native play options and audio lookup.
+#[derive(Clone, Debug)]
+pub struct HitSoundChoice { pub id: String, pub label: String, pub directory: std::path::PathBuf }
+pub fn hit_sound_entries(dir: &Path) -> Vec<HitSoundChoice> {
+    let Some(system)=dir.parent().filter(|p|p.file_name().is_some_and(|n|n=="System")) else {return vec![];};
+    let Some(root)=system.parent() else {return vec![];};
+    fn children(parent:&Path)->Vec<std::path::PathBuf> {
+        let Ok(canonical)=parent.canonicalize() else {return vec![];};
+        let policy=std::fs::read_to_string(parent.join(".tjapocket-folders")).ok();
+        let mut dirs=std::fs::read_dir(parent).into_iter().flatten().filter_map(Result::ok).map(|e|e.path())
+            .filter(|p|p.is_dir() && p.file_name().is_some_and(|n|!n.to_string_lossy().chars().any(|c|c.is_control() || matches!(c,'='|':'|'\\'))) && tja_core::content_folder_enabled(policy.as_deref(),&p.file_name().unwrap().to_string_lossy())
+                && p.canonicalize().ok().and_then(|p|p.parent().map(Path::to_owned))==Some(canonical.clone())).collect::<Vec<_>>();
+        dirs.sort();dirs
+    }
+    fn name(path:&Path)->String {let n=path.file_name().unwrap().to_string_lossy();if n.starts_with("_tjapocket_source_"){n.split_once("__").map(|(_,v)|v).unwrap_or(&n).into()}else{n.into_owned()}}
+    fn has_audio(path:&Path)->bool {
+        std::fs::read_dir(path).into_iter().flatten().filter_map(Result::ok).any(|e| {
+            let p=e.path();p.is_file() && p.canonicalize().ok().is_some_and(|p|path.canonicalize().ok().is_some_and(|root|p.starts_with(root)))
+                && p.file_stem().is_some_and(|n|matches!(n.to_string_lossy().to_ascii_lowercase().as_str(),"dong"|"ka"))
+                && p.extension().is_some_and(|n|matches!(n.to_string_lossy().to_ascii_lowercase().as_str(),"wav"|"ogg"|"mp3"|"flac"|"m4a"|"aac"))
+        })
+    }
+    let mut entries=vec![];
+    for skin in children(system).into_iter().filter(|p|p.join("SkinConfig.ini").is_file()) {
+        let values=crate::read_kv_ini(&skin.join("SkinConfig.ini"));
+        let owner=values.get("Name").or_else(||values.get("name")).cloned().unwrap_or_else(||name(&skin));
+        let standard=skin.join("Sounds/Taiko");
+        let banks=std::iter::once((standard,"標準".to_owned())).chain(children(&skin.join("Global/HitSounds")).into_iter().map(|p|{let label=name(&p);(p,label)}));
+        for (bank,label) in banks.filter(|(p,_)|has_audio(p)) {
+            let Ok(asset)=bank.canonicalize() else {continue;};
+            if !skin.canonicalize().ok().is_some_and(|s|asset.starts_with(s)){continue;}
+            let relative=bank.strip_prefix(root).unwrap().to_string_lossy().replace('\\',"/");
+            entries.push(HitSoundChoice{id:format!("@content/{relative}"),label:format!("{owner} / {label}"),directory:asset});
+        }
+    }
+    for bank in children(&root.join("Global/HitSounds")).into_iter().filter(|p|p.join("HitSounds.json").is_file() || p.join("Metadata.json").is_file()) {
+        entries.push(HitSoundChoice{id:bank.file_name().unwrap().to_string_lossy().into_owned(),label:name(&bank),directory:bank});
+    }
+    entries
 }
+/// Shared ordering for the option row and audio bank lookup.
+pub fn hit_sound_choices(dir:&Path)->Vec<std::path::PathBuf>{hit_sound_entries(dir).into_iter().map(|e|e.directory).collect()}
 
 const SPEEDS: [&str; 16] = [
     "0.5", "1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8", "1.9", "2.0", "2.5",
@@ -44,6 +76,8 @@ const LEGACY_ROWS: [usize; 8] = [0, 1, 2, 3, 7, 8, 12, 10];
 #[derive(Clone, Debug)]
 pub struct PlayOptions {
     pub values: [i32; 13],
+    pub custom_scroll: Option<f32>,
+    pub custom_rate: Option<f64>,
     pub row: usize,
     legacy: bool,
     hit_sounds: Vec<String>,
@@ -54,6 +88,7 @@ pub struct PlayOptions {
 impl PlayOptions {
     pub fn new(legacy: bool) -> Self {
         Self {
+            custom_scroll: None, custom_rate: None,
             values: OPTION_DEFAULTS,
             row: 0,
             legacy,
@@ -63,7 +98,7 @@ impl PlayOptions {
         }
     }
     pub fn load_hit_sounds(&mut self, dir: &Path) {
-        self.hit_sounds = hit_sound_choices(dir).into_iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+        self.hit_sounds=hit_sound_entries(dir).into_iter().map(|entry|entry.label).collect();
     }
     pub fn restore(&mut self, encoded: &str) -> bool {
         let Ok(mut values) = encoded
@@ -93,12 +128,13 @@ impl PlayOptions {
             .join(",")
     }
     pub fn scroll_speed(&self) -> f32 {
+        if let Some(speed)=self.custom_scroll {return speed;}
         SPEEDS[self.values[0] as usize]
             .parse()
             .expect("static scroll speeds")
     }
     pub fn song_speed(&self) -> f64 {
-        0.5 + self.values[9] as f64 * 0.1
+        self.custom_rate.unwrap_or(0.5 + self.values[9] as f64 * 0.1)
     }
     pub fn active(&self) -> bool {
         self.opened_ms.is_some()
@@ -191,7 +227,7 @@ impl PlayOptions {
     }
     pub fn value_text(&self, index: usize) -> String {
         let n = self.values.get(index).copied().unwrap_or(0) as usize;
-        match index {
+        let text: String = match index {
             0 => SPEEDS[n].into(),
             1 if !self.legacy => ["しない", "ドロン", "ステルス"][n].into(),
             1 | 2 | 8 => ["しない", "する"][n.min(1)].into(),
@@ -205,7 +241,8 @@ impl PlayOptions {
             10 => self.hit_sounds.get(n).cloned().unwrap_or_else(|| "標準".into()),
             11 => ["しない", "雪崩", "掃海"][n].into(),
             _ => "使用不可".into(),
-        }
+        };
+        texture::localized_text(&text)
     }
     /// Android settings and skinned options share the same values and limits.
     pub fn settings_rows(&self) -> Vec<(String, usize, Vec<String>)> {
@@ -215,7 +252,7 @@ impl PlayOptions {
                 let mut option = self.clone(); option.values[index] = n as i32;
                 option.value_text(index)
             }).collect();
-            (LABELS[index].to_owned(), index, choices)
+            (texture::localized_text(LABELS[index]), index, choices)
         }).collect()
     }
     fn value_color(&self, index: usize) -> u32 {
@@ -455,7 +492,7 @@ impl PlayOptionSkin {
             let label_y = self.label.1 + row as f32 * self.label_interval_y;
             self.text(
                 frame,
-                LABELS[index],
+                &texture::localized_text(LABELS[index]),
                 0xFFFFFFFF,
                 self.label.0 + row as f32 * self.interval.0,
                 label_y + y,
@@ -608,5 +645,28 @@ mod tests {
                 }
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_hit_sound_tests {
+    use super::*;
+    #[test]
+    fn cross_skin_catalog_labels_selection_and_folder_policy_agree() {
+        let root=std::env::temp_dir().join(format!("shared-hit-sounds-{}",std::process::id()));
+        for name in ["A","B"] {
+            let skin=root.join("System").join(name);std::fs::create_dir_all(skin.join("Sounds/Taiko")).unwrap();
+            std::fs::write(skin.join("SkinConfig.ini"),format!("Name={name} Skin\nResolution=1280,720")).unwrap();
+            std::fs::write(skin.join("Sounds/Taiko/dong.wav"),b"sound").unwrap();
+        }
+        let extra=root.join("System/B/Global/HitSounds/Wood");std::fs::create_dir_all(&extra).unwrap();std::fs::write(extra.join("ka.ogg"),b"sound").unwrap();
+        let global=root.join("Global/HitSounds/Global Bank");std::fs::create_dir_all(&global).unwrap();std::fs::write(global.join("HitSounds.json"),b"{}").unwrap();
+        let skin=root.join("System/A");let entries=hit_sound_entries(&skin);
+        assert_eq!(entries.iter().map(|e|e.label.as_str()).collect::<Vec<_>>(),vec!["A Skin / 標準","B Skin / 標準","B Skin / Wood","Global Bank"]);
+        std::fs::write(root.join(".tjapocket-content.ini"),"HitSounds=@content/System/B/Sounds/Taiko\n").unwrap();
+        assert_eq!(SkinConfig::load(&skin).unwrap().global_directory(&skin,"HitSounds"),Some(root.join("System/B/Sounds/Taiko").canonicalize().unwrap()));
+        std::fs::write(root.join("System/.tjapocket-folders"),"default=0\n").unwrap();
+        assert_eq!(hit_sound_entries(&skin).len(),1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

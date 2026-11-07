@@ -784,6 +784,7 @@ name = "tja-app"
 version = "0.1.0"
 dependencies = [
  "jni",
+ "serde_json",
  "tja-audio",
  "tja-core",
  "tja-input",

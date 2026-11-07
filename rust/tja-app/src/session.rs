@@ -590,7 +590,49 @@ struct HitImpact {
 
 struct RunnerFlight { start:f64, ticks:u64, draw:tja_render::RunnerDraw }
 
+fn set_visual_scroll(course: &mut tja_core::TjaCourse, fixed_bpm: f64, fixed_scroll: f64) {
+    if fixed_bpm <= 0.0 && fixed_scroll <= 0.0 { return; }
+    let apply = |note: &mut tja_core::model::TjaNote| {
+        if fixed_bpm > 0.0 { note.bpm = fixed_bpm; }
+        note.scroll = if fixed_bpm > 0.0 { 1.0 } else { fixed_scroll as f32 };
+        note.scroll_y = 0.0;
+        note.scroll_mode = tja_core::ScrollMode::Normal;
+        if fixed_bpm > 0.0 {
+            note.scroll_direction = 0;
+            note.sudden = false;
+            note.sudden_show_ms = f64::INFINITY;
+            note.sudden_move_ms = f64::INFINITY;
+        }
+        if let Some(end) = &mut note.roll_end {
+            if fixed_bpm > 0.0 { end.bpm = fixed_bpm; end.scroll_direction = 0; end.sudden = false; }
+            end.scroll = note.scroll;
+            end.scroll_y = 0.0;
+            end.scroll_mode = tja_core::ScrollMode::Normal;
+        }
+    };
+    course.notes.iter_mut().for_each(&apply);
+    course.branch_notes.iter_mut().flatten().for_each(&apply);
+    course.branch_segments.iter_mut().flat_map(|segment| segment.iter_mut().flatten()).for_each(&apply);
+    for bar in &mut course.bars {
+        if fixed_bpm > 0.0 { bar.bpm = fixed_bpm; }
+        bar.scroll = if fixed_bpm > 0.0 { 1.0 } else { fixed_scroll as f32 };
+        bar.scroll_mode = tja_core::ScrollMode::Normal;
+    }
+}
+
+#[derive(Default)]
+struct Training {
+    animation_epoch: Option<Instant>,
+    enabled: bool, paused: bool, rate: f64, measure: usize,
+    preview_ms: Option<f64>,
+    playback_start_ms: f64,
+    scroll_from: f64, scroll_ms: f64, scroll_start: Option<Instant>, scroll_speed: f64,
+    measures: Vec<f64>, bookmarks: Vec<usize>, furthest: f64, branch: i32,
+    original_course: Option<tja_core::TjaCourse>, fixed_bpm: f64, fixed_scroll: f64, base_bpm: f64,
+}
+
 pub struct Session {
+    training: Training,
     runners: Vec<RunnerFlight>,
     skin_scene: tja_skin::scene::SkinScene,
     engine: GameEngine,
@@ -623,6 +665,7 @@ pub struct Session {
     voice_enabled: bool,
     combo_voices: std::collections::BTreeMap<i64, Arc<DecodedAudio>>,
     combo_voice_triggers: u32,
+    combo_balloon:Option<(i64,f64)>,
     _result_best_score_voice: Option<Arc<DecodedAudio>>,
     result_bgm_intro: Option<Arc<DecodedAudio>>,
     result_bgm: Option<Arc<DecodedAudio>>,
@@ -715,6 +758,8 @@ pub struct RenderSnapshot {
     pub skin_notes: Arc<Vec<SkinNote>>,
     pub judge_anim: Option<(usize, f32)>,
     pub judge_origin_velocity: (f32, f32),
+    /// Judge frame sprite top-left: chart scroll applied, user judge offset not.
+    pub judge_frame_origin: (f32, f32),
     pub end_seen: bool,
     pub result_elapsed_ms: f64,
     pub ending_elapsed_ms: Option<f64>,
@@ -761,8 +806,8 @@ fn write_judge_bar_sprites(
     count: &mut usize,
 ) -> Option<()> {
     let judge = skin.judge_frame_sprite(
-        snapshot.layout.judge_x,
-        snapshot.layout.note_y,
+        snapshot.judge_frame_origin.0,
+        snapshot.judge_frame_origin.1,
         snapshot.scale,
         snapshot.t as f32,
         snapshot.judge_origin_velocity,
@@ -1051,16 +1096,25 @@ impl Session {
             (width as f32 / self.layout.resolution_x).min(height as f32 / self.layout.resolution_y),
         )
     }
+    /// The user judge offset in skin pixels. It moves only the judgement
+    /// origin that notes align to; the judge frame sprite stays at the skin
+    /// position so notes visibly cross it at the shifted x.
+    fn user_judge_dx(&self, scale: f32) -> f32 {
+        (self.judge_offset as f64 * self.layout.resolution_x as f64 / 1280.0).trunc() as f32 * scale
+    }
     fn layout_at(&self, time_ms: f64, scale: f32) -> GameplayLayout {
         let offset = self.engine.judge_scroll_offset_at(time_ms);
         // GetJPOSCROLLX/Y convert the original 1280x720 units to skin pixels
         // with integer truncation before the final raster-density transform.
-        let dx = ((offset.0 + self.judge_offset as f64) * self.layout.resolution_x as f64 / 1280.0).trunc() as f32 * scale;
+        let unit_x = self.layout.resolution_x as f64 / 1280.0;
+        let scroll_dx = (offset.0 * unit_x).trunc() as f32 * scale;
         let dy = (offset.1 * self.layout.resolution_y as f64 / 720.0).trunc() as f32 * scale;
         let mut layout = self.layout.scaled(scale);
-        layout.judge_x += dx;
+        layout.judge_x += scroll_dx + self.user_judge_dx(scale);
         layout.note_y += dy;
-        layout.judge_frame_x += dx;
+        // Chart-driven #JPOSSCROLL moves the whole origin including the frame;
+        // the user offset must not.
+        layout.judge_frame_x += scroll_dx;
         layout.judge_frame_y += dy;
         layout
     }
@@ -1145,6 +1199,14 @@ impl Session {
                 .and_then(|(_,value)|value.trim().parse::<f64>().ok()).filter(|v|v.is_finite())
                 .unwrap_or(default).clamp(min,max)
         };
+        let mut resolved_options=options.cloned().unwrap_or_else(||tja_skin::play_options::PlayOptions::new(false));
+        let custom=|key| {let v=player_number(key,0.,0.,20.);(v>0.).then_some(v.clamp(0.1,20.))};
+        resolved_options.custom_scroll=custom("user_scroll_speed").map(|v|v as f32);
+        resolved_options.custom_rate=custom("user_playback_rate");
+        let training_enabled = player_number("training_mode",0.0,0.0,1.0)>0.0;
+        let training_rate = resolved_options.song_speed().clamp(0.3,20.0);
+        if training_enabled { resolved_options.custom_rate = Some(1.0); }
+        let options=Some(&resolved_options);
         let music_volume = player_number("user_music_volume",100.0,0.0,100.0) as f32 / 100.0;
         let note_offset_ms = player_number("user_note_offset_ms",0.0,-500.0,500.0);
         let judge_offset = player_number("user_judge_offset",0.0,-250.0,250.0) as f32;
@@ -1167,12 +1229,33 @@ impl Session {
             .cloned()
             .ok_or_else(|| CreateError("no course".into()))?;
         let selected_course_index = course.course.index;
+        let base_bpm = course.bpm;
+        let mut training_measures: Vec<f64> = course.bars.iter().filter(|b| b.branch<=0).map(|b|b.time_ms).collect();
+        training_measures.sort_by(f64::total_cmp);
+        training_measures.dedup_by(|a,b| (*a-*b).abs()<0.001);
+        if training_measures.is_empty() { training_measures.push(0.0); }
+        let bookmarks_key = format!("training_bookmarks_{selected_course_index}");
+        let mut training_bookmarks: Vec<usize> = layout_ini.lines().filter_map(|line| line.split_once('='))
+            .filter(|(key, _)| key.trim() == bookmarks_key).last()
+            .into_iter().flat_map(|(_, value)| value.split(','))
+            .filter_map(|value| value.trim().parse::<usize>().ok().and_then(|n| n.checked_sub(1)))
+            .filter(|index| *index < training_measures.len()).collect();
+        training_bookmarks.sort_unstable();
+        training_bookmarks.dedup();
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
         if let Some(options) = options {
             crate::play_options::apply_course(&mut course, options, seed);
         }
+        // Fixed visual speed changes chip/bar geometry only. Audio time, BPM
+        // events, branching, judgement and score continue to use the chart clock.
+        let fixed_bpm = player_number("user_fixed_bpm", 0.0, 0.0, 2000.0);
+        let fixed_scroll = if fixed_bpm == 0.0 {
+            player_number("user_training_fixed_scroll", 0.0, 0.0, 200.0)
+        } else { 0.0 };
+        let original_course = training_enabled.then(|| course.clone());
+        set_visual_scroll(&mut course, if training_enabled {fixed_bpm / training_rate} else {fixed_bpm}, fixed_scroll);
         let song_title = song.title.clone();
         let song_genre = song.genre.clone().unwrap_or_default();
         let sample_rate = bgm.as_ref().map(|b| b.sample_rate).unwrap_or(48000);
@@ -1196,7 +1279,7 @@ impl Session {
             .map(|defaults| GameplayLayout::from_ini_with_defaults(layout_ini, defaults))
             .unwrap_or_else(|| GameplayLayout::from_ini(layout_ini));
         if let Some(options) = options {
-            layout.px_per_beat *= options.scroll_speed();
+            if fixed_bpm == 0.0 { layout.px_per_beat *= options.scroll_speed(); }
             layout.stealth = options.values[1] as u8;
             let rate = options.song_speed();
             if (rate - 1.0).abs() > f64::EPSILON {
@@ -1207,12 +1290,24 @@ impl Session {
         let mut engine = GameEngine::new(
             course,
             GameSettings {
+                scoring: Some(tja_core::ScoringRules {
+                    combo_bonus: player_number("user_score_combo", 0.0, 0.0, 1.0) != 0.0,
+                    big_bonus: player_number("user_score_big", 0.0, 0.0, 1.0) != 0.0,
+                    gogo_bonus: player_number("user_score_gogo", 0.0, 0.0, 1.0) != 0.0,
+                    legacy_roll: player_number("user_score_roll", 0.0, 0.0, 1.0) != 0.0,
+                }),
                 auto_play,
-                judge_big_notes: layout.judge_big_notes,
+                judge_big_notes: player_number("user_big_single", 1.0, 0.0, 1.0) == 0.0,
+                judge_nearest: player_number("user_judge_nearest", 0.0, 0.0, 1.0) != 0.0,
                 big_note_wait_ms: Some(layout.big_note_wait_ms),
                 justice: options.map_or(0, |o| o.values[5] as u8),
                 score_multiplier: options.map(|o| o.multipliers().0),
-                windows_override: options.map(|o| {
+                windows_override: if player_number("user_judge_custom", 0.0, 0.0, 1.0) != 0.0 {
+                    let great = player_number("user_judge_great", 25.0, 1.0, 2000.0);
+                    let good = player_number("user_judge_good", 75.0, great, 2000.0);
+                    let bad = player_number("user_judge_bad", 108.0, good, 2000.0);
+                    Some((great, good, bad))
+                } else { options.map(|o| {
                     let levels = [
                         (75.0, 108.0, 125.0),
                         (58.0, 108.0, 125.0),
@@ -1223,7 +1318,7 @@ impl Session {
                         (17.0, 42.0, 108.0),
                     ];
                     levels[o.values[4] as usize + if selected_course_index <= 1 { 0 } else { 2 }]
-                }),
+                }) },
                 ..GameSettings::default()
             },
         );
@@ -1256,7 +1351,7 @@ impl Session {
         let skin_scene = skin_dir.map(|dir| tja_skin::scene::SkinScene::load_for_chart(dir, &requested, std::path::Path::new(chart_path), seed))
             .transpose().map_err(CreateError)?.unwrap_or_default();
         let mut skin_error: Option<String> = None;
-        let skin = skin_dir.and_then(|dir| match tja_skin::GameSkin::load_with_scene(dir, &skin_scene) {
+        let mut skin = skin_dir.and_then(|dir| match tja_skin::GameSkin::load_with_scene(dir, &skin_scene) {
             Ok(mut s) => {
                 s.configure_course(engine.course());
                 eprintln!("TjaSkinAssets scene={skin_scene:?} {}",s.compatibility_asset_diagnostics());
@@ -1269,6 +1364,11 @@ impl Session {
                 None
             }
         });
+        if training_enabled {
+            if let (Some(skin),Some(dir))=(skin.as_mut(),skin_dir) {
+                skin.activate_training(std::path::Path::new(dir));
+            }
+        }
         let result_skin = skin_dir.and_then(|dir| match tja_skin::ResultSkin::load(dir) {
             Ok(mut s) => { s.configure_gauge(engine.course().gauge_type); if let Some(options)=options {s.configure_play_options(options);} Some(s) },
             Err(e) => {
@@ -1291,6 +1391,8 @@ impl Session {
 
         Ok(Session {
             runners: Vec::with_capacity(128),
+            training: Training { animation_epoch:training_enabled.then(Instant::now),enabled: training_enabled, rate: if training_enabled {training_rate} else {1.0}, measures: training_measures, bookmarks: training_bookmarks, scroll_speed: if fixed_bpm > 0.0 {1.0} else {resolved_options.scroll_speed() as f64}, original_course, fixed_bpm, fixed_scroll, base_bpm,
+                scroll_ms: skin_dir.and_then(|d|tja_skin::config::SkinConfig::load(d).ok()).and_then(|c|c.get("Game_Training_ScrollTime").and_then(|v|v.parse::<f64>().ok())).filter(|v|v.is_finite()).unwrap_or(350.0).clamp(0.0,10000.0), ..Default::default() },
             skin_scene,
             engine,
             layout,
@@ -1324,6 +1426,7 @@ impl Session {
             voice_enabled,
             combo_voices: skin_dir.map(|dir|skin_audio::load_combo_voices(dir, sample_rate, judge_queue_capacity)).unwrap_or_default(),
             combo_voice_triggers: 0,
+            combo_balloon:None,
             // Loaded by TextureLoader; the reference has no playback caller.
             _result_best_score_voice: skin_audio("Sounds/ResultScreen/BestScore"),
             result_bgm_intro: if selected_course_index < 5 {
@@ -1406,8 +1509,155 @@ impl Session {
 
     /// Master clock: what the listener hears right now.
     pub fn now_ms(&self) -> f64 {
-        self.clock.played_time() * 1000.0 - self.note_offset_ms
+        if let Some(time)=self.training.preview_ms { return time; }
+        let target=self.clock.played_time() * 1000.0 * self.training.rate - self.note_offset_ms;
+        if self.training.paused {
+            if let Some(start)=self.training.scroll_start {
+                let p=(start.elapsed().as_secs_f64()*1000.0/self.training.scroll_ms.max(0.001)).clamp(0.0,1.0);
+                return self.training.scroll_from+(target-self.training.scroll_from)*(1.0-(1.0-p).powi(2)).sqrt();
+            }
+        }
+        target
     }
+    /// Seek commands require a drained Android audio pump; live options preserve the clock.
+    pub fn training_command(&mut self, command: i32, value: f64) {
+        if !self.training.enabled || !value.is_finite() { return; }
+        if command == 18 || command == 19 {
+            if !self.training.paused { return; }
+            let Some(mut course) = self.training.original_course.clone() else { return; };
+            self.training.fixed_bpm = if command == 18 { value.clamp(0.0, 2000.0) } else { 0.0 };
+            self.training.fixed_scroll = if command == 19 { value.clamp(0.0, 200.0) } else { 0.0 };
+            if self.training.fixed_bpm > 0.0 {
+                self.layout.px_per_beat /= self.training.scroll_speed.max(0.1) as f32;
+                self.training.scroll_speed = 1.0;
+            }
+            set_visual_scroll(&mut course, self.training.fixed_bpm / self.training.rate, self.training.fixed_scroll);
+            self.engine.training_replace_visual_course(course);
+            self.visible_bar_index = VisibleBarIndex::new(&self.engine.course().bars, &self.layout);
+            self.snapshot_dirty = true;
+            return;
+        }
+        if command==5 {
+            let measure=if self.training.paused {self.training.measure} else {
+                self.training.measures.partition_point(|t|*t<=self.now_ms()).saturating_sub(1)
+            };
+            match self.training.bookmarks.binary_search(&measure) {
+                Ok(index)=>{self.training.bookmarks.remove(index);},
+                Err(index)=>self.training.bookmarks.insert(index,measure),
+            }
+            return;
+        }
+        if matches!(command,8|9|10) {
+            match command {
+                8=> { self.auto_play=!self.auto_play; self.input_dispatch_ms=None; self.engine.training_live_options(self.auto_play,None); },
+                9=> { self.training.branch=(value as i32).clamp(0,2); self.engine.training_live_options(self.auto_play,Some(self.training.branch)); },
+                10=> {
+                    let previous=self.training.scroll_speed.max(0.1);
+                    self.training.scroll_speed=((previous*10.0).round()+value).clamp(1.0,2000.0)/10.0;
+                    self.layout.px_per_beat *= (self.training.scroll_speed/previous) as f32;
+                },
+                _=>{}
+            }
+            self.snapshot_dirty=true; return;
+        }
+        if command==16 {
+            if self.training.paused {
+                let end=self.engine.course().chart_end_time_ms.max(1.0);
+                let time=value.clamp(0.0,end);
+                self.training.preview_ms=Some(time);
+                self.training.measure=self.training.measures.partition_point(|t|*t<=time).saturating_sub(1);
+                self.snapshot_dirty=true;
+            }
+            return;
+        }
+        let scroll_from=self.now_ms();
+        self.training.preview_ms=None;
+        if command==0 {
+            let time=self.now_ms();
+            self.training.measure=self.training.measures.partition_point(|t|*t<=time).saturating_sub(1);
+            self.training.paused=true;
+        } else if command==11 {
+            self.training.playback_start_ms=scroll_from;
+            self.training.paused=false;
+        }
+        else if !self.training.paused { return; }
+        match command {
+            1=>self.training.measure=(self.training.measure as i64+value as i64).clamp(0,self.training.measures.len() as i64-1) as usize,
+            15=>self.training.measure=self.training.measures.partition_point(|time|*time<=value).saturating_sub(1).min(self.training.measures.len()-1),
+            2=>self.training.measure=0,
+            3=>self.training.measure=self.training.measures.len()-1,
+            4=>{
+                self.training.rate=((self.training.rate*10.0).round()+value).clamp(3.0,200.0)/10.0;
+                if self.training.fixed_bpm > 0.0 {
+                    if let Some(mut course)=self.training.original_course.clone() {
+                        set_visual_scroll(&mut course,self.training.fixed_bpm/self.training.rate,0.0);
+                        self.engine.training_replace_visual_course(course);
+                        self.visible_bar_index=VisibleBarIndex::new(&self.engine.course().bars,&self.layout);
+                    }
+                }
+            },
+            6=>if let Some(m)=self.training.bookmarks.iter().rev().find(|m|self.training.measures[**m]<scroll_from-0.5) {self.training.measure=*m;},
+            7=>if let Some(m)=self.training.bookmarks.iter().find(|m|self.training.measures[**m]>scroll_from+0.5) {self.training.measure=*m;},
+            12=>if let Some(m)=self.training.bookmarks.iter().rev().find(|m|**m<=self.training.measure) {self.training.measure=*m;},
+            13=>if let Some(m)=self.training.bookmarks.iter().find(|m|**m>=self.training.measure) {self.training.measure=*m;},
+            _=>{}
+        }
+        self.training.scroll_from=scroll_from;
+        self.training.scroll_start=if matches!(command,1|2|3) && self.training.scroll_ms>0.0 {Some(Instant::now())} else {None};
+        let time=match command {
+            0|11=>scroll_from,
+            17=>self.training.playback_start_ms,
+            _=>self.training.measures[self.training.measure],
+        };
+        self.training.measure=self.training.measures.partition_point(|t|*t<=time).saturating_sub(1);
+        self.engine.training_seek(time,self.auto_play,self.training.branch);
+        self.clock.reset((time+self.note_offset_ms)/1000.0/self.training.rate);
+        self.mixer.seek_frame(((time+self.note_offset_ms).max(0.0)*self.clock.sample_rate() as f64/1000.0) as u64);
+        self.last_advanced_frame=0;
+        self.end_seen=false;
+        self.result_start_ms=None; self.result_wall_start=None;
+        self.roll_hud_event=None; self.balloon_actor_event=None; self.kusudama_result=None;
+        self.kusudama_starts.clear(); self.combo_balloon=None; self.judge_anim=None;
+        self.character_misses=0; self.score_rank_start_ms=[None;7];
+        self.combo_animation=tja_render::ComboAnimation::new(time);
+        self.runners.clear();
+        self.flying_hits.clear(); self.hit_impacts.clear(); self.drum_requests.clear();
+        self.judge_queue.clear(); self.score_add_value=0; self.score_pulse_start_ms=None;
+        self.combo_milestone_start_ms=None; self.lane_flash_hit_ms=[f64::NEG_INFINITY;3];
+        self.lane_flash_terminal_seen=[false;3];
+        self.combo_for_animation=0; self.displayed_score=0;
+        self.input_dispatch_ms=None;
+        self.reset_input_timeline(); self.snapshot_dirty=true;
+    }
+
+    pub fn background_color(&self)->u32 { self.layout.background_color }
+
+    pub fn judge_meter_data(&self,width: usize,height: usize)->([i64;4],f32) {
+        let result=self.engine.result();
+        ([result.perfect,result.good,result.bad,result.roll_hits],
+            (width as f32/self.layout.resolution_x).min(height as f32/self.layout.resolution_y))
+    }
+
+    pub fn training_enabled(&self) -> bool { self.training.enabled }
+
+    pub fn base_bpm(&self) -> f64 { self.training.base_bpm }
+
+    pub fn training_state(&self) -> String {
+        if !self.training.enabled { return "{}".into(); }
+        let time=self.now_ms();
+        let measure=if self.training.paused {self.training.measure} else {self.training.measures.partition_point(|t|*t<=time).saturating_sub(1)};
+        let course=self.engine.course();
+        let end=course.chart_end_time_ms.max(self.mixer.bgm_duration_frames() as f64*1000.0/self.clock.sample_rate() as f64).max(1.0);
+        let entering = self.fifo_start.is_some() && self.fifo_start_epoch.is_none_or(|epoch|
+            epoch.elapsed().as_secs_f64()*1000.0 < tja_skin::song_loading::FIFO_FADE_IN_VISUAL_MS);
+        serde_json::json!({"entering":entering,"scrolling":self.training.paused && self.training.scroll_start.is_some_and(|t|t.elapsed().as_secs_f64()*1000.0<self.training.scroll_ms),"paused":self.training.paused,"ended":self.engine.finished(),"measure":measure+1,"course":self.selected_course_index,
+            "count":self.training.measures.len(),"rate":self.training.rate,"time":time,"end":end,
+            "hasBranches":!course.branch_points.is_empty(),"scrollSpeed":self.training.scroll_speed,"fixedBpm":self.training.fixed_bpm,"fixedScroll":self.training.fixed_scroll,"baseBpm":self.training.base_bpm,"furthest":self.training.furthest,"auto":self.auto_play,"branch":self.training.branch,
+            "bookmarks":self.training.bookmarks.iter().map(|i|serde_json::json!([i+1,self.training.measures[*i]])).collect::<Vec<_>>(),
+            "playbackStart":self.training.playback_start_ms,"gogoRanges":course.gogo_ranges.iter().map(|r|[r.start,r.end]).collect::<Vec<_>>(),
+            "gogo":course.gogo_ranges.iter().map(|r|r.start).collect::<Vec<_>>()}).to_string()
+    }
+
     pub fn set_player_volumes(&mut self, music: f32, effects: f32, voice: bool) {
         if !music.is_finite() || !effects.is_finite() { return; }
         self.music_volume = music.clamp(0.0,1.0);
@@ -1460,12 +1710,13 @@ impl Session {
     /// 144 Hz presentation cannot change judgement, branching, autoplay, or
     /// result timing.
     fn advance_playhead(&mut self) {
+        if self.training.enabled && self.training.paused { return; }
         let played_frame = self.clock.played_frames();
         if played_frame == self.last_advanced_frame {
             return;
         }
         self.last_advanced_frame = played_frame;
-        let t = self.input_dispatch_ms.filter(|_| self.replay_playback.is_none())
+        let t = self.input_dispatch_ms.filter(|_| !self.auto_play && self.replay_playback.is_none())
             .map_or(self.now_ms(), |confirmed| self.now_ms().min(confirmed));
         self.apply_replay_until(t);
         self.engine.update(t);
@@ -1478,6 +1729,7 @@ impl Session {
     }
 
     fn observe_finished(&mut self, t: f64) {
+        if self.training.enabled { self.training.furthest=self.training.furthest.max(t); return; }
         if self.engine.finished() {
             self.end_seen = true;
             if self.result_start_ms.is_none() {
@@ -1762,13 +2014,6 @@ impl Session {
         judge
     }
 
-    fn record_both_taiko_pads(&mut self, don: bool) {
-        let first_pad = if don { 0 } else { 2 };
-        let visual_now_ms = self.now_ms();
-        self.taiko_pad_visual_hit_ms[first_pad] = visual_now_ms;
-        self.taiko_pad_visual_hit_ms[first_pad + 1] = visual_now_ms;
-    }
-
     fn record_auto_taiko_pad(&mut self, don: bool) {
         // OpenTaiko AutoplayDoHit switches hands before dispatching each hit.
         self.auto_right_hand = !self.auto_right_hand;
@@ -1880,6 +2125,13 @@ impl Session {
             // a whole balloon can begin and pop between two display frames.
             if event.kind.is_balloon() {
                 self.roll_hud_event = None;
+                // Own the pose from the first hit through the terminal event.
+                // The visual clock can cross the tail before guarded judging,
+                // or an input can advance judging ahead of that clock. Neither
+                // changes a character back to Normal between these events.
+                if event.roll && event.balloon_result.is_none() {
+                    self.balloon_actor_event = Some((event.kind, 0, event.time_ms));
+                }
             }
             if event.kind == tja_core::NoteType::Mine
                 || (event.kind == tja_core::NoteType::FuseRoll
@@ -1896,7 +2148,10 @@ impl Session {
                 let actor_start = if !popped && event.kind != tja_core::NoteType::Kusudama {
                     self.now_ms().max(event.time_ms)
                 } else { event.time_ms };
-                self.balloon_actor_event = Some((event.kind, if popped { 1 } else { 2 }, actor_start));
+                // ProcessRollEnd only starts Balloon_Miss after a struck balloon.
+                if popped || event.roll_hits > 0 || event.kind == tja_core::NoteType::Kusudama {
+                    self.balloon_actor_event = Some((event.kind, if popped { 1 } else { 2 }, actor_start));
+                }
                 if event.kind == tja_core::NoteType::Kusudama {
                     if let Some(&start_time_ms) = self.kusudama_starts.get(&event.note_id) {
                         self.kusudama_result = Some(tja_render::KusudamaDraw {
@@ -1943,6 +2198,7 @@ impl Session {
                 }
                 if !event.roll && matches!(judge, Judge::Perfect | Judge::Good) {
                     self.combo_animation.note_hit(event.time_ms);
+                    if event.combo==50 || event.combo>0 && event.combo%100==0 {self.combo_balloon=Some((event.combo,event.time_ms));}
                 }
                 let row = match event.kind {
                     tja_core::NoteType::Mine => 4,
@@ -1980,13 +2236,6 @@ impl Session {
                     self.play_drum_sound(event.input_don, false);
                 }
                 self.record_auto_taiko_pad(event.input_don);
-            }
-            if !event.roll
-                && event.kind.big()
-                && event.big_input
-                && matches!(event.judge, Some(Judge::Perfect | Judge::Good))
-            {
-                self.record_both_taiko_pads(event.input_don);
             }
             self.last_hit_frame = self.frame_counter;
             // Kusudama has its own screen effect; ordinary balloon/fuse pops
@@ -2117,7 +2366,7 @@ impl Session {
     fn audio_ms_at_frame(&self, frame: i64, sample_rate: u32) -> f64 {
         let current_frame = self.clock.played_frames() as i64;
         let delta_frames = frame.saturating_sub(current_frame);
-        self.now_ms() + delta_frames as f64 * 1000.0 / sample_rate as f64
+        self.now_ms() + delta_frames as f64 * 1000.0 * self.training.rate / sample_rate as f64
     }
 
     fn apply_replay_until(&mut self, audio_ms: f64) {
@@ -2164,6 +2413,7 @@ impl Session {
         } else {
             0
         };
+        self.mixer.set_bgm_rate(self.training.rate);
         self.mixer.fill_with_bgm_delay(f32buf, leading_silence_frames);
         for (dst, src) in out.iter_mut().zip(f32buf.iter()) {
             *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
@@ -2320,8 +2570,8 @@ impl Session {
             row, elapsed_ms:(t-start).max(0.0) as f32,
         }));
         scene.judge_position_offset = (
-            layout.judge_x/scale-self.layout.judge_x,
-            layout.note_y/scale-self.layout.note_y,
+            layout.judge_frame_x/scale-self.layout.judge_frame_x,
+            layout.judge_frame_y/scale-self.layout.judge_frame_y,
         );
 
         self.hit_impacts.retain(|hit| {
@@ -2341,8 +2591,8 @@ impl Session {
                 good: hit.good,
                 big: hit.big,
                 position_offset: (
-                    layout.judge_x - self.layout.judge_x * scale,
-                    layout.note_y - self.layout.note_y * scale,
+                    layout.judge_frame_x - self.layout.judge_frame_x * scale,
+                    layout.judge_frame_y - self.layout.judge_frame_y * scale,
                 ),
             });
             // The source draws the final counter value once before retiring.
@@ -2391,8 +2641,9 @@ impl Session {
         scene.kusudama = self.kusudama_result.map(|mut cue| { cue.now_ms = t; cue });
         for idx in self.engine.visible_note_range(t - 1500.0, t + 6000.0) {
             let note = self.engine.note_at(idx);
-            if self.engine.state_of(idx) != NoteState::Pending
-                && !(note.kind.is_roll() && !note.kind.is_balloon()) {
+            if self.training.preview_ms.is_none() && self.engine.state_of(idx) != NoteState::Pending
+                && !(note.kind.is_roll() && !note.kind.is_balloon())
+                && !(note.kind == tja_core::NoteType::Balloon && self.engine.roll_last_hit(note.id).is_none()) {
                 continue;
             }
             if note.kind == tja_core::NoteType::Kusudama
@@ -2481,10 +2732,7 @@ impl Session {
             };
             if note.kind.is_balloon()
                 && t >= note.time_ms
-                && self
-                    .engine
-                    .active_roll(t)
-                    .is_some_and(|active| active.note.id == note.id && active.hits > 0)
+                && self.engine.roll_last_hit(note.id).is_some()
             {
                 continue;
             }
@@ -2506,7 +2754,10 @@ impl Session {
                 velocity: (0.0, 0.0),
             };
             let (render_x, render_y) = skin_note_origin(&skin_note, &layout, t);
-            if !skin_note_intersects_view(&skin_note, &layout, self.skin.as_ref(), scale) {
+            // Visibility must use the same parked/tail origin as drawing.
+            // A balloon's original head can already be far offscreen.
+            let visible_note = SkinNote { x: render_x, y: render_y, ..skin_note };
+            if !skin_note_intersects_view(&visible_note, &layout, self.skin.as_ref(), scale) {
                 continue;
             }
             if self.skin.is_some() && !waiting_for_multi_hit {
@@ -2603,10 +2854,12 @@ impl Session {
 
         let (visual_gogo, visual_gogo_start) = self.engine.gogo_state_at(t);
         scene.gogo = visual_gogo;
+        scene.training_background_ms=self.training.animation_epoch.map(|epoch|epoch.elapsed().as_secs_f64()*1000.0);
         scene.branch = self.engine.branch_transition().map(|(from,to,start)| (from,to,(t-start).max(0.0) as f32));
         scene.combo = self.engine.combo().max(0) as u32;
         scene.character_misses = self.character_misses;
         scene.combo_animation = self.combo_animation.frame(t);
+        scene.combo_balloon=self.combo_balloon.map(|(n,start)|(n,(t-start).max(0.) as f32)).filter(|(_,age)|*age<2870.);
         scene.score = current_score;
         scene.score_add = if (t - self.score_add_start_ms) < 930.0 {
             self.score_add_value
@@ -2644,19 +2897,16 @@ impl Session {
             animation_ms: self.clock.played_frames() as f64 * 1000.0 / self.clock.sample_rate() as f64,
             position_offset: (position_offset.0 / scale, position_offset.1 / scale),
         });
+        scene.balloon_actor = self.balloon_actor_event.map(|(kind, phase, start)| tja_render::BalloonActorDraw {
+            kind, phase, elapsed_ms: (t - start).max(0.0) as f32,
+            entry_elapsed_ms: 0.0, position_offset,
+        });
         // CActImplBalloon draws its balloon/count only after the first hit.
-        // Until then the parked Notes.png balloon remains the only image.
+        // An untouched Notes.png balloon parks until its tail, then scrolls away.
         if let Some(active) = self
             .engine
             .active_roll(t)
             .filter(|roll| roll.note.kind.is_balloon())
-            .or_else(|| {
-                // The visual playhead may pass the tail before the guarded
-                // judge clock commits a miss. Keep the struck balloon's pose
-                // until that decision instead of briefly restoring Normal.
-                self.engine.active_roll(t.min(self.engine.now_ms()).next_down())
-                    .filter(|roll|roll.note.kind.is_balloon() && roll.hits>0 && t>=roll.note.end_time_ms)
-            })
         {
             let last_hit = self.engine.roll_last_hit(active.note.id);
             let age = t - last_hit.unwrap_or(t);
@@ -2675,21 +2925,13 @@ impl Session {
                 });
             }
             let idle = kusudama && (last_hit.is_none() || age >= 200.0);
-            scene.balloon_actor = (kusudama || last_hit.is_some()).then_some(tja_render::BalloonActorDraw {
+            if kusudama { scene.balloon_actor = Some(tja_render::BalloonActorDraw {
                 kind: active.note.kind,
                 phase: if idle { 3 } else { 0 },
                 elapsed_ms: if idle { last_hit.map_or(t - active.note.time_ms, |_| age - 200.0) } else { age }.max(0.0) as f32,
                 entry_elapsed_ms: (t - active.note.time_ms).max(0.0) as f32,
                 position_offset,
-            });
-        } else if let Some((kind, phase, start)) = self.balloon_actor_event {
-            scene.balloon_actor = Some(tja_render::BalloonActorDraw {
-                kind,
-                phase,
-                elapsed_ms: (t - start).max(0.0) as f32,
-                entry_elapsed_ms: 0.0,
-                position_offset,
-            });
+            }); }
         }
 
         let gogo_elapsed_ms = visual_gogo_start
@@ -2706,6 +2948,7 @@ impl Session {
 
         let tower_enabled=self.selected_course_index==6;
         let (tower_current_floor,tower_total_floors,tower_floor_progress)=tower_floor_state(course,t,tower_enabled);
+        let judge_frame_origin = (layout.judge_x - self.user_judge_dx(scale), layout.note_y);
         RenderSnapshot {
             t,
             layout,
@@ -2715,6 +2958,7 @@ impl Session {
             skin_notes: skin_notes_arc,
             judge_anim,
             judge_origin_velocity,
+            judge_frame_origin,
             end_seen: self.end_seen(),
             result_elapsed_ms,
             ending_elapsed_ms: self.ending().then_some(elapsed),
@@ -2763,7 +3007,7 @@ impl Session {
         let clock_frame = self.clock.played_frames();
         let requested_scale =
             (width as f32 / self.layout.resolution_x).min(height as f32 / self.layout.resolution_y);
-        if !self.end_seen && !self.snapshot_dirty {
+        if !self.end_seen && !self.snapshot_dirty && !(self.training.enabled && self.training.paused) {
             if let Some((cached_frame, snapshot)) = &self.snapshot_cache {
                 if *cached_frame == clock_frame
                     && snapshot.scale == requested_scale
@@ -3020,6 +3264,11 @@ impl Session {
         if let Some(command) = skin.level_change_sprite(snapshot.scene.branch, scale) {
             if !write_note_sprite_command(out, &mut count, command) { return None; }
         }
+        if !skin.has_active_balloon_actor() && !write_note_sprite_command(out,&mut count,tja_skin::GameplaySpriteDraw {
+            texture:tja_skin::GameplaySpriteTexture::CharacterLayer,dynamic_texture_index:None,
+            source:(0,0,1,1),destination:(0.,0.,1.,1.),opacity:1.,tint:0xFFFFFFFF,
+            anchor_time_ms:0.,velocity:(0.,0.),rotation_degrees:0.,flip_x:false,blend_mode:tja_render::BlendMode::Normal,
+        }) {return None;}
         let combo_guide = snapshot.scene.combo_guide_index();
         let mut append = |command| write_note_sprite_command(out, &mut count, command);
         if !skin.visit_gogo_splash_sprites(snapshot.scene.gogo_effect, scale, snapshot.course_index, &mut append) {
@@ -3031,13 +3280,7 @@ impl Session {
             snapshot.scene.combo_animation,
             combo_guide,
             &mut append,
-        ) || !skin.visit_score_sprites(snapshot.scene.score, snapshot.scene.score_pulse_elapsed_ms, scale, &mut append)
-            || !skin.visit_score_add_sprites(
-                snapshot.scene.score_add,
-                snapshot.scene.score_add_elapsed_ms,
-                scale,
-                &mut append,
-            )
+        ) || !skin.visit_score_sprites(snapshot.scene.score,snapshot.scene.score_pulse_elapsed_ms,scale,&mut append)
         {
             return None;
         }
@@ -3125,12 +3368,19 @@ impl Session {
             return None;
         }
         let mut append = |command| write_note_sprite_command(out, &mut count, command);
+        if !skin.visit_combo_balloon(snapshot.scene.combo_balloon,scale,&mut append) {return None;}
         if let Some(hud) = snapshot.scene.roll_hud.filter(|hud| !hud.kind.is_balloon()) {
             if !skin.visit_roll_hud(hud, scale, &mut append) {
                 return None;
             }
         }
         if !skin.visit_judgement_sprites(&snapshot.scene,snapshot.judge_anim,scale,&mut append) {return None;}
+        if skin.has_active_balloon_actor() && !append(tja_skin::GameplaySpriteDraw {
+            texture:tja_skin::GameplaySpriteTexture::CharacterLayer,dynamic_texture_index:None,
+            source:(0,0,1,1),destination:(0.,0.,1.,1.),opacity:1.,tint:0xFFFFFFFF,
+            anchor_time_ms:0.,velocity:(0.,0.),rotation_degrees:0.,flip_x:false,blend_mode:tja_render::BlendMode::Normal,
+        }) {return None;}
+
         if !skin.visit_kusudama_sprites(snapshot.scene.kusudama, scale,
             snapshot.scene.gauge, snapshot.result.cleared, snapshot.bpm, &mut append) {
             return None;
@@ -3144,6 +3394,8 @@ impl Session {
             if !append(puchi) { return None; }
         }
 
+        // The floating score increment stays in front of characters/Puchi.
+        if !skin.visit_score_add_sprites(snapshot.scene.score_add,snapshot.scene.score_add_elapsed_ms,scale,&mut append) {return None;}
         // CActFIFOStart FadeIn is the topmost actor: emit it after every HUD
         // command so Android's Canvas draws it last. The curtain texture set
         // mirrors the enum ids the platform renderer decodes (160..=164).
@@ -3198,6 +3450,7 @@ fn draw_skin_lane_overlay(
     skin_notes: &[SkinNote],
     now_ms: f64,
     scale: f32,
+    judge_frame_origin: (f32, f32),
     gogo_elapsed_ms: f64,
     judge_anim: Option<(usize, f32)>,
     title: &str,
@@ -3236,7 +3489,7 @@ fn draw_skin_lane_overlay(
             }
             skin.draw_game_gauge_labels(frame, scene.gauge, scale);
         }
-        if !skin.draw_judge_frame(frame, layout.judge_x, layout.note_y, scale) {
+        if !skin.draw_judge_frame(frame, judge_frame_origin.0, judge_frame_origin.1, scale) {
             tja_render::draw_judge_frame(frame, layout);
         }
         if let Some(fire) = skin.gogo_fire_sprite(scene.gogo, scene.gogo_effect, scale) {
@@ -3286,7 +3539,7 @@ fn draw_skin_lane_overlay(
             skin.draw_gameplay_taiko_labels(frame, scale, course_index, auto_play);
         }
     }
-    if draw_characters {skin.draw_gameplay_characters(frame,scale,now_ms,scene.gauge,cleared,bpm,scene.gogo);}
+    if draw_characters && !skin.has_active_balloon_actor() {skin.draw_gameplay_characters(frame,scale,now_ms,scene.gauge,cleared,bpm,scene.gogo);}
     if !use_hardware_sprite_layer {
         skin.visit_gogo_splash_sprites(scene.gogo_effect, scale, course_index,
             |command| skin.draw_gameplay_sprite(frame, command));
@@ -3305,10 +3558,12 @@ fn draw_skin_lane_overlay(
     );
     if !use_hardware_sprite_layer {
         skin.draw_game_panel_labels(frame, title, genre, scale);
+        skin.visit_combo_balloon(scene.combo_balloon,scale,&mut |c|skin.draw_gameplay_sprite(frame,c));
         if let Some(hud) = scene.roll_hud.filter(|hud| !hud.kind.is_balloon()) {
             skin.draw_roll_hud(frame, hud, scale);
         }
         skin.visit_judgement_sprites(scene,judge_anim,scale,|command|skin.draw_gameplay_sprite(frame,command));
+        if draw_characters && skin.has_active_balloon_actor() {skin.draw_gameplay_characters(frame,scale,now_ms,scene.gauge,cleared,bpm,scene.gogo);}
     }
     if !use_hardware_sprite_layer {
         if !separate_dynamic_overlays {
@@ -3323,6 +3578,7 @@ fn draw_skin_lane_overlay(
                 |command|skin.draw_gameplay_sprite(frame,command));
         }
     }
+    if !use_hardware_sprite_layer {skin.draw_score_add(frame,scene.score_add,scene.score_add_elapsed_ms,scale);}
     if let Some(times) = stage_times_ns.as_mut() {
         times[2..6].copy_from_slice(&dynamic_timings);
     }
@@ -3426,6 +3682,7 @@ fn render_lane_overlay_frame(
             snapshot.skin_notes.as_ref(),
             snapshot.t,
             snapshot.scale,
+            snapshot.judge_frame_origin,
             snapshot.gogo_elapsed_ms,
             snapshot.judge_anim,
             snapshot.title.as_str(),
@@ -3492,7 +3749,7 @@ impl GameplayBackgroundSpriteWriter {
     pub fn write(&self, snapshot: &RenderSnapshot, out: &mut [f32]) -> Option<usize> {
         let mut count = 0;
         self.layout
-            .write(snapshot.scale, snapshot.t, |command| {
+            .write(snapshot.scale, snapshot.scene.training_background_ms.unwrap_or(snapshot.t), |command| {
                 write_note_sprite_command(out, &mut count, command)
             })
             .then_some(count)
@@ -3522,6 +3779,10 @@ pub struct GameplayRenderer {
 }
 
 impl GameplayRenderer {
+    pub fn configure_training(&mut self, directory: Option<&std::path::Path>) {
+        if let (Some(skin),Some(root))=(self.skin.as_mut(),directory) { skin.activate_training(root); }
+    }
+
     pub fn configure_play_options(&mut self, options: &tja_skin::play_options::PlayOptions) {
         if let Some(skin) = self.skin.as_mut() { skin.configure_play_options(options); }
         if let Some(skin) = self.result_skin.as_mut() { skin.configure_play_options(options); }
@@ -3617,21 +3878,11 @@ impl GameplayRenderer {
         }
         if let Some(skin) = self.skin.as_mut() {
             skin.set_gameplay_actor_state(&snapshot.scene);
-            skin.draw_gameplay_static(
-                &mut frame,
-                &snapshot.layout,
-                snapshot.layout.background_color,
-                snapshot.scale,
-                snapshot.t,
-                snapshot.scene.gauge,
-                snapshot.result.cleared,
-                snapshot.bpm,
-                snapshot.scene.gogo,
-                snapshot.title.as_str(),
-                snapshot.genre.as_str(),
-                snapshot.course_index,
-                snapshot.auto_play,
-            );
+            skin.draw_game_background_for_course(&mut frame,snapshot.layout.background_color,
+                snapshot.scale,snapshot.t,snapshot.scene.gauge,snapshot.result.cleared,
+                snapshot.bpm,snapshot.scene.gogo,snapshot.course_index);
+            skin.draw_gameplay_static_foreground(&mut frame,&snapshot.layout,snapshot.scale,
+                snapshot.title.as_str(),snapshot.genre.as_str(),snapshot.course_index,snapshot.auto_play);
             if snapshot.course_index == 6 {
                 skin.draw_tower_gameplay(
                     &mut frame,
@@ -3726,6 +3977,15 @@ impl GameplayRenderer {
         }
     }
 
+    pub fn render_judge_meter(&self,pixels: &mut [u32],width: usize,height: usize,
+        counts: [i64;4],scale: f32) {
+        let mut frame=Frame::new(pixels,width,height);
+        frame.fill(0);
+        if let Some(skin)=self.skin.as_ref() {
+            skin.draw_judge_meter(&mut frame,counts[0],counts[1],counts[2],counts[3],scale);
+        }
+    }
+
     pub fn render_panel(
         &mut self,
         pixels: &mut [u32],
@@ -3811,6 +4071,10 @@ pub struct LaneRenderer {
 }
 
 impl LaneRenderer {
+    pub fn configure_training(&mut self, directory: Option<&std::path::Path>) {
+        if let (Some(skin),Some(root))=(self.skin.as_mut(),directory) { skin.activate_training(root); }
+    }
+
     pub fn new(skin_dir: Option<&std::path::Path>) -> Self {
         let scene = skin_dir.and_then(|dir| tja_skin::scene::SkinScene::load(dir, &[], 0).ok()).unwrap_or_default();
         Self::new_with_scene(skin_dir, &scene)
@@ -3916,13 +4180,18 @@ mod tests {
     #[test]
     fn player_offsets_shift_chart_time_and_judge_geometry_without_changing_audio_rate() {
         let chart="BPM:120\nCOURSE:Oni\n#START\n1000,\n0000,\n#END\n";
-        let base=Session::new(chart,"",None,None,None,0.0).unwrap();
+        let mut base=Session::new(chart,"",None,None,None,0.0).unwrap();
         for offset in [-125.0,125.0] {
             let mut session=Session::new(chart,&format!("user_note_offset_ms={offset}\nuser_judge_offset=60\nuser_music_volume=35\nuser_effects_volume=20"),None,None,None,0.0).unwrap();
             session.report_played(24000);
             assert_eq!(session.now_ms(),500.0-offset);
             assert_eq!(session.clock.sample_rate(),base.clock.sample_rate());
             assert_eq!(session.layout_at(500.0,1.0).judge_x,base.layout_at(500.0,1.0).judge_x+60.0*base.layout.resolution_x/1280.0);
+            // The user offset moves only the judgement origin: the frame sprite
+            // pins to the skin position so notes visibly cross it shifted.
+            assert_eq!(session.layout_at(500.0,1.0).judge_frame_x,base.layout_at(500.0,1.0).judge_frame_x);
+            assert_eq!(session.layout_at(500.0,1.0).judge_frame_y,base.layout_at(500.0,1.0).judge_frame_y);
+            assert_eq!(session.render_snapshot(1280,720).judge_frame_origin,base.render_snapshot(1280,720).judge_frame_origin);
             assert!((session.music_volume-0.35).abs()<0.001);
             assert!((session.se_volume-0.20).abs()<0.001);
         }
@@ -3996,6 +4265,45 @@ mod tests {
     }
 
     #[test]
+    fn big_autoplay_notes_use_one_alternating_pad_and_milestone_balloons() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n3333,\n#END";
+        let mut s=Session::new_with_skin(chart,"",None,None,None,0.,None,true).unwrap();
+        s.report_played(480);
+        let a=s.render_snapshot(1280,720);
+        assert_eq!(a.scene.taiko_pad_brightness.iter().filter(|&&v|v>0).count(),1);
+    }
+    #[test]
+    fn normal_character_is_behind_score_but_balloon_is_above_judgement() {
+        use tja_skin::GameplaySpriteTexture as T;
+        let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
+        let mut game=Session::new_with_skin("BPM:120\nCOURSE:Oni\n#START\n1000,\n#END","",None,None,None,0.,Some(&root),false).unwrap();
+        let mut snapshot=game.render_snapshot(1280,720);
+        let mut out=vec![0.;NOTE_SPRITE_STRIDE*2048];
+        let n=game.write_hardware_sprites(&snapshot,&mut out,false,false).unwrap();
+        let slots=out[..n*NOTE_SPRITE_STRIDE].chunks_exact(NOTE_SPRITE_STRIDE).map(|c|c[0] as u16).collect::<Vec<_>>();
+        let at=|t:T|slots.iter().position(|&s|s==t as u16).unwrap();
+        assert!(at(T::CharacterLayer)<at(T::Score));
+        Arc::make_mut(&mut snapshot.scene).balloon_actor=Some(tja_render::BalloonActorDraw {kind:NoteType::Balloon,phase:0,elapsed_ms:50.,entry_elapsed_ms:500.,position_offset:(0.,0.)});
+        Arc::make_mut(&mut snapshot.scene).judge_popups.push(tja_render::JudgePopupDraw {row:0,elapsed_ms:50.});
+        Arc::make_mut(&mut snapshot.scene).score_add=100;
+        Arc::make_mut(&mut snapshot.scene).score_add_elapsed_ms=100.;
+        let n=game.write_hardware_sprites(&snapshot,&mut out,false,false).unwrap();
+        let slots=out[..n*NOTE_SPRITE_STRIDE].chunks_exact(NOTE_SPRITE_STRIDE).map(|c|c[0] as u16).collect::<Vec<_>>();
+        let at=|t:T|slots.iter().position(|&s|s==t as u16).unwrap();
+        assert!(at(T::CharacterLayer)>at(T::JudgePopup));
+        assert!(at(T::ScoreAdd)>at(T::CharacterLayer));
+        if let Some(puchi)=slots.iter().position(|&s|s==T::BalloonPuchi as u16) {assert!(at(T::ScoreAdd)>puchi);}
+
+    }
+    #[test]
+    fn arbitrary_settings_speeds_transform_scroll_and_audio_together() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n1000,\n#END";
+        let mut s=Session::new(chart,"user_scroll_speed=1.37\nuser_playback_rate=1.23",None,None,None,0.).unwrap();
+        let snapshot=s.render_snapshot(1280,720);
+        assert!((snapshot.bpm-147.6).abs()<0.01);
+        assert!(snapshot.layout.px_per_beat>300.);
+    }
+    #[test]
     fn automatic_miss_does_not_show_bad_popup_but_struck_bad_does() {
         let chart="BPM:120\nCOURSE:Oni\n#START\n1000,\n#END";
         let mut missed=Session::new(chart,"",None,None,None,0.0).unwrap();
@@ -4045,9 +4353,29 @@ mod tests {
     }
 
     #[test]
+    fn judge_effects_follow_frame_not_user_note_offset() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n#JPOSSCROLL 0 40 1\n1000,\n#END";
+        for offset in [-250, 0, 250] {
+            for (width,height) in [(1280,720),(640,360)] {
+                let mut game=Session::new(chart,&format!("user_judge_offset={offset}"),None,None,None,0.0).unwrap();
+                assert_eq!(game.tap_at_ms(0.0,true),Some(Judge::Perfect));
+                game.report_played(4800);
+                let snap=game.render_snapshot(width,height);
+                let expected=(snap.layout.judge_frame_x-game.layout.judge_frame_x*snap.scale,
+                    snap.layout.judge_frame_y-game.layout.judge_frame_y*snap.scale);
+                assert!((snap.scene.judge_position_offset.0*snap.scale-expected.0).abs()<0.01);
+                assert!(!snap.scene.hit_impacts.is_empty());
+                assert_eq!(snap.scene.hit_impacts[0].position_offset,expected);
+            }
+        }
+    }
+
+    #[test]
     fn rank_popups_capture_crossed_thresholds_once_and_survive_skipped_frames() {
         let chart="BPM:120\nCOURSE:Oni\nSCOREMODE:1\nSCOREINIT:1000000\nSCOREDIFF:0\n#START\n111,\n#END";
-        let mut game=Session::new(chart,"",None,None,None,0.0).unwrap();
+        // Exercise the authored million-point SCOREINIT, rather than AC16's
+        // default per-chart normalization; this test owns popup timing.
+        let mut game=Session::new(chart,"user_score_combo=1",None,None,None,0.0).unwrap();
         assert_eq!(game.tap_at_ms(0.0,true),Some(Judge::Perfect));
         assert_eq!(game.score(),1_000_000);
         assert_eq!(game.score_rank_start_ms,[Some(0.0),Some(0.0),Some(0.0),Some(0.0),Some(0.0),Some(0.0),None]);
@@ -4111,7 +4439,17 @@ mod tests {
         let root=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro");
         let layout=std::fs::read_to_string(root.join("TjaPocketGameplay.ini")).unwrap();
         let mut game=Session::new_with_skin("BPM:120\nCOURSE:Oni\n#START\n1212,\n#END",&layout,None,None,None,0.0,Some(&root),false).unwrap();
+        game.training.enabled=true;
+        let entering = |game: &Session| serde_json::from_str::<serde_json::Value>(&game.training_state()).unwrap()["entering"].as_bool().unwrap();
+        assert!(entering(&game), "training UI must stay hidden before the first gameplay frame");
         let mut snapshot=game.render_snapshot(1280,720);
+        assert!(entering(&game), "training UI must stay hidden behind the opening curtain");
+        game.fifo_start_epoch=Some(Instant::now()-std::time::Duration::from_millis(801));
+        assert!(!entering(&game), "training UI becomes available when the curtain finishes");
+        game.fifo_start=None;
+        game.fifo_start_epoch=None;
+        assert!(!entering(&game), "skins without a curtain need no artificial delay");
+        game.fifo_start=tja_skin::song_loading::FifoStart::load(&root).ok();
         let mut out=vec![0.0;NOTE_SPRITE_STRIDE*2048];
         for time in [0.0,400.0,799.0] {
             snapshot.fifo_counter_ms=time;
@@ -4406,6 +4744,37 @@ function draw() if active then func:DrawRectGraph(bpm[0],300,0,0,40,48,'Kusudama
     }
 
     #[test]
+    fn untouched_balloon_does_not_start_or_replay_character_failure() {
+        let make = || Session::new("BPM:120\nCOURSE:Oni\nBALLOON:20,20\n#START\n7008,\n7008,\n0000,\n#END\n",
+            "",None,None,None,0.0).unwrap();
+        let mut untouched = make();
+        untouched.report_played(1500 * 48);
+        let at_tail = untouched.render_snapshot(1280,720);
+        let note = at_tail.skin_notes.iter().find(|n|n.kind==tja_core::NoteType::Balloon && n.start_ms==0.0).unwrap();
+        let at_tail_x = skin_note_origin(note,&at_tail.layout,at_tail.t).0;
+        untouched.report_played(1800 * 48);
+        let after_tail = untouched.render_snapshot(1280,720);
+        let note = after_tail.skin_notes.iter().find(|n|n.kind==tja_core::NoteType::Balloon && n.start_ms==0.0)
+            .expect("untouched balloon must remain drawable after its failure is committed");
+        assert!(skin_note_origin(note,&after_tail.layout,after_tail.t).0 < at_tail_x,
+            "the untouched balloon scrolls away using its tail, rather than disappearing");
+        assert!(after_tail.scene.balloon_actor.is_none(),
+            "OpenTaiko does not start Balloon_Miss without any hits");
+
+        let mut game = make();
+        game.report_played(100 * 48);
+        game.tap(true);
+        game.report_played(1800 * 48);
+        let first = game.render_snapshot(1280,720).scene.balloon_actor.unwrap();
+        assert_eq!(first.phase,2);
+        game.report_played(3600 * 48);
+        let next = game.render_snapshot(1280,720).scene.balloon_actor.unwrap();
+        assert_eq!(next.phase,2);
+        assert!((next.elapsed_ms - first.elapsed_ms - 1800.0).abs() < 0.01,
+            "an untouched following balloon must not restart the previous failure");
+    }
+
+    #[test]
     fn failed_balloon_does_not_restore_normal_pose_before_failure_is_committed() {
         for (bpm,end) in [(120,1500_u64),(600,300)] {
             let mut game=Session::new(&format!("BPM:{bpm}\nCOURSE:Oni\nBALLOON:20\n#START\n7008,\n5008,\n#END\n"),
@@ -4545,7 +4914,9 @@ function draw() if active then func:DrawRectGraph(bpm[0],300,0,0,40,48,'Kusudama
 
     #[test]
     fn score_pulse_starts_on_add_and_restarts_active_animation_at_step_one() {
-        let chart = format!("BPM:120\nCOURSE:Oni\n#START\n{},\n#END\n", "1".repeat(32));
+        // Hits at 0, 62.5 and 500ms. No missed intervening notes can capture
+        // the last input under the default first-pending-note judgement.
+        let chart = "BPM:120\nCOURSE:Oni\n#START\n11000000100000000000000000000000,\n#END\n";
         let mut session = Session::new(&chart, "", None, None, None, 0.0).unwrap();
         assert_eq!(session.render_snapshot(1280,720).scene.score_pulse_elapsed_ms, None);
         session.report_played(0);
@@ -6351,5 +6722,263 @@ function draw() if active then func:DrawRectGraph(bpm[0],300,0,0,40,48,'Kusudama
             session.input_event_at_millis(InputKind::DonLeft, 1_500),
             Some(Judge::Perfect)
         );
+    }
+}
+
+#[cfg(test)]
+mod training_tests {
+    use super::*;
+    #[test]
+    fn training_background_clock_survives_pause_seek_and_rate_changes() {
+        let mut s=practice();
+        s.training_command(0,0.0);
+        let song=s.now_ms();
+        s.training.animation_epoch=Some(Instant::now()-std::time::Duration::from_secs(2));
+        let first=s.render_snapshot(1280,720).scene.training_background_ms.unwrap();
+        assert!(first>=2000.0);
+        assert_eq!(s.now_ms(),song);
+        s.training_command(4,1.0);
+        s.training_command(15,4000.0);
+        let next=s.render_snapshot(1280,720).scene.training_background_ms.unwrap();
+        assert!(next>=first && next-first<1000.0,"seek and rate must not reset or scale the clock");
+        assert_eq!(s.now_ms(),4000.0);
+    }
+    fn practice() -> Session {
+        let mut session=Session::new("BPM:120\nCOURSE:Oni\n#START\n1000,\n#GOGOSTART\n2000,\n#GOGOEND\n5008,\n1000,\n#END", "training_mode=1",None,None,None,0.0).unwrap();
+        session.training.scroll_ms=0.0; session
+    }
+    #[test]
+    fn enabling_auto_mid_measure_discards_manual_input_guard_and_tracks_audio() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n1111,\n1111,\n#END";
+        let mut s=Session::new(chart,"training_mode=1",None,None,None,0.0).unwrap();
+        s.report_played(12_000); // 250 ms, halfway to the next note
+        s.guard_input_dispatch();
+        assert!(s.input_dispatch_ms.is_some());
+        s.training_command(0,0.0);
+        s.guard_input_dispatch(); // a delayed manual input boundary can arrive around the pause
+        s.training_command(8,0.0);
+        assert_eq!(s.input_dispatch_ms,None);
+        s.training_command(11,0.0);
+        s.report_played(48_000); // one second after resuming
+        assert!((s.now_ms()-1250.0).abs()<0.1);
+        assert!(s.engine.now_ms()>1200.0,"autoplay judgement must follow the audio head");
+        assert!(s.result().perfect>=2,"future notes should be judged when reached");
+        assert_eq!(s.result().bad,0);
+        s.training_command(8,0.0);
+        s.guard_input_dispatch();
+        assert!(s.input_dispatch_ms.is_some(),"manual mode must retain input protection");
+        s.reset_input_timeline();
+        assert!(s.input_dispatch_ms.is_some(),"resetting input mapping must preserve the manual delivery guard");
+    }
+    #[test]
+    fn fixed_modes_preserve_timing_and_restore_chart_speed() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n#SCROLL 2\n1000,\n#BPMCHANGE 240\n#SCROLL 0.5\n1000,\n#END";
+        let mut s=Session::new(chart,"training_mode=1",None,None,None,0.0).unwrap();
+        let original=s.engine.course().notes.iter().map(|n|(n.time_ms,n.bpm,n.scroll)).collect::<Vec<_>>();
+        assert_eq!(original.iter().map(|n|n.1).collect::<Vec<_>>(),vec![120.,240.]);
+        s.training_command(0,0.0);
+        s.training_command(18,180.0);
+        assert!(s.engine.course().notes.iter().all(|n|n.bpm==180. && n.scroll==1.));
+        assert_eq!(s.engine.course().notes.iter().map(|n|n.time_ms).collect::<Vec<_>>(),original.iter().map(|n|n.0).collect::<Vec<_>>());
+        s.training_command(19,1.5);
+        assert_eq!(s.engine.course().notes.iter().map(|n|n.bpm).collect::<Vec<_>>(),vec![120.,240.]);
+        assert!(s.engine.course().notes.iter().all(|n|n.scroll==1.5));
+        let course=s.engine.course();
+        let distance = |note: &tja_core::TjaNote| note_position(&s.layout,course,note,note.time_ms-500.0,0).0-s.layout.judge_x;
+        let slow=distance(&course.notes[0]); let fast=distance(&course.notes[1]);
+        assert!((fast-2.0*slow).abs()<=1.0, "BPM change must change travel speed: {slow}, {fast}");
+        assert_eq!(s.engine.active_notes().iter().map(|n|n.scroll).collect::<Vec<_>>(),vec![1.5,1.5]);
+        s.training_command(18,0.0);
+        assert_eq!(s.engine.course().notes.iter().map(|n|(n.time_ms,n.bpm,n.scroll)).collect::<Vec<_>>(),original);
+        assert_eq!(s.engine.active_notes().iter().map(|n|n.scroll).collect::<Vec<_>>(),vec![2.0,0.5]);
+        for settings in ["user_fixed_bpm=180", "user_training_fixed_scroll=1.5"] {
+            let mut restored=Session::new(chart,&format!("training_mode=1\n{settings}"),None,None,None,0.0).unwrap();
+            if settings.starts_with("user_fixed_bpm") { assert!(restored.engine.course().notes.iter().all(|n|n.bpm==180.)); }
+            else { assert!(restored.engine.course().notes.iter().all(|n|n.scroll==1.5)); }
+            restored.training_command(0,0.0);
+            restored.training_command(18,0.0);
+            assert_eq!(restored.engine.course().notes.iter().map(|n|(n.time_ms,n.bpm,n.scroll)).collect::<Vec<_>>(),original);
+        }
+        let normal=Session::new(chart,"user_training_fixed_scroll=1.5",None,None,None,0.0).unwrap();
+        assert!(normal.engine.course().notes.iter().all(|note|note.scroll==1.5));
+        assert_eq!(normal.engine.course().notes.iter().map(|note|note.bpm).collect::<Vec<_>>(),vec![120.,240.]);
+    }
+    #[test]
+    fn fixed_bpm_follows_playback_rate_before_visual_override() {
+        let chart="BPM:137.5\nCOURSE:Oni\n#START\n1000,\n#BPMCHANGE 240\n1000,\n#END";
+        let mut s=Session::new(chart,"training_mode=1\nuser_fixed_bpm=180\nuser_playback_rate=0.5",None,None,None,0.0).unwrap();
+        assert_eq!(s.training.base_bpm,137.5);
+        let motion=|s:&Session| {
+            let n=&s.engine.course().notes[1];
+            let (x,_)=note_position(&s.layout,s.engine.course(),n,n.time_ms-500.0*s.training.rate,0);
+            x-s.layout.judge_x
+        };
+        let expected=motion(&s);
+        s.training_command(0,0.0);
+        for rate in [1.0,2.0,0.5] {
+            let steps=(rate*10.0-s.training.rate*10.0).round();
+            s.training_command(4,steps);
+            assert!((s.training.rate-rate).abs()<0.0001);
+            assert!((motion(&s)-expected).abs()<=1.0,"fixed visual speed changed at {rate}x");
+            assert!((s.engine.course().notes[1].bpm*s.training.rate-180.0).abs()<0.001);
+        }
+        let mut normal=Session::new(chart,"training_mode=0\nuser_fixed_bpm=180\nuser_playback_rate=2.0",None,None,None,0.0).unwrap();
+        let n=&normal.engine.course().notes[1];
+        let (x,_)=note_position(&normal.layout,normal.engine.course(),n,n.time_ms-500.0,0);
+        assert!(((x-normal.layout.judge_x)-expected).abs()<=1.0);
+        normal.training_command(0,0.0);
+    }
+    #[test]
+    fn fixed_scroll_updates_all_branch_routes() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n1000,\n#BRANCHSTART p,50,80\n#N\n#SCROLL 2\n1000,\n#E\n#SCROLL 0.5\n2000,\n#M\n#SCROLL 3\n3000,\n#BRANCHEND\n#END";
+        let mut s=Session::new(chart,"training_mode=1",None,None,None,0.0).unwrap();
+        let original=s.engine.course().branch_segments.clone();
+        assert!(original.iter().flat_map(|routes|routes.iter().flatten()).count()>=3);
+        s.training_command(0,0.0); s.training_command(19,1.5);
+        assert!(s.engine.course().branch_segments.iter().flat_map(|routes|routes.iter().flatten()).all(|note|note.scroll==1.5));
+        s.training_command(9,2.0);
+        assert!(s.engine.active_notes().iter().all(|note|note.scroll==1.5));
+        s.training_command(18,0.0);
+        let expected=original.iter().flat_map(|routes|routes.iter().flatten()).map(|n|n.scroll).collect::<Vec<_>>();
+        let actual=s.engine.course().branch_segments.iter().flat_map(|routes|routes.iter().flatten()).map(|n|n.scroll).collect::<Vec<_>>();
+        assert_eq!(actual,expected);
+    }
+    #[test]
+    fn restored_bookmarks_are_course_specific_sorted_and_bounded() {
+        let chart="BPM:120\nCOURSE:Oni\n#START\n1000,\n2000,\n5008,\n1000,\n#END";
+        let session=Session::new(chart, "training_mode=1\ntraining_bookmarks_2=2\ntraining_bookmarks_3=3,1,3,0,99",None,None,None,0.0).unwrap();
+        assert_eq!(session.training.bookmarks, vec![0,2]);
+        let state: serde_json::Value=serde_json::from_str(&session.training_state()).unwrap();
+        assert_eq!(state["course"], 3);
+        assert_eq!(state["bookmarks"][0][0], 1);
+        assert_eq!(state["bookmarks"][1][0], 3);
+    }
+    #[test]
+    fn bookmark_toggle_uses_current_measure_without_seeking_and_during_scroll() {
+        let mut s=practice();
+        s.training_command(0,0.0);s.training_command(15,2000.0);
+        let now=s.now_ms();let score=s.score();
+        s.training_command(5,0.0);assert_eq!(s.training.bookmarks,vec![1]);
+        s.training.scroll_ms=1000.0;s.training.scroll_start=Some(Instant::now());
+        s.training_command(5,0.0);assert!(s.training.bookmarks.is_empty(),"remove while arriving at marked measure");
+        s.training.scroll_start=None;s.training_command(11,0.0);
+        // The paused measure is deliberately stale while the audible clock advances.
+        s.training.measure=0;
+        s.training_command(5,0.0);assert_eq!(s.training.bookmarks,vec![1]);
+        assert!(!s.training.paused);assert_eq!(s.now_ms(),now);assert_eq!(s.score(),score);
+        s.training_command(5,0.0);assert!(s.training.bookmarks.is_empty());
+        assert_eq!(s.now_ms(),now);assert!(!s.training.paused);
+    }
+    #[test]
+    fn transport_pause_retains_exact_time_and_stop_returns_to_play_start() {
+        let mut s=practice();
+        s.training_command(0,0.0);s.training_command(15,2000.0);
+        s.training_command(11,0.0);let start=s.now_ms();
+        s.report_played(17760);let before=s.now_ms();
+        assert!(before>start+300.0);
+        s.training_command(0,0.0);assert!((s.now_ms()-before).abs()<0.01);
+        s.training_command(11,0.0);assert!((s.now_ms()-before).abs()<0.01);
+        s.report_played(12000);s.training_command(0,0.0);
+        s.training_command(17,0.0);
+        assert!((s.now_ms()-before).abs()<0.01);
+        assert!(s.training.paused);
+    }
+    #[test]
+    fn previous_pin_uses_exact_time_inside_its_measure_and_gogo_has_endpoints() {
+        let mut s=practice();s.training_command(0,0.0);s.training_command(1,1.0);s.training_command(5,0.0);
+        s.training_command(11,0.0);s.report_played(12000);s.training_command(0,0.0);
+        assert!(s.now_ms()>2000.0);s.training_command(6,0.0);assert_eq!(s.now_ms(),2000.0);
+        let json: serde_json::Value=serde_json::from_str(&s.training_state()).unwrap();
+        assert_eq!(json["gogoRanges"].as_array().unwrap().len(),s.engine.course().gogo_ranges.len());
+    }
+    #[test]
+    fn seek_clears_roll_balloons_and_character_effects_in_both_directions() {
+        let mut s=practice();
+        s.training_command(0,0.0);
+        for target in [6000.0,0.0,4000.0] {
+            s.roll_hud_event=Some((1,12,8000.,8100.));
+            s.balloon_actor_event=Some((tja_core::NoteType::Balloon,1,8000.));
+            s.combo_balloon=Some((100,8000.));
+            s.character_misses=10;s.score_rank_start_ms=[Some(8000.);7];
+            s.training_command(15,target);
+            let snapshot=s.render_snapshot(1280,720);
+            assert!(snapshot.scene.roll_hud.is_none());
+            assert!(snapshot.scene.balloon_actor.is_none());
+            assert!(snapshot.scene.combo_balloon.is_none());
+            assert!(snapshot.scene.kusudama.is_none());
+            assert_eq!(snapshot.scene.character_misses,0);
+            assert!(snapshot.scene.score_rank_elapsed_ms.iter().all(Option::is_none));
+        }
+    }
+
+    #[test]
+    fn drag_preview_moves_notes_without_rebuilding_engine_or_seeking_audio() {
+        let mut s=practice();
+        s.training_command(0,0.0);
+        s.training_command(15,4000.0);
+        let frames=s.clock.played_frames();
+        let engine_time=s.engine.now_ms();
+        s.training_command(16,600.0);
+        assert_eq!(s.now_ms(),600.0);
+        let first=s.render_snapshot(1280,720);
+        s.training_command(16,900.0);
+        let second=s.render_snapshot(1280,720);
+        assert!(!first.scene.notes.is_empty());
+        assert_ne!(first.scene.notes[0].x,second.scene.notes[0].x);
+        assert_eq!(s.clock.played_frames(),frames);
+        assert_eq!(s.engine.now_ms(),engine_time);
+        s.training_command(15,2500.0);
+        assert!(s.training.preview_ms.is_none());
+        assert_eq!(s.now_ms(),2000.0);
+    }
+
+    #[test]
+    fn seek_clamps_bookmarks_toggle_and_resets_without_past_misses() {
+        let mut s=practice();
+        s.training_command(1,2.0); assert_eq!(s.training.measure,0,"seeking while playing is ignored");
+        s.training_command(0,0.0);
+        s.training_command(1,2.0); assert_eq!(s.training.measure,2);
+        assert_eq!(s.result().bad,0); assert_eq!(s.score(),0);
+        s.training_command(5,0.0); assert_eq!(s.training.bookmarks,vec![2]);
+        s.training_command(2,0.0); s.training_command(7,0.0); assert_eq!(s.training.measure,2);
+        s.training_command(5,0.0); assert!(s.training.bookmarks.is_empty());
+        s.training_command(1,9999.0); assert_eq!(s.training.measure,3);
+        s.training_command(1,-9999.0); assert_eq!(s.training.measure,0);
+        s.training_command(1,1.0); s.training_command(11,0.0);
+        s.report_played(4800); assert_eq!(s.result().bad,0,"skipped notes must not become misses");
+        assert!(s.tap_at_ms(2000.0,false).is_some());
+    }
+    #[test]
+    fn training_progress_drag_uses_chart_time_and_clamps_at_both_ends() {
+        let mut s=practice();s.training_command(0,0.0);
+        s.training_command(15,2500.0);assert_eq!(s.training.measure,1);assert_eq!(s.now_ms(),2000.0);
+        s.training_command(15,-100.0);assert_eq!(s.training.measure,0);
+        s.training_command(15,1e9);assert_eq!(s.training.measure,3);
+        assert_eq!(s.result().bad,0);
+    }
+    #[test]
+    fn live_options_preserve_time_and_score() {
+        let mut s=practice();
+        s.tap_at_ms(0.0,true); let score=s.score();
+        s.report_played(4800); let now=s.now_ms();
+        s.training_command(8,0.0); assert!(s.auto_play);
+        s.training_command(10,1.0); assert!((s.training.scroll_speed-1.1).abs()<0.001);
+        s.training_command(10,-1.0); assert!((s.training.scroll_speed-1.0).abs()<0.001);
+        s.training_command(9,2.0); assert_eq!(s.engine.current_branch(),2);
+        assert_eq!(s.now_ms(),now); assert_eq!(s.score(),score); assert!(!s.training.paused);
+    }
+    #[test]
+    fn speed_limits_clock_resume_and_end_do_not_enter_result() {
+        let mut s=practice(); s.training_command(0,0.0);
+        for _ in 0..300 { s.training_command(4,-1.0); }
+        assert_eq!(s.training.rate,0.3);
+        for _ in 0..300 { s.training_command(4,1.0); }
+        assert_eq!(s.training.rate,20.0);
+        s.training_command(4,f64::NAN); assert_eq!(s.training.rate,20.0);
+        s.training_command(11,0.0); s.report_played(4800);
+        assert!((s.now_ms()-2000.0).abs()<0.001);
+        s.report_played(48000); assert!(s.engine.finished()); assert!(!s.end_seen()); assert!(!s.ending());
+        s.training_command(0,0.0); s.training_command(2,0.0); s.training_command(11,0.0);
+        assert!(!s.engine.finished()); assert!(!s.end_seen());
     }
 }

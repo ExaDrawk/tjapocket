@@ -2,7 +2,7 @@
 name = "tja-skin"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+publish.workspace = true
 
 [dependencies]
 mlua = { version = "0.12.1", default-features = false, features = ["lua54", "vendored", "send"] }

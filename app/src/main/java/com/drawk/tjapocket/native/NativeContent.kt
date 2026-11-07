@@ -15,6 +15,22 @@ internal object NativeContent {
             val directory = File(root, it)
             check(directory.isDirectory || directory.mkdirs()) { "Cannot create content directory: $it" }
         }
+        val sampleInstalled = File(root, ".tjapocket-sample-installed")
+        if (!sampleInstalled.exists()) {
+            val sample = File(root, "Songs/Sample Score.tja")
+            if (!sample.exists()) {
+                val temporary = File.createTempFile(".sample-score-", ".tmp", sample.parentFile)
+                try {
+                    context.assets.open("songs/Sample Score.tja").use { input ->
+                        temporary.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    check(temporary.renameTo(sample)) { "Cannot install sample chart" }
+                } finally {
+                    temporary.delete()
+                }
+            }
+            sampleInstalled.writeText("1\n")
+        }
         for (kind in listOf("Characters", "PuchiChara")) {
             val none = File(root, "Global/$kind/00 - None")
             check(none.isDirectory || none.mkdirs())
@@ -29,26 +45,32 @@ internal object NativeContent {
         if (!File(root, ".tjapocket-content.ini").isFile) {
             writeSelection(root, emptyMap())
         }
+        NativeFolderSources.updatePolicies(root)
     }
 
     fun choices(root: File, kind: String, skin: File? = null): List<ContentChoice> {
         require(kind in listOf("Characters", "PuchiChara", "HitSounds"))
+        if(kind=="HitSounds") {
+            val entries=org.json.JSONArray(NativeBridge.nativeHitSoundChoices(root.path))
+            return (0 until entries.length()).map { index -> entries.getJSONObject(index).let {
+                ContentChoice(it.getString("id"),File(it.getString("directory")),it.getString("label"))
+            } }
+        }
         val parent = File(root, "Global/$kind").canonicalFile
-        val global = parent.listFiles().orEmpty().filter {
+        val global = NativeFolderSources.children(parent).filter {
             it.isDirectory && it.canonicalFile.parentFile == parent &&
                 it.name.none { c -> c == '\n' || c == '\r' || c == '=' } &&
                 (File(it, when (kind) { "Characters" -> "CharaConfig.txt"; "HitSounds" -> "HitSounds.json"; else -> "PuchiConfig.txt" }).isFile ||
                     File(it, "Metadata.json").isFile)
-        }.sortedBy { it.name }.map { ContentChoice(it.name, it.canonicalFile) }
+        }.sortedBy { it.name }.map { ContentChoice(it.name, it.canonicalFile, NativeFolderSources.displayName(it)) }
         return skinChoices(root, kind) + global
     }
 
     fun skinChoices(root: File, kind: String, onlySkin: File? = null): List<ContentChoice> {
         if (kind !in listOf("Characters", "PuchiChara")) return emptyList()
-        val system = File(root, "System").canonicalFile
-        val skins = (onlySkin?.let { arrayOf(it) } ?: system.listFiles().orEmpty()).filter {
+        val skins = discoverSystemSkins(root).map { it.directory }.filter {
             it.isDirectory && it.name.none { c -> c.code < 32 || c == '=' || c == '\\' || c == ':' } &&
-                it.canonicalFile.parentFile == system && File(it, "SkinConfig.ini").isFile
+                (onlySkin == null || it == onlySkin.canonicalFile)
         }.sortedBy { it.name }
         return skins.flatMap { skin ->
             val owner = skinDisplayLabel(skin)
@@ -64,7 +86,7 @@ internal object NativeContent {
                     it.isFile && it.extension.equals("png", true) && it.nameWithoutExtension.all { c -> c in '0'..'9' }
                 }.sortedBy { it.name } + File(skin, "Global/PuchiChara").listFiles().orEmpty().filter { File(it, "Chara.png").isFile }
             }
-            assets.filter { it.canonicalFile.toPath().startsWith(skin.canonicalFile.toPath()) }.map { asset ->
+            assets.filter { it.canonicalFile.startsWith(skin.canonicalFile) }.map { asset ->
                 val relative = asset.relativeTo(root).invariantSeparatorsPath
                 val index = (asset.nameWithoutExtension.toIntOrNull() ?: 0) + 1
                 val title = if (kind == "Characters") {
@@ -135,6 +157,18 @@ internal object NativeContent {
         writeSelection(root, values + ("VisualRevision" to ((values["VisualRevision"]?.toLongOrNull() ?: 0L) + 1L).toString()))
     }
 
+    fun reconcileSelections(root: File) {
+        val saved = readSelection(root)
+        val next = saved.toMutableMap()
+        for (kind in listOf("Characters", "PuchiChara", "HitSounds")) {
+            if (saved[kind] != null && choices(root, kind).none { it.id == saved[kind] }) {
+                selected(root, kind)?.let { next[kind] = it } ?: next.remove(kind)
+            }
+        }
+        if (!saved["Font"].isNullOrEmpty() && fontChoices(root).none { it.id == saved["Font"] }) next.remove("Font")
+        if (next != saved) writeSelection(root, next)
+    }
+
     fun selectionKey(context: Context): String {
         val root = root(context)
         val values = readSelection(root)
@@ -147,15 +181,17 @@ internal object NativeContent {
         val canonical = root.canonicalFile
         val sources = listOf(File(root, "Global/Fonts") to "追加フォント",
             File(root, "System/_defaults/Fonts") to "標準") +
-            File(root, "System").listFiles().orEmpty().filter { it.isDirectory && !it.name.startsWith("_") }
+            NativeFolderSources.children(File(root, "System")).filter { it.isDirectory && it.name != "_defaults" }
                 .flatMap { skin -> listOf(File(skin, "Fonts"), File(skin, "fonts")).map { it to skinDisplayLabel(skin) } }
         val local = sources.flatMap { (directory, source) ->
             if (!directory.isDirectory) emptyList() else directory.walkTopDown().maxDepth(3)
-                .filter { it.isFile && it.canRead() && it.extension.lowercase() in setOf("ttf", "otf", "ttc") }
+                .filter { it.isFile && it.canRead() && it.extension.lowercase() in setOf("ttf", "otf", "ttc") &&
+                    (directory != File(root, "Global/Fonts") || NativeFolderSources.enabled(directory, it.relativeTo(directory).path.substringBefore(File.separator))) }
                 .mapNotNull { file ->
                     val resolved = file.canonicalFile
                     if (!resolved.path.startsWith(canonical.path + File.separator) || resolved.path.any { it == '\n' || it == '\r' }) null
-                    else ContentChoice(resolved.relativeTo(canonical).invariantSeparatorsPath, resolved, "$source / ${file.nameWithoutExtension}")
+                    else ContentChoice(resolved.relativeTo(canonical).invariantSeparatorsPath, resolved,
+                        "$source / ${NativeFolderSources.displayName(file).substringBeforeLast('.')}")
                 }.toList()
         }
         val deviceFiles = if (android.os.Build.VERSION.SDK_INT >= 29) {

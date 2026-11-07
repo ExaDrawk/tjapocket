@@ -37,13 +37,15 @@ import java.util.concurrent.Executors
  * Touch: left third = previous, right third = next, centre = decide.
  */
 class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
+    private var systemBackCallback: android.window.OnBackInvokedCallback? = null
     private var handle = 0L
     private var rendering = false
     private var rasterWorker: NativeMenuRasterWorker? = null
     private lateinit var surface: SelectRasterView
     private lateinit var stageHost: NativeStageHost
     private val rasterViewport = FittedRasterViewport()
-    private var settingsButton: TextView? = null
+    private var settingsButton: android.view.View? = null
+    private var adBanner: NativeAdBannerView? = null
     private var touchDrumView: TouchDrumView? = null
     private var importing = false
     private var loading = true
@@ -78,8 +80,19 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     private var renderWidth = 1920
     private var renderHeight = 1080
 
+    override fun attachBaseContext(base: android.content.Context) = super.attachBaseContext(NativeLanguage.wrap(base))
+
+    private var renderedLanguage = ""
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            systemBackCallback = android.window.OnBackInvokedCallback { handleBack() }
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBackCallback!!)
+        }
+        renderedLanguage = NativeLanguage.tag(this)
+        NativeLanguage.sync(this)
         NativeWindow.configureNoActivityTransitions(this)
         sharedImportHandled = savedInstanceState?.getBoolean("sharedImportHandled") ?: false
         requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -126,23 +139,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             ),
         )
         val density = resources.displayMetrics.density
-        val settingsButtonSize = (44 * density).toInt()
-        val settingsGear = TextView(this).apply {
-            text = "⚙"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setTextColor(0xFFEAF1F7.toInt())
-            contentDescription = "設定"
-            isClickable = true
-            isFocusable = true
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(0x88101923.toInt())
-                setStroke((1 * density).toInt().coerceAtLeast(1), 0x66EAF1F7)
-            }
-            elevation = 2 * density
-            setOnClickListener { openSettings() }
-        }
+        val settingsButtonSize = (48 * density).toInt()
+        val settingsGear = NativeChrome.iconButton(this, NativeChrome.Icon.GEAR, "設定", action = ::openSettings)
         settingsButton = settingsGear
         root.addView(
             settingsGear,
@@ -155,7 +153,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 bottomMargin = (16 * density).toInt()
             },
         )
-        loadingOverlay = NativeLoadingOverlay(this).also { overlay ->
+        loadingOverlay = NativeLoadingOverlay(this, showBrand = savedInstanceState == null).also { overlay ->
             overlay.elevation = 4f * density
             root.addView(
                 overlay,
@@ -170,6 +168,20 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         stageHost.addWindowOverlay(drumView)
         settingsButton?.visibility = android.view.View.GONE
         NativeChrome.settings(this, stageHost, ::openSettings)
+        val banner = NativeAdBannerView(this).also { it.fixedBanner = true; adBanner = it }
+        val adSize = com.google.android.gms.ads.AdSize.BANNER
+        val adOverlay = android.widget.FrameLayout(this).apply {
+            addView(banner, android.widget.FrameLayout.LayoutParams(
+                adSize.getWidthInPixels(this@NativeSelectActivity),
+                adSize.getHeightInPixels(this@NativeSelectActivity),
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ))
+        }
+        stageHost.addWindowOverlay(adOverlay)
+        if (BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            android.util.Log.i("TjaSelectAd", "bounds=$l,$t,$r,$b window=${adOverlay.width}x${adOverlay.height} dp=320x50")
+        }
+        NativeAds.requestConsent(this) { if (!isFinishing && !isDestroyed) banner.refresh() }
         root.requestFocus()
 
         val contentRoot = NativeContent.ensure(this)
@@ -186,14 +198,29 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         settingsGear.isEnabled = false
         SELECT_EXECUTOR.execute {
             val startedNs = System.nanoTime()
+            fun <T> loadPhase(name: String, block: () -> T): T {
+                if (!BuildConfig.DEBUG) return block()
+                val start = System.nanoTime()
+                try { return block() } finally {
+                    android.util.Log.i("TjaSelectLoad", "phase=$name ms=${(System.nanoTime() - start) / 1_000_000L}")
+                }
+            }
             val result = runCatching {
-                val skinDir = skinDirOrDefault()
-                if (BuildConfig.DEBUG) android.util.Log.i("TjaFont", "skin=${java.io.File(skinDir).name} fonts=${NativeBridge.nativeFontNames(skinDir).joinToString(" / ")}")
-                val createdHandle = synchronized(selectSessionLifecycleLock) {
+                val unavailable = loadPhase("folders") { NativeFolderSources.refreshAll(applicationContext) }
+                loadPhase("content") { NativeContent.reconcileSelections(contentRoot) }
+                loadPhase("skins") { NativeSkin.refreshAvailable(this) }
+                if (unavailable.isNotEmpty()) runOnUiThread {
+                    if (!isFinishing && !isDestroyed) Toast.makeText(this,
+                        NativeLanguage.format(this,"一部のフォルダを再読み込みできません: %s",unavailable.joinToString()), Toast.LENGTH_LONG).show()
+                }
+                val skinDir = loadPhase("skin-resolve") { skinDirOrDefault() }
+                if (BuildConfig.DEBUG) loadPhase("font-diagnostics") { android.util.Log.i("TjaFont", "skin=${java.io.File(skinDir).name} fonts=${NativeBridge.nativeFontNames(skinDir).joinToString(" / ")}") }
+                val createdHandle = loadPhase("native-select") { synchronized(selectSessionLifecycleLock) {
                     NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
                 }
+                }
                 if (createdHandle == 0L) throw IOException("Cannot load song library")
-                attachSave()
+                loadPhase("save") { attachSave() }
                 skinDir to createdHandle
             }
             if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "session loadMs=${(System.nanoTime() - startedNs) / 1_000_000L}")
@@ -221,7 +248,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                             error,
                         )
                     }
-                    AlertDialog.Builder(this)
+                    NativeDialogBuilder(this)
                         .setMessage("曲一覧を開けません")
                         .setPositiveButton("再試行") { _, _ -> recreate() }
                         .setNegativeButton("閉じる") { _, _ -> finish() }
@@ -441,10 +468,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         return super.onKeyDown(keyCode, event)
     }
 
+    // API 33+ uses OnBackInvokedCallback; this is the pre-33 fallback.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        handleBack()
+    }
+
+    private fun handleBack() {
         if (handle != 0L && NativeBridge.nativeSelectCancelSearch(handle)) return
-        super.onBackPressed()
+        NativeWindow.finishWithoutTransition(this)
     }
 
     private fun decide() {
@@ -457,14 +490,14 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             }
             val field = android.widget.Spinner(this).apply {
                 adapter = android.widget.ArrayAdapter(this@NativeSelectActivity, android.R.layout.simple_spinner_dropdown_item,
-                    arrayOf("曲名", "サブタイトル", "作譜者"))
+                    arrayOf("曲名", "サブタイトル", "作譜者").map { NativeLanguage.text(this@NativeSelectActivity,it) })
             }
             val query = android.widget.EditText(this).apply {
                 setSingleLine(true); setTextColor(NativeChrome.INK); typeface = NativeChrome.font(this@NativeSelectActivity)
                 imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             }
             content.addView(field); content.addView(query)
-            val dialog = AlertDialog.Builder(this).setTitle("検索").setView(content)
+            val dialog = NativeDialogBuilder(this).setTitle("検索").setView(content)
                 .setNegativeButton("戻る", null).setPositiveButton("検索") { _, _ ->
                     if (query.text.isNotBlank()) NativeBridge.nativeSelectTextSearch(handle, query.text.toString(), field.selectedItemPosition)
                 }.create()
@@ -640,7 +673,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             )
         }
         runCatching { startActivityForResult(picker, REQUEST_IMPORT_FOLDER) }
-            .onFailure { Toast.makeText(this, "フォルダを開けません", Toast.LENGTH_SHORT).show() }
+            .onFailure { Toast.makeText(this, NativeLanguage.text(this,"フォルダを開けません"), Toast.LENGTH_SHORT).show() }
     }
 
     @Deprecated("Uses the platform Storage Access Framework result contract for minSdk 24")
@@ -780,7 +813,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                     if (BuildConfig.DEBUG) android.util.Log.i("TjaImport", "complete charts=${imported.folder.chartCount}")
                     val scanWarning = currentScanIssueMessage()
                     val message = importCompletionToastMessage(imported.folder.chartCount, scanWarning)
-                    Toast.makeText(this, message, if (scanWarning == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, NativeLanguage.text(this,message), if (scanWarning == null) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
                 }.onFailure { error ->
                     if (BuildConfig.DEBUG) android.util.Log.w("TjaImport", "failed type=${error.javaClass.simpleName}")
                     val message = when (error) {
@@ -788,7 +821,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                         is SharedImportException -> error.message ?: "共有ファイルを開けません"
                         else -> "曲を取り込めませんでした"
                     }
-                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, NativeLanguage.text(this,message), Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -796,7 +829,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     private fun showScanIssues() {
         val message = currentScanIssueMessage() ?: return
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        Toast.makeText(this, NativeLanguage.text(this,message), Toast.LENGTH_LONG).show()
     }
 
     private fun currentScanIssueMessage(): String? {
@@ -885,6 +918,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onPause() {
+        adBanner?.pauseAd()
         if (!difficultyPending) menuAudio.pause()
         super.onPause()
         activityResumed = false
@@ -896,6 +930,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onResume() {
+        if (renderedLanguage != NativeLanguage.tag(this)) { super.onResume(); recreate(); return }
         difficultyPending = false
         selectionReturnReveal.reset()
         val returnedFrame = MenuTransitionFrameStore.take()
@@ -911,6 +946,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         }
         super.onResume()
         stageHost.setAspectMode(NativeWindow.aspectMode(this))
+        adBanner?.resumeAd()
         touchDrumView?.refreshIllustrationSettings()
         if (!loading && handle != 0L && resolvedContentSelection != NativeContent.selectionKey(this)) {
             returnedFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
@@ -952,6 +988,12 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onDestroy() {
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            systemBackCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
+            systemBackCallback = null
+        }
+        adBanner?.destroyAd()
+        adBanner = null
         // onPause releases audio; this Activity may be destroyed after the next screen has resumed it.
         activityDestroyed = true
         importCancelled.set(true)
@@ -1079,7 +1121,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 }
 
 /** Opaque first-load screen; selection is revealed only after complete frames are posted. */
-private class NativeLoadingOverlay(context: android.content.Context) : android.view.View(context) {
+private class NativeLoadingOverlay(context: android.content.Context, private val showBrand: Boolean) : android.view.View(context) {
     private val density = resources.displayMetrics.density
     private val ring = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
         style = android.graphics.Paint.Style.STROKE
@@ -1099,11 +1141,16 @@ private class NativeLoadingOverlay(context: android.content.Context) : android.v
         textAlign = android.graphics.Paint.Align.CENTER
         typeface = NativeChrome.font(context)
     }
+    private val title = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = NativeChrome.INK
+        textAlign = android.graphics.Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create("sans-serif-black", android.graphics.Typeface.BOLD)
+    }
 
     init {
         isClickable = true
         importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES
-        contentDescription = "読み込み中"
+        contentDescription = NativeLanguage.text(context,if (showBrand) "TJA Pocket。読み込み中" else "読み込み中")
         setWillNotDraw(false)
     }
 
@@ -1112,13 +1159,29 @@ private class NativeLoadingOverlay(context: android.content.Context) : android.v
         canvas.drawColor(NativeChrome.BACKGROUND)
         val centerX = width * 0.5f
         val centerY = height * 0.5f
-        val spinnerY = centerY - 12f * density
+        val spinnerY = if (showBrand) height * 0.73f else centerY - 12f * density
+        if (showBrand) {
+            val size = minOf(width * 0.19f, height * 0.26f)
+            title.textSize = size
+            title.textSkewX = -0.08f
+            title.color = NativeChrome.INK
+            canvas.drawText("TJA", centerX, height * 0.47f, title)
+            title.textSkewX = 0f
+            title.textSize = size * 0.30f
+            canvas.drawText("POCKET", centerX, height * 0.58f, title)
+            val half = size * 0.40f
+            val y = height * 0.63f
+            title.color = 0xFFE94E40.toInt()
+            canvas.drawRect(centerX-half, y, centerX, y+3f*density, title)
+            title.color = 0xFF2396BD.toInt()
+            canvas.drawRect(centerX, y, centerX+half, y+3f*density, title)
+        }
         val radius = 18f * density
         bounds.set(centerX - radius, spinnerY - radius, centerX + radius, spinnerY + radius)
         canvas.drawCircle(centerX, spinnerY, radius, ring)
         val phase = (android.os.SystemClock.uptimeMillis() % 1100L) * 360f / 1100f
         canvas.drawArc(bounds, phase, 286f, false, arc)
-        canvas.drawText("読み込み中", centerX, centerY + 34f * density, label)
+        canvas.drawText("読み込み中", centerX, spinnerY + 46f * density, label)
         postInvalidateOnAnimation()
     }
 }

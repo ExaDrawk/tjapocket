@@ -7,7 +7,14 @@ use std::sync::RwLock;
 
 use tja_render::{Texture, TextureStorage};
 
-static FILE_TEXTURES: OnceLock<Mutex<HashMap<PathBuf, Weak<TextureStorage>>>> = OnceLock::new();
+#[derive(Hash, PartialEq, Eq)]
+struct TextureFileKey {
+    path: PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+static FILE_TEXTURES: OnceLock<Mutex<HashMap<TextureFileKey, Weak<TextureStorage>>>> = OnceLock::new();
 static ASSET_LOCALE: OnceLock<RwLock<String>> = OnceLock::new();
 
 pub fn set_asset_locale(locale: &str) {
@@ -19,6 +26,16 @@ pub fn set_asset_locale(locale: &str) {
 
 pub fn asset_locale() -> String {
     ASSET_LOCALE.get_or_init(||RwLock::new("ja".into())).read().unwrap_or_else(|e|e.into_inner()).clone()
+}
+
+pub fn localized_text(source: &str) -> String {
+    static UI: OnceLock<serde_json::Value> = OnceLock::new();
+    let language = asset_locale();
+    if language == "ja" { return source.into(); }
+    let data = UI.get_or_init(|| serde_json::from_str(include_str!("../../../app/src/main/res/raw/ui_translations.json"))
+        .expect("bundled UI translations must be valid JSON"));
+    data.get(source).and_then(|entry| entry.get(&language)).and_then(|text| text.as_str())
+        .unwrap_or(source).to_owned()
 }
 
 /// HLocalizedPath.GetAvailableLocalizedPath, shared by pixels and Android uploads.
@@ -61,7 +78,15 @@ pub(crate) fn dimensions(path: &Path) -> Result<(usize, usize), LoadError> {
 
 pub fn from_file(path: &Path) -> Result<Texture, LoadError> {
     let resolved=localized_path(path); let path=resolved.as_path();
-    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let file = std::fs::File::open(path)
+        .map_err(|error| LoadError(format!("{}: {error}", path.display())))?;
+    let metadata = file.metadata()
+        .map_err(|error| LoadError(format!("{}: {error}", path.display())))?;
+    let key = TextureFileKey {
+        path: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+    };
     let cache = FILE_TEXTURES.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(storage) = cache
         .lock()
@@ -72,8 +97,9 @@ pub fn from_file(path: &Path) -> Result<Texture, LoadError> {
         return Ok(Texture::from_shared_storage(storage));
     }
 
-    let bytes = std::fs::read(path).map_err(|e| LoadError(format!("{}: {e}", path.display())))?;
-    let texture = decode_png(&bytes)?;
+    // Stream compressed bytes instead of retaining another full file buffer
+    // alongside the decoded RGBA and ARGB pixels during skin loading.
+    let texture = decode_png_reader(std::io::BufReader::new(file))?;
     let storage = texture.shared_storage();
     let mut cache = cache
         .lock()
@@ -89,7 +115,11 @@ pub fn from_file(path: &Path) -> Result<Texture, LoadError> {
 }
 
 pub fn decode_png(bytes: &[u8]) -> Result<Texture, LoadError> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decode_png_reader(std::io::Cursor::new(bytes))
+}
+
+fn decode_png_reader(source: impl std::io::Read) -> Result<Texture, LoadError> {
+    let mut decoder = png::Decoder::new(source);
     // Expand palettes/tRNS and strip 16-bit so the row format is one of a
     // small set we convert below.
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -147,6 +177,30 @@ mod tests {
     fn garbage_reports_error() {
         assert!(decode_png(b"notapng").is_err());
         assert!(decode_png(&[]).is_err());
+    }
+
+    #[test]
+    fn replaced_file_does_not_reuse_stale_texture() {
+        let path = std::env::temp_dir().join(format!("tjapocket-texture-replaced-{}-{}.png",
+            std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let write_png = |width, rgba: &[u8]| {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, width, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(rgba).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            bytes
+        };
+        write_png(1, &[255, 0, 0, 255]);
+        let old = from_file(&path).unwrap();
+        let bytes = write_png(2, &[0, 255, 0, 255, 0, 0, 255, 128]);
+        let updated = from_file(&path).unwrap();
+        assert_eq!(updated.width, 2);
+        assert_eq!(updated.pixels, decode_png(&bytes).unwrap().pixels);
+        assert!(!Arc::ptr_eq(&old.shared_storage(), &updated.shared_storage()));
+        assert_eq!(old.pixels[0], 0xFFFF0000);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

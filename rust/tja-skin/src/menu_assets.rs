@@ -23,6 +23,27 @@ pub struct MenuAssets {
     branch_text_offset: (f32,f32),
     info_positions: [(f32,f32);2],
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nijiiro_branch_uses_the_original_asset_and_opentaiko_card_offset() {
+        for name in ["jpn-nijiiro","akira-nijiiro"] {
+            let root=Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins").join(name);
+            let config=SkinConfig::load(&root).unwrap();
+            let menu=MenuAssets::load(&root,&config);
+            let texture=texture::from_file(&root.join("Graphics/3_SongSelect/Branch.png")).unwrap();
+            assert_eq!((texture.width,texture.height),(44,184));
+            let mut actual=vec![0;1280*720];
+            menu.branch(&mut Frame::new(&mut actual,1280,720),(400.,228.),1.,false,1.);
+            let mut expected=vec![0;1280*720];
+            // CActSelect曲リスト: Frame_Score[displayingDiff] + Branch_Offset.
+            texture.blit(&mut Frame::new(&mut expected,1280,720),0,0,44,184,406.,234.,44.,184.);
+            assert_eq!(actual,expected,"{name}: the vertical label belongs to the skin itself");
+        }
+    }
+}
 impl MenuAssets {
     pub fn load(root:&Path,config:&SkinConfig)->Self {
         let names=["Level_Icons","Branch","Branch_Text","Explicit","Movie","Favorite","Level_Number_Colored",

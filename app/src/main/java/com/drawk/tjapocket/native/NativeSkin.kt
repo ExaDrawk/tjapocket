@@ -1,8 +1,33 @@
-package com.drawk.tjapocket.native
+﻿package com.drawk.tjapocket.native
 
 import android.content.Context
 import java.io.File
 import java.security.MessageDigest
+
+/** Remove only our known 1080p overrides from the shipped 720p adapter.
+ * Explicit custom values and the author's original INIs remain authoritative. */
+internal fun migrateNijiiroTrainingCoordinates(text: String): String {
+    val old = setOf("Game_Training_ProgressBar_XY=500,567", "Game_Training_MaxMeasureCount_XY=426,566",
+        "Game_Training_CurrentMeasureCount_XY=381,555", "Game_Training_SpeedDisplay_XY=165,555")
+    val lines = text.lineSequence().map { it.trim() }.toSet()
+    if (!text.startsWith("; Legacy 1280x720 fallbacks adapted") ||
+        "Resolution=1280,720" !in lines || "TjaPocket_SkinFormat=opentaiko-0.5" !in lines ||
+        old.none { it in lines }) return text
+    return text.lineSequence().filter { it.trim() !in old }.joinToString("\n")
+}
+
+private fun migrateInstalledTrainingCoordinates(directory: File) {
+    val file = File(directory, "TjaPocketCompatibility.ini")
+    if (!file.isFile) return
+    val original = file.readText()
+    val migrated = migrateNijiiroTrainingCoordinates(original)
+    if (migrated != original) {
+        val first = File(directory, ".tja-pocket-training-coordinates-before.ini")
+        val backup = if (!first.exists()) first else File(directory, ".tja-pocket-training-coordinates-before-${java.util.UUID.randomUUID()}.ini")
+        file.copyTo(backup)
+        file.writeText(migrated)
+    }
+}
 
 internal data class SkinCatalogEntry(
     val id: String,
@@ -58,7 +83,7 @@ internal fun skinDisplayLabel(directory: File): String {
             ?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() && it.none { c -> c.code < 32 } }
         if (label != null) return label
     }
-    return directory.name
+    return NativeFolderSources.displayName(directory)
 }
 
 internal fun installedSkinForPath(filesDir: File, path: String): InstalledSkin? {
@@ -67,7 +92,7 @@ internal fun installedSkinForPath(filesDir: File, path: String): InstalledSkin? 
     if (!requested.isDirectory || !requested.path.startsWith(root.path + File.separator, ignoreCase = true)) return null
     val config = File(requested, "SkinConfig.ini")
     if (!config.isFile) return null
-    val id = root.toPath().relativize(requested.toPath()).toString().replace(File.separatorChar, '/')
+    val id = requested.relativeTo(root).invariantSeparatorsPath
     if (id.split('/').any { it.isEmpty() || it == "." || it == ".." }) return null
     return InstalledSkin(id, skinDisplayLabel(requested), requested)
 }
@@ -111,15 +136,34 @@ internal fun copyUserSkinOnce(source: File, destination: File) {
     check(temporary.renameTo(destination)) { "Cannot activate copied skin" }
 }
 
-/** Discover a System child only when its canonical path stays inside System. */
+/** Once handed to System, the editable copy remains authoritative after moving/deleting it. */
+internal fun includeLegacySkin(root:File,skin:SkinPackage):Boolean {
+    val key=MessageDigest.getInstance("SHA-256").digest(skin.assets.canonicalPath.toByteArray()).joinToString(""){"%02x".format(it)}
+    val marker=File(root,".skin-migrations/$key")
+    val exists=File(root,"System/${skin.assets.name}/SkinConfig.ini").isFile
+    if(exists && !marker.exists()){check(marker.parentFile.isDirectory || marker.parentFile.mkdirs());check(marker.createNewFile())}
+    return exists || !marker.exists()
+}
+
+/** Find skin roots beneath enabled System folders without following escapes or cycles. */
 internal fun discoverSystemSkins(root: File): List<InstalledSkin> {
     val system = File(root, "System").canonicalFile
-    return system.listFiles().orEmpty().sortedBy { it.name }.mapNotNull { directory ->
-        if (directory.name.startsWith(".") || directory.name.endsWith("_extracting") || directory.name.endsWith("_previous") ||
-            !directory.isDirectory || directory.canonicalFile.parentFile != system ||
-            !File(directory, "SkinConfig.ini").isFile) return@mapNotNull null
-        InstalledSkin("System/${directory.name}", skinDisplayLabel(directory), directory.canonicalFile)
+    val visited = mutableSetOf<File>()
+    val skins = mutableListOf<InstalledSkin>()
+    fun visit(directory: File, depth: Int) {
+        if (depth > NativeDocumentTree.MAX_DEPTH || directory.name.startsWith(".") ||
+            directory.name.endsWith("_extracting") || directory.name.endsWith("_previous") || !directory.isDirectory) return
+        val canonical = directory.canonicalFile
+        if (canonical == system || !canonical.startsWith(system) || !visited.add(canonical)) return
+        val config = File(canonical, "SkinConfig.ini")
+        if (config.isFile && config.canonicalFile.parentFile == canonical) {
+            skins += InstalledSkin(canonical.relativeTo(root.canonicalFile).invariantSeparatorsPath, skinDisplayLabel(canonical), canonical)
+            return
+        }
+        canonical.listFiles().orEmpty().sortedBy { it.name }.forEach { visit(it, depth + 1) }
     }
+    NativeFolderSources.children(system).sortedBy { it.name }.forEach { visit(it, 1) }
+    return skins
 }
 
 internal data class ManagedSkinAsset(val path: String, val size: Long, val sha256: String)
@@ -233,7 +277,7 @@ internal fun updateBundledSkinAssets(out: File, manifest: ByteArray, copyAssets:
             while (File(out.parentFile, "${out.name}_saved_$number").exists()) number++
             val saved = File(out.parentFile, "${out.name}_saved_$number")
             copyUserSkinOnce(out, saved)
-            File(saved, "TjaPocketSkin.ini").writeText("id=${out.name}-saved-$number\nname=${skinDisplayLabel(out)}（保存版 $number）\ndefault=false\n")
+            File(saved, "TjaPocketSkin.ini").writeText("id=${out.name}-saved-$number\nname=${skinDisplayLabel(out)}・井ｿ晏ｭ倡沿 $number・噂ndefault=false\n")
         }
     }
     // Edited/unknown content is verified in the saved skin above. Install the
@@ -242,11 +286,12 @@ internal fun updateBundledSkinAssets(out: File, manifest: ByteArray, copyAssets:
     installManagedSkinAssets(out, manifest, preserveUnmanaged = false, copyAssets = copyAssets)
 }
 
-/** Extracts the bundled OpenTaiko skin once for both native scenes. */
+/**
+ * Extracts the selected bundled skin plus the shared font and nameplate
+ * defaults into the content root.
+ */
 internal object NativeSkin {
-    private const val SKIN_VERSION = "select-1080p-v35-tower-select-assets"
-    private const val DEFAULT_FONT_ASSET = "skins/jpn-nijiiro/Fonts/NotoSansJP-Medium.ttf"
-    private const val NAMEPLATE_FALLBACK_VERSION = "opentaiko-0.6-module-v1"
+    private const val DEFAULT_FONT_ASSET = NativeChrome.UI_FONT_ASSET
     private const val PREVIOUS_TOUCH_DRUM_DEFAULT_RATIO = "0.97235"
     private const val CURRENT_TOUCH_DRUM_DEFAULT_RATIO = "0.95"
 
@@ -263,23 +308,28 @@ internal object NativeSkin {
     @Synchronized
     fun refreshAvailable(context: Context): List<SkinPackage> {
         availableCache = null
+        resolvedCache.clear()
         return available(context)
+    }
+    private fun catalog(context:Context,name:String)=context.assets.open("skin-manifests/$name.tsv").bufferedReader().use {it.readText()}.let(::parseSkinCatalog)
+    fun bundledDirectory(context:Context,file:File)=catalog(context,"catalog").any {
+        File(NativeContent.root(context),"System/${it.id}").canonicalFile==file.canonicalFile
     }
 
     private fun readAvailable(context: Context): List<SkinPackage> {
-        fun catalog(name: String) = context.assets.open("skin-manifests/$name.tsv").bufferedReader().use { it.readText() }
-            .let(::parseSkinCatalog)
-        val bundled = catalog("catalog")
+        val bundled = catalog(context,"catalog")
             .map { entry -> SkinPackage(entry.id, entry.label, File(entry.assetPath), entry, entry.isDefault) }
         val contentRoot = NativeContent.ensure(context)
-        val legacy = discoverInstalledSkins(context.filesDir, bundled, catalog("installed-catalog"))
+        val legacy = discoverInstalledSkins(context.filesDir, bundled, catalog(context,"installed-catalog")).filter {includeLegacySkin(contentRoot,it)}
         val registered = bundled.map { File(contentRoot, "System/${it.id}").canonicalFile }.toSet() +
             legacy.map { File(contentRoot, "System/${it.assets.name}").canonicalFile }
         val external = discoverSystemSkins(contentRoot).filter { it.directory !in registered }.map { skin ->
             val entry = SkinCatalogEntry(skin.id, skin.label, skin.id, skin.id, false)
             SkinPackage(skin.id, skin.label, skin.directory, entry, false, bundled = false)
         }
-        return bundled + external + legacy
+        val enabledBundled = bundled.filter { NativeFolderSources.enabled(File(contentRoot, "System"), it.id) }
+        val enabledLegacy = legacy.filter { NativeFolderSources.enabled(File(contentRoot, "System"), it.assets.name) }
+        return (enabledBundled + external + enabledLegacy).ifEmpty { bundled.take(1) }
     }
 
     fun idForPath(context: Context, path: String): String? {
@@ -329,19 +379,22 @@ internal object NativeSkin {
 
     @Synchronized
     fun ensure(context: Context, id: String = selectedId(context)): String {
+        NativePlayerPreferences.syncProfile(context)
         resolvedCache[id]?.let { return it }
         ensureDefaultFont(context)
-        ensureNameplateFallback(context)
         val skin = available(context).firstOrNull { it.id == id } ?: error("Unknown skin")
         val out = skinDirectory(context, skin)
         if (!skin.bundled) {
             if (out.canonicalFile != skin.assets.canonicalFile && !out.exists()) {
                 copyUserSkinOnce(skin.assets, out)
             }
+            if(out.canonicalFile!=skin.assets.canonicalFile)includeLegacySkin(NativeContent.root(context),skin)
+            migrateInstalledTrainingCoordinates(out)
             return out.canonicalPath.also { resolvedCache[id] = it }
         }
         val manifest = context.assets.open("skin-manifests/${skin.id}.sha256").use { it.readBytes() }
         updateBundledSkinAssets(out, manifest) { copyAssets(context, skin.catalog.assetPath, it) }
+        migrateInstalledTrainingCoordinates(out)
         migrateTouchDrumPresentationOnce(out)
         NativeContent.initializeSkinDefaults(NativeContent.ensure(context), out)
         return out.absolutePath.also { resolvedCache[id] = it }
@@ -360,7 +413,6 @@ internal object NativeSkin {
         if (requested == null) return ensure(context)
         synchronized(this) { resolvedCache[requested]?.let { return it } }
         ensureDefaultFont(context)
-        ensureNameplateFallback(context)
         val requestedPath = File(requested).canonicalFile
         val resolved = synchronized(this) {
             val bundled = available(context).firstOrNull {
@@ -370,8 +422,10 @@ internal object NativeSkin {
                 resolvedCache[bundled.id]?.let { return it }
                 ensure(context, bundled.id)
             } else {
-                installedSkinForPath(context.filesDir, requested)?.directory?.canonicalPath
+                val directory = installedSkinForPath(context.filesDir, requested)?.directory
                     ?: error("Unknown installed skin path")
+                migrateInstalledTrainingCoordinates(directory)
+                directory.canonicalPath
             }
         }
         synchronized(this) { resolvedCache[requested] = resolved }
@@ -399,143 +453,6 @@ internal object NativeSkin {
     }
 
     @Synchronized
-    private fun ensureNameplateFallback(context: Context) {
-        val root = File(NativeContent.ensure(context), "System/_defaults")
-        val textures = File(root, "Modules/NamePlate/Textures")
-        val required = listOf(
-            File(textures, "Base.png"),
-            File(textures, "1P.png"),
-            File(textures, "Dan_Base.png"),
-            File(textures, "Title/0/0.png"),
-            File(root, "NamePlateConfig.ini"),
-        )
-        val marker = File(root, ".tja-pocket-nameplate-module")
-        if (marker.isFile && marker.readText() == NAMEPLATE_FALLBACK_VERSION &&
-            required.all { it.isFile && it.length() > 0L }
-        ) return
-
-        check(textures.isDirectory || textures.mkdirs()) { "Cannot create nameplate fallback directory" }
-        copyAssets(context, "open-taiko/Modules/NamePlate/Textures", textures)
-        copyAssets(context, "open-taiko/NamePlateConfig.ini", File(root, "NamePlateConfig.ini"))
-        check(required.all { it.isFile && it.length() > 0L }) { "Bundled nameplate fallback is incomplete" }
-        marker.writeText(NAMEPLATE_FALLBACK_VERSION)
-    }
-
-    private fun ensureSimpleStyle(context: Context): String {
-        val out = File(context.filesDir, "skin")
-        val version = File(out, ".tja-pocket-skin-version")
-        val marker = File(out, "Graphics/5_Game/Notes.png")
-        val medium = File(out, "Fonts/MPLUSRounded1c-Medium.ttf")
-        val regular = File(out, "Fonts/MPLUSRounded1c-Regular.ttf")
-        val notoMedium = File(out, "Fonts/NotoSansJP-Medium.ttf")
-        val notoRegular = File(out, "Fonts/NotoSansJP-Regular.ttf")
-        val notoLicense = File(out, "Fonts/Licenses/NotoSansJP.txt")
-        val mplusLicense = File(out, "Fonts/Licenses/MPlusRounded1c.txt")
-        val overlay = File(out, "TjaPocketConfig.ini")
-        val gameplayBackgrounds = listOf(
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_1st.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_2nd.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/1P_Up_3rd.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/Script.lua"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/Clear_Up_1st.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/Clear_Up_2nd.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Up/0/Clear_Up_3rd.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Down/0/Down.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Down/0/Down_Scroll.png"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Down/0/Script.lua"),
-            File(out, "Graphics/5_Game/5_Background/Normal/Down/0/Down_Clear.png"),
-            File(out, "Graphics/5_Game/6_Taiko/1P_Frame.png"),
-            File(out, "Graphics/5_Game/7_Gauge/Clear.png"),
-            File(out, "Graphics/5_Game/7_Gauge/Soul.png"),
-            File(out, "Graphics/5_Game/13_GENRE/Template.png"),
-            File(out, "Graphics/3_SongSelect/Bar_Genre_Overlay.png"),
-            File(out, "Modules/NamePlate/Textures/Base.png"),
-            File(out, "Modules/NamePlate/Textures/1P.png"),
-            File(out, "Modules/NamePlate/Textures/Title/0/0.png"),
-            File(out, "Modules/NamePlate/Textures/Dan_Base.png"),
-            File(out, "Modules/NamePlate/Textures/Dan_Clear.png")
-        )
-        val selectAssets = listOf(
-            File(out, "Graphics/3_SongSelect/Genre_Background/GenreBackground_4.png"),
-            File(out, "Graphics/3_SongSelect/Frame_Score.png"),
-            File(out, "Graphics/3_SongSelect/Table/0.png"),
-            File(out, "Graphics/3_DaniSelect/Background.png"),
-            File(out, "Graphics/3_DaniSelect/Plate.png"),
-            File(out, "Graphics/3_DaniSelect/Challenge_Select_0.png"),
-            File(out, "Graphics/13_TowerSelect/Background.png"),
-            File(out, "Graphics/13_TowerSelect/Tower.png"),
-            File(out, "Graphics/13_TowerSelect/Script.lua")
-        )
-        val gameplayParityAssets = listOf(
-            File(out, "Graphics/5_Game/4_CourseSymbol/Normal.png"),
-            File(out, "Graphics/5_Game/4_CourseSymbol/Easy_Back.png"),
-            File(out, "Graphics/5_Game/4_CourseSymbol/Normal_Back.png"),
-            File(out, "Graphics/5_Game/4_CourseSymbol/Hard_Back.png"),
-            File(out, "Graphics/5_Game/4_CourseSymbol/Oni_Back.png"),
-            File(out, "Graphics/5_Game/4_CourseSymbol/Edit_Back.png"),
-            File(out, "Graphics/5_Game/6_Taiko/Score_1P.png"),
-            File(out, "Graphics/5_Game/6_Taiko/Combo_Effect.png"),
-            File(out, "Graphics/5_Game/6_Taiko/Combo_Guide2.png"),
-            File(out, "Graphics/5_Game/ChipEffect.png"),
-            File(out, "Graphics/5_Game/7_Gauge/1P_Explosion.png"),
-            File(out, "Graphics/6_Result/Number.png"),
-            File(out, "Graphics/5_Game/21_ModIcons/Auto.png")
-        )
-        val resultAssets = listOf(
-            File(out, "Graphics/6_Result/Script.lua"),
-            File(out, "Graphics/6_Result/Background_0.png"),
-            File(out, "Graphics/6_Result/Background_1.png"),
-            File(out, "Graphics/6_Result/Background_2.png"),
-            File(out, "Graphics/6_Result/Background_3.png"),
-            File(out, "Graphics/6_Result/Background_4.png"),
-            File(out, "Graphics/6_Result/Background_5.png"),
-            File(out, "Graphics/6_Result/Background_Mountain_0.png"),
-            File(out, "Graphics/6_Result/Background_Mountain_1.png"),
-            File(out, "Graphics/6_Result/Background_Mountain_2.png"),
-            File(out, "Graphics/6_Result/Background_Mountain_3.png"),
-            File(out, "Graphics/6_Result/Cloud.png"),
-            File(out, "Graphics/6_Result/Work/0.png"),
-            File(out, "Graphics/6_Result/Work/1.png"),
-            File(out, "Graphics/6_Result/Work/2.png"),
-            File(out, "Graphics/6_Result/Shine.png"),
-            File(out, "Graphics/6_Result/CrownEffect.png"),
-            File(out, "Graphics/6_Result/ScoreRankEffect.png"),
-            File(out, "Graphics/6_Result/Rainbow/0.png")
-        )
-        if (version.isFile && version.readText() == SKIN_VERSION &&
-            marker.isFile && marker.length() > 0 && medium.isFile && regular.isFile &&
-            notoMedium.isFile && notoRegular.isFile && notoLicense.isFile && mplusLicense.isFile && overlay.isFile &&
-            selectAssets.all { it.isFile && it.length() > 0 } &&
-            gameplayBackgrounds.all { it.isFile && it.length() > 0 } &&
-            gameplayParityAssets.all { it.isFile && it.length() > 0 } &&
-            resultAssets.all { it.isFile && it.length() > 0 }
-        ) {
-            return out.absolutePath
-        }
-
-        val oldTouchOverlay = File(out, "TjaPocketConfig.ini")
-            .takeIf { it.isFile }
-            ?.readText()
-        val migratedTouchOverlay = migrateTouchDrumRatio(
-            oldTouchOverlay,
-            PREVIOUS_TOUCH_DRUM_DEFAULT_RATIO,
-            CURRENT_TOUCH_DRUM_DEFAULT_RATIO,
-        )
-
-        out.deleteRecursively()
-        val tmp = File(context.filesDir, "skin_tmp")
-        tmp.deleteRecursively()
-        copyAssets(context, "open-taiko", tmp)
-        if (!tmp.renameTo(out)) {
-            if (tmp.isDirectory) tmp.copyRecursively(out, overwrite = true)
-            tmp.deleteRecursively()
-        }
-        migratedTouchOverlay?.let { File(out, "TjaPocketConfig.ini").writeText(it) }
-        // The font files and licenses are already included under open-taiko/Fonts.
-        version.writeText(SKIN_VERSION)
-        return out.absolutePath
-    }
-
     private fun copyAssets(context: Context, assetPath: String, target: File) {
         val children = context.assets.list(assetPath) ?: return
         if (children.isEmpty()) {

@@ -14,7 +14,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+# No license field: TJA Pocket's own crates are proprietary and are not offered
+# under an open-source license. Third-party dependency terms are recorded in
+# app/src/main/assets/licenses/ and THIRD_PARTY_NOTICES.
+publish = false
 
 [profile.release]
 opt-level = 3
