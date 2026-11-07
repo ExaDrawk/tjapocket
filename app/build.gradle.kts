@@ -390,8 +390,15 @@ fun verifyPackagedAssets(packageFile: File, prefix: String, expected: File) {
             .map { it.name }.toSet()
         // AGP generates these two compiler profiles for APKs, outside source assets.
         val compilerProfiles = if (prefix == "assets") setOf("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm") else emptySet()
-        require(actualPaths - compilerProfiles == expectedPaths) {
-            "${packageFile.name} contains missing or unexpected assets: ${(actualPaths - expectedPaths - compilerProfiles) + (expectedPaths - actualPaths)}"
+        // LevelPlay ships its own WebView assets for the OM SDK and the ad
+        // controller. They come from the mediation AARs, not from app sources,
+        // so they are allowed in addition to the managed skin assets.
+        val sdkAssetPrefixes = setOf("$prefix/ad-viewer/", "$prefix/iads/")
+        val unexpected = (actualPaths - expectedPaths - compilerProfiles)
+            .filterNot { path -> sdkAssetPrefixes.any(path::startsWith) }
+        val missing = expectedPaths - actualPaths
+        require(unexpected.isEmpty() && missing.isEmpty()) {
+            "${packageFile.name} contains missing or unexpected assets: ${(unexpected + missing).sorted()}"
         }
         expected.walkTopDown().filter { it.isFile }.forEach { file ->
             val relative = file.relativeTo(expected).invariantSeparatorsPath
