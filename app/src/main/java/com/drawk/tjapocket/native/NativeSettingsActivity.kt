@@ -366,7 +366,7 @@ class NativeSettingsActivity : Activity() {
                 val privacySection = section("プライバシー").apply {
                     addView(choiceRow("プライバシーポリシー", "開く") {
                         try {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://exadrawk.github.io/tjapocket-privacy/")))
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://megadrawk.com/apps/tjapocket/privacy")))
                         } catch (_: ActivityNotFoundException) {
                             android.widget.Toast.makeText(this@NativeSettingsActivity, NativeLanguage.text(this@NativeSettingsActivity,"ページを開けません"), android.widget.Toast.LENGTH_SHORT).show()
                         }
