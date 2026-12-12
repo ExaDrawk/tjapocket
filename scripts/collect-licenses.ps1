@@ -36,8 +36,8 @@ if (-not $RepositoryRoot) {
 }
 
 $workspaceMembers = @(
-    'tja-core', 'tja-skin', 'tja-render', 'tja-audio',
-    'tja-input', 'tja-library', 'tja-app', 'difftest'
+    'tja-core', 'tja-skin', 'tja-render', 'tja-render-gpu', 'tja-audio',
+    'tja-input', 'tja-library', 'tja-app', 'tja-lua', 'tja-video', 'difftest'
 )
 
 # License file name mapped to the id that app/src/main/assets/licenses/manifest.tsv lists.
@@ -64,6 +64,10 @@ $familyByPhrase = [ordered]@{
     'Redistribution and use in source and binary forms'                       = 'bsd-3-clause'
     'Permission is hereby granted, free of charge'                            = 'mit'
     'Licensed under the Apache License, Version 2.0'                          = 'apache-2.0'
+    # The full Apache text title-cased as "Apache License" (wgpu, range-alloc).
+    'Apache License'                                                        = 'apache-2.0'
+    # libloading declares ISC; its LICENSE is the ISC text.
+    'Permission to use, copy, modify, and/or distribute this software'        = 'isc'
 }
 
 # "See LICENSE-<name> in the repository" pointer files that are not a license text.
@@ -100,6 +104,8 @@ function Get-DeclaredFamilies {
             'Unlicense'     { if (-not $ids.Contains('unlicense')) { $ids.Add('unlicense') } }
             'Unicode-3.0'   { if (-not $ids.Contains('unicode-3.0')) { $ids.Add('unicode-3.0') } }
             '0BSD'          { if (-not $ids.Contains('0bsd')) { $ids.Add('0bsd') } }
+            'CC0-1.0'       { if (-not $ids.Contains('cc0-1.0')) { $ids.Add('cc0-1.0') } }
+            'ISC'           { if (-not $ids.Contains('isc')) { $ids.Add('isc') } }
         }
     }
     return $ids

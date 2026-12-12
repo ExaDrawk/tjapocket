@@ -1,9 +1,9 @@
 # OpenTaiko CTja.cs / Rust対応表
 
-調査日: 2026-09-14  
 比較対象: `OpenTaiko/source/OpenTaiko/src/Songs/CTja.cs`、`OpenTaiko/source/OpenTaiko/src/Stages/07.Game/Taiko/NotesManager.cs`  
 主実装: `rust/tja-core/src/parser.rs`、`rust/tja-core/src/model.rs`、`rust/tja-core/src/engine.rs`、`rust/tja-render/src/lib.rs`
-旧Kotlin oracle: 2026-09-22に削除。現在の実行系はRust parser/engineのみで、golden fixtureは`rust/difftest`に固定する。
+現在の実行系はRust parser/engineのみで、golden fixtureは`rust/difftest`に固定する。
+移植の正本は OpenTaiko 0.7.0.7（0.7形式スキン）と 0.5.3（0.5形式スキン）で、詳細は `THIRD_PARTY_NOTICES` を参照する。個別の確認で参照した 0.6.0.111（commit `56904e4`）がある場合は、その旨を明記する。
 
 ## 判定
 
@@ -20,7 +20,7 @@
 | `#MEASURE n/d` | 小節長を変更し、以後のカーソル分割へ適用 | 実装済み。各文字の時間・BMカーソルを現在の比率で進める | CTja.cs `:1744-1756`; `TjaParser.kt:218-227, 422-430`; `midMeasureTimingUsesActiveBpmAndMeasureRatioPerCharacter` |
 | `#DELAY seconds` | 実時間を進め、BMカーソルもBPM分進める | 実装済み。`delayMs` と `delayScroll` の両方を時計へ加算 | CTja.cs `:1757-1768`; `TjaParser.kt:235-240`; `branchEndUsesLastDefinedBranchClock` |
 | `#GOGOSTART` / `#GOGOEND` | GOGO区間を開始・終了 | 実装済み。ノートのGOGO属性、範囲、実演中の背景/スコア状態へ反映 | CTja.cs `:1769-1774`; `TjaParser.kt:242-249`; `GameEngine.kt:188,208` |
-| `BALLOON:` / `BALLOONNOR/EXP/MAS:` | 風船ごとの必要打数。分岐別指定も可能 | 実装済み。分岐ごとのリスト、風船ノート、連打判定・破裂・ボーナスへ接続 | `TjaParser.kt:408-417, 628-631`; `GameEngine.kt:282-301`; `manual_gate_wide_balloon_pop.png` |
+| `BALLOON:` / `BALLOONNOR/EXP/MAS:` | 風船ごとの必要打数。分岐別指定も可能 | 実装済み。分岐ごとのリスト、風船ノート、連打判定・破裂・ボーナスへ接続 | `TjaParser.kt:408-417, 628-631`; `GameEngine.kt:282-301` |
 | `#SECTION` | 分岐評価の累積値をリセットするイベント | 実装済み。時刻を保存し、エンジンがその時刻を通過したとき分岐メトリクスをリセット | CTja.cs `:2013-2015`; `TjaParser.kt:369-370,619`; `GameEngine.kt:218-223`; `sectionResetsBranchExamMetricsAtItsCursor` |
 | `#BRANCHSTART p/pp/jb/r/rb/s/d/jp/jg` | 分岐条件、閾値、大小面指定を登録 | 実装済み。条件種別、normal/expert閾値、大小面、less-than形式を保存し、エンジンが評価 | CTja.cs `:2015-2093`; `TjaParser.kt:558-576`; `GameEngine.kt:499-530`; branch tests `TjaParserTest.kt:177-245,821-845` |
 | `#N` / `#E` / `#M` | 分岐譜面を選択 | 実装済み。明示形式と旧ラウンドロビン形式を保持し、`#BRANCHEND` で時計を同期 | CTja.cs `:2106-2111,2124-2130`; `TjaParser.kt:632-636,579-588` |
@@ -40,31 +40,17 @@
 
 ## ノート種別のOpenTaiko sprite routing
 
-`NotesManager.DisplayNote` / `DisplayRoll`（固定commit `56904e4`）を基準に、Rust rendererでTJA note kindを専用assetへ振り分ける。これらのテストはsource selectionとpixel outputを確認するが、Windows OpenTaikoとの同時刻画面差分は別ゲートである。
+`NotesManager.DisplayNote` / `DisplayRoll`（0.6.0.111 の固定commit `56904e4` を参照した個別確認）を基準に、Rust rendererでTJA note kindを専用assetへ振り分ける。これらのテストはsource selectionとpixel outputを確認するが、Windows OpenTaikoとの同時刻画面差分は別ゲートである。
 
 | TJA symbol | OpenTaiko sprite | Rust route/status |
 | --- | --- | --- |
-| `1` / `2` / `3` / `4` | `Notes.png` columns 1-4 | 対応。regular sprite columns and combo rows |
-| `5` / `6` / `H` / `I` | `Notes.png` roll columns, or `FuseRoll.png` for `D` | 対応。head/body/tail and rotated anchors have focused tests |
-| `7` / `9` | `Notes.png` balloon or `Kusu.png` kusudama | 対応。separate two-cell sources |
-| `C` | `Mine.png` | 対応。Mine no longer falls through to the Don column |
-| `G` | `Swap.png` | 対応. Kadon no longer falls through to the Don column; it requires opposite Don/Ka hits within OpenTaiko's default 50-ms wait |
-| `F` | `Adlib.png` at 50/255 opacity when `Puchichara.effect.ShowAdlib` is true | 部分対応. TjaPocket `[TjaPocket] show_adlib` defaults false and is configurable; puchichara selection/effect state is not implemented |
-| `K` / `W` / other unknown ASCII alphanumerics | No note sprite; consume a timing subdivision and terminate an open roll | 対応. They remain blank note slots, matching `NotesManager.GetNoteType` + `CTja.cs` in pinned OpenTaiko `56904e4000762a881034979562b8ebf58055acad`; regression `unknown_opentaiko_symbols_are_timed_blanks_and_terminate_rolls` |
-
-## ノート種別のOpenTaiko sprite routing
-
-`NotesManager.DisplayNote` / `DisplayRoll`（固定commit `56904e4`）を基準に、Rust rendererでTJA note kindを専用assetへ振り分ける。focused pixel testsはsource selectionを確認するが、Windows OpenTaikoとの同時刻画面差分は別ゲートである。
-
-| TJA symbol | OpenTaiko sprite | Rust route/status |
-| --- | --- | --- |
-| `1` / `2` / `3` / `4` | `Notes.png` columns 1-4 | 対応。regular note and combo rows |
-| `5` / `6` / `H` / `I` / `D` | `Notes.png` or `FuseRoll.png` head/body/tail | 対応。roll-strip and anchor tests |
-| `7` / `9` | `Notes.png` balloon / `Kusu.png` kusudama | 対応。two-cell source tests |
-| `C` | `Mine.png` | 対応。Mine no longer falls through to the Don column |
-| `G` | `Swap.png` | 対応。Kadon no longer falls through to the Don column; opposite Don/Ka hits are paired within OpenTaiko's default 50-ms wait |
-| `F` | `Adlib.png` at 50/255 opacity when `Puchichara.effect.ShowAdlib` is true | 部分対応。`[TjaPocket] show_adlib` defaults false and can opt in; puchichara selection/effect state is not implemented |
-| `K` / `W` / other unknown ASCII alphanumerics | No note sprite; consume a timing subdivision and terminate an open roll | 対応。pinned OpenTaiko `56904e4000762a881034979562b8ebf58055acad` treats these as unknown blanks; regression `unknown_opentaiko_symbols_are_timed_blanks_and_terminate_rolls` |
+| `1` / `2` / `3` / `4` | `Notes.png` columns 1-4 | 対応 (Supported)。regular sprite columns and combo rows |
+| `5` / `6` / `H` / `I` | `Notes.png` roll columns, or `FuseRoll.png` for `D` | 対応 (Supported)。head/body/tail and rotated anchors have focused tests |
+| `7` / `9` | `Notes.png` balloon or `Kusu.png` kusudama | 対応 (Supported)。separate two-cell sources |
+| `C` | `Mine.png` | 対応 (Supported)。Mine no longer falls through to the Don column |
+| `G` | `Swap.png` | 対応 (Supported). Kadon no longer falls through to the Don column; it requires opposite Don/Ka hits within OpenTaiko's default 50-ms wait |
+| `F` | `Adlib.png` at 50/255 opacity when `Puchichara.effect.ShowAdlib` is true | 部分対応 (Partial). TjaPocket `[TjaPocket] show_adlib` defaults false and is configurable; puchichara selection/effect state is not implemented |
+| `K` / `W` / other unknown ASCII alphanumerics | No note sprite; consume a timing subdivision and terminate an open roll | 対応 (Supported). They remain blank note slots, matching `NotesManager.GetNoteType` + `CTja.cs` in the referenced OpenTaiko 0.6.0.111 source `56904e4000762a881034979562b8ebf58055acad`; regression `unknown_opentaiko_symbols_are_timed_blanks_and_terminate_rolls` |
 
 ## 描画距離の突き合わせ
 
@@ -79,15 +65,13 @@
 
 ## 未解決範囲
 
-Current parser diagnostics now retain OpenTaiko-known-but-unimplemented chart effects (`#BGAON/OFF`, `#CAM*`, `#OBJ*`, `#BORDERCOLOR`, `#GAMETYPE`, `#SPLITLANE`, `#MERGELANE`, etc.) with line numbers in `TjaSong.unsupported_commands`; `Session` carries them to Android and emits a `TjaCompatibility` warning instead of silently treating those effects as supported. The chart still plays, so this is an explicit partial-compatibility path, not an implementation of those visuals. Truly unknown command names remain ignored, matching OpenTaiko's behavior. Regressions: `parser::recognized_but_unimplemented_opentaiko_effects_are_reported_with_line_numbers` and `session::open_taiko_unimplemented_effects_are_retained_as_session_diagnostics`.
+`BGMOVIE`, `MOVIEOFFSET`, `#BGAxx`, `#BGAON` and `#BGAOFF` are parsed into `TjaSong.movie` / `movie_offset_ms` / `bga_videos` and `TjaCourse.video_events`; playback lives behind the `video` cargo feature (H.264 through Android MediaCodec, see `rust/tja-video`). The video's audio track is not played yet.
+
+Current parser diagnostics now retain OpenTaiko-known-but-unimplemented chart effects (`#CAM*`, `#OBJ*`, `#BORDERCOLOR`, `#GAMETYPE`, `#SPLITLANE`, `#MERGELANE`, etc.) with line numbers in `TjaSong.unsupported_commands`; `Session` carries them to Android and emits a `TjaCompatibility` warning instead of silently treating those effects as supported. The chart still plays, so this is an explicit partial-compatibility path, not an implementation of those visuals. Truly unknown command names remain ignored, matching OpenTaiko's behavior. Regressions: `parser::recognized_but_unimplemented_opentaiko_effects_are_reported_with_line_numbers` and `session::open_taiko_unimplemented_effects_are_retained_as_session_diagnostics`.
 
 The historical Kotlin engine golden treats each `G`/Kadon input as a standalone judged note. This conflicts with the pinned OpenTaiko source: `NotesManager.CharToNoteType` maps `G` to `Kadon`, `IsSwapNote` identifies it as a Taiko swap note, and `CStage演奏ドラム画面.JudgePadInput` waits for the opposite Don/Ka input within `BigNotesWaitTime`; Kadon timeout does not award the first tap. `rust/difftest/goldens-opentaiko-engine/basic_notes.tja.golden` is a source-audited Rust behavior override for the two single-tap Kadon cases in that fixture, kept separate from the historical Kotlin oracle. Its provenance is documented in that directory's README, and the exact pairing/timeout boundaries have dedicated `tja-core` tests. This is not a Windows OpenTaiko runtime capture.
 
-`#SENOTECHANGE` は単人プレイのノート表示まで対応済み。`#PARTNERNOTE` はマーカーを保持するが、現在のTJA Pocketは1P専用のためOpenTaikoの2P相手レーン/腕アニメーションを再現しない。2P対応を追加する場合は、まずプレイヤー数・入力レーン・腕アニメーションのモデルを追加し、専用fixtureと実機回帰を通す必要がある。
+`dan_basic.tja` は `#NEXTSONG` を持たない。`CTja.cs:2504-2567` は `#NEXTSONG` のときだけ `List_DanSongs` に追加し、Lua 側は `LuaDanBuildFunc.cs:585` でその `List_DanSongs` を `chart.DanSongs` として見せるため、OpenTaiko 0.7.0.7 では段位の medley 曲数が 0 になる。歴史的な Kotlin golden は 1 行（parser の `DANSONG`、engine の `DANROW`）を持っていたので、`rust/difftest/goldens-dan/dan_basic.tja.golden` と `rust/difftest/goldens-dan-engine/dan_basic.tja.golden`（0.7.0.7 の段位期待値）からその行を除き、RESULT 行も実際の出力に合わせた。SelList/結果の行と演奏継続は `tja-app` の `a_dan_without_nextsong_plays_without_medley_rows`、Lua の曲数は `tja-lua` の `dan_chart_has_no_songs_and_unset_global_exams` で回帰する。
 
-## 実機回帰
+`#SENOTECHANGE` は単人プレイのノート表示まで対応済み。`#PARTNERNOTE` はマーカーを保持するが、現在のTJA Pocketは1P専用のためOpenTaikoの2P相手レーン/腕アニメーションを再現しない。2P対応を追加する場合は、まずプレイヤー数・入力レーン・腕アニメーションのモデルを追加し、専用fixtureで確認する必要がある。
 
-- BlueStacks `Nougat32_1` / `127.0.0.1:5565` (`SCG02`, 1280x720 landscape) に
-  `senote_partner_gate.tja` を追加し、選曲から演奏・結果まで完走した。
-- `senote_game_5s.png` で、元の `SENotes.png` に含まれる「カッ」表示を確認した。
-- `senote_result.png` / `senote_result.xml` で、結果画面への遷移と3ノートの失敗集計を確認した。

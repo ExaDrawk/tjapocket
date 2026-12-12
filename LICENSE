@@ -1,0 +1,67 @@
+TJA Pocket
+Copyright (c) 2026 Drawk. All rights reserved.
+
+This repository is published so that its source code can be read.
+It is not open source.
+
+You may:
+- view the source code, and fork this repository on GitHub, to the extent
+  GitHub's Terms of Service allow;
+- build and run the software on your own devices for personal,
+  non-commercial use.
+
+You may not, without prior written permission from the copyright holder:
+- distribute, publish, or make available the software, any modified version
+  of it, or any work based on it, in any form or through any channel,
+  including app stores, websites, and file-sharing services;
+- in particular, distribute or publish it with advertisements, in-app
+  purchases, subscriptions, or any other form of monetization, or for a fee,
+  whether or not the source code has been modified;
+- use the name "TJA Pocket" or its icons for any other app or service.
+
+The prohibition above applies to TJA Pocket's original parts; parts
+adapted from OpenTaiko may be used under the MIT License, as recorded in
+THIRD_PARTY_NOTICES.
+
+Third-party components in this repository are licensed under their own
+terms, listed in THIRD_PARTY_NOTICES and app/src/main/assets/licenses/.
+Parts of the engine are adapted from OpenTaiko, which is licensed under the
+MIT License; its copyright and permission notice is included there.
+
+For permission, contact: contact@megadrawk.com
+
+If the English and Japanese versions of this notice differ, the Japanese
+version prevails.
+
+---
+
+TJA Pocket
+Copyright (c) 2026 Drawk. All rights reserved.
+
+このリポジトリは、ソースコードを読めるように公開しているものです。
+オープンソースではありません。
+
+次のことはできます。
+- GitHub の利用規約が認める範囲で、ソースコードを閲覧し、このリポジトリを
+  GitHub 上で fork すること
+- 個人的かつ非商用の目的で、自分の端末でビルドして動かすこと
+
+著作権者の事前の書面による許可なく、次のことはできません。
+- 本ソフトウェア、その改変版、またはこれを基にした作品を、形式や経路
+  （アプリストア、ウェブサイト、ファイル共有サービスなどを含む）を問わず、
+  配布・公開・提供すること
+- 特に、広告、アプリ内課金、定期購入その他の収益化の手段を付けて、または
+  有料で、配布・公開すること（ソースコードを改変したかどうかを問いません）
+- 「TJA Pocket」の名前やアイコンを、ほかのアプリやサービスに使うこと
+
+上記の禁止は TJA Pocket 自作部分に適用され、OpenTaiko から移植した部分は
+THIRD_PARTY_NOTICES に記載のとおり MIT ライセンスの下で利用できます。
+
+このリポジトリに含まれる第三者の部品は、それぞれのライセンスに従います
+（THIRD_PARTY_NOTICES と app/src/main/assets/licenses/ に記載）。
+エンジンの一部は MIT ライセンスの OpenTaiko を基にしており、その著作権表示と
+許諾表示も同じ場所に含めています。
+
+許可の問い合わせ先: contact@megadrawk.com
+
+英語版と日本語版に相違がある場合は、日本語版が優先します。

@@ -35,9 +35,7 @@ if (-not $RepositoryRoot) {
 }
 
 # License of each third-party Android module in the release APK, by group.
-# androidx and the Kotlin/JetBrains libraries are Apache-2.0; the Google
-# play-services families are proprietary Google SDKs described by
-# google-play-services-terms.txt.
+# androidx and the Kotlin/JetBrains libraries are Apache-2.0.
 $licenseByGroup = [ordered]@{
     'androidx.*'                 = 'Apache-2.0'
     'org.jetbrains'              = 'Apache-2.0'
@@ -47,27 +45,19 @@ $licenseByGroup = [ordered]@{
     'com.google.guava'           = 'Apache-2.0'
     'com.google.code.findbugs'   = 'Apache-2.0'
     'org.checkerframework'       = 'MIT'
+    'org.jspecify'               = 'Apache-2.0'
     'com.google.errorprone'      = 'Apache-2.0'
     'com.google.j2objc'          = 'Apache-2.0'
-    'com.google.android.gms'     = 'Google-Play-Services-Terms'
-    'com.google.android.play'    = 'Google-Play-Services-Terms'
-    'com.unity3d.ads-mediation' = 'Unity-LevelPlay-SDK-Terms'
-    'com.unity3d.ads'           = 'Unity-Ads-SDK-Terms'
-    'com.unity3d.coherence'     = 'Unity-Ads-SDK-Terms'
     'com.squareup.okhttp3'      = 'Apache-2.0'
     'com.squareup.okio'         = 'Apache-2.0'
     'com.google.protobuf'       = 'Apache-2.0'
+    'com.google.code.gson'      = 'Apache-2.0'
+    'com.google.crypto.tink'    = 'Apache-2.0'
     'com.google.flatbuffers'    = 'Apache-2.0'
-    'org.chromium.net'          = 'Google-Play-Services-Terms'
 }
-
-# Groups whose notice lives in google-play-services-terms.txt rather than in a
-# general Apache-2.0 attribution.
-$proprietaryGroups = @('com.google.android.gms', 'com.google.android.play')
 
 function Resolve-License {
     param([string]$Group)
-    if ($proprietaryGroups -contains $Group) { return 'Google-Play-Services-Terms' }
     if ($Group -like 'androidx.*') { return 'Apache-2.0' }
     foreach ($pattern in $licenseByGroup.Keys) {
         if ($Group -like $pattern) { return $licenseByGroup[$pattern] }

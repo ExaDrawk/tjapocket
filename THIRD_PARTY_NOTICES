@@ -19,6 +19,10 @@ Two notices cover code derived from other projects:
 
   OpenTaiko - MIT, Copyright (c) 2021 0auBSQ
     Upstream: https://github.com/0auBSQ/OpenTaiko
+    Reference revisions: OpenTaiko 0.7.0.7 for 0.7-format skins and
+    0.5.3 for 0.5-format skins. An earlier 0.6.0.111 source (commit
+    56904e4) was consulted for specific compatibility checks; where a
+    note relies on it, the note says so.
     Full text: app/src/main/assets/licenses/opentaiko-mit.txt
     The Rust workspace re-implements OpenTaiko behaviour (song-select flow,
     difficulty transition, gauge arithmetic, judge and result timing) and
@@ -34,8 +38,7 @@ Two notices cover code derived from other projects:
 
 Everything else is an ordinary dependency: MIT, Apache-2.0, BSD-3-Clause, zlib,
 0BSD, Unicode-3.0 and the Unlicense for the Rust crates; Apache-2.0, BSD-3-Clause
-and MIT for the Android libraries; SIL OFL 1.1 for the bundled Noto Sans JP font;
-and Google's own terms for the Google Mobile Ads SDK and User Messaging Platform.
+and MIT for the Android libraries; SIL OFL 1.1 for the bundled Noto Sans JP font.
 MPL-2.0 applies to Symphonia; its source is published at
 https://github.com/pdeljanov/Symphonia and the exact package version is pinned in
 rust/Cargo.lock.

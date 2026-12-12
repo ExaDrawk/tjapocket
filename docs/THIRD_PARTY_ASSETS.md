@@ -14,8 +14,8 @@ Dependency notices are in `app/src/main/assets/licenses/`; see
 Taken from `bundledSkinSet=simple`, which is what `:app:assembleRelease` uses and
 what `:app:verifyReleasePackage` re-checks inside the signed APK.
 
-The release ships **Pocket Simple and nothing else** from the local asset tree.
-No other skin, and no font outside that skin, is bundled. Pocket Simple character artwork under Graphics/11_Characters is retained locally but excluded from all package profiles and skin manifests. Icons and note faces are retained as requested. Original app and skin parts remain proprietary; third-party components retain their own terms.
+The release ships **Pocket Simple and nothing else**.
+No other skin, and no font outside that skin, is bundled. Pocket Simple character artwork under Graphics/11_Characters is excluded from all package profiles and skin manifests. Icons and note faces are retained. Original app and skin parts remain proprietary; third-party components retain their own terms.
 
 | Material | Asset path | Rights | Release decision |
 |---|---|---|---|
@@ -31,25 +31,28 @@ font file is bundled.
 
 ## Development fixtures that are not released
 
-These stay in the working tree for compatibility work and emulator verification.
-They are absent from `bundledSkinSet=simple`, and `:app:verifyDistributionAssets`
-fails if a release build tries to include them.
+These are local development fixtures for compatibility work. None of them
+is part of the published repository or any release build; the location
+column below identifies the local fixtures only and is not a list of paths
+in the distributed tree. They are absent from `bundledSkinSet=simple`, and
+`:app:verifyDistributionAssets` fails if a release build tries to include
+them. Asset availability alone does not prove that every actor, game mode,
+or animation is implemented.
 
 | Material | Location | Why it is not released |
 |---|---|---|
-| OpenTaiko/SimpleStyle skin (1,335 PNG, OGG/WAV, Lua) | `app/src/main/assets/open-taiko` | no documented redistribution permission; its own `README.txt` credits PNG Egg as non-commercial |
+| OpenTaiko/SimpleStyle skin (OGG/WAV, Lua) | `app/src/main/assets/open-taiko` | no documented redistribution permission; its own `README.txt` credits PNG Egg as non-commercial |
 | Akira Nijiiro, Nijiiro Style v0.5.1, Yuberz OpenTaiko | `app/src/main/assets/skins/{akira-nijiiro,jpn-nijiiro,yuberz-opentaiko}` | upstream skins with no redistribution grant; Yuberz documents private use and discourages commercial use |
 | DF-MaruGothic-Pro-5.otf, FOT-大江戸勘亭流 Std E.otf | `skins/jpn-nijiiro/Fonts` | commercial Japanese fonts, redistribution rights not established |
 | Noto Sans JP copies under `jpn-nijiiro/Fonts` and `open-taiko/Fonts` | those fixtures | redundant: the released font comes from Pocket Simple, so these copies are not shipped |
-| Omo-Daiko | `app/src/main/assets/skins/omo-daiko` | original artwork by this project using the Akira Nijiiro layout; held back until the layout derivation is reviewed |
-| Supplied TJA/audio ZIP contents | `rust/difftest/fixtures`, local Downloads | local parser/audio/device fixtures, not a redistribution source |
+| Supplied TJA/audio ZIP contents | `rust/difftest/fixtures` | parser/audio fixtures, not a redistribution source |
 
 ## Resolved since the previous audit
 
 - The release bundle no longer carried OpenTaiko's SimpleStyle NamePlate textures
   (`Base.png`, `1P.png`, `Dan_Base.png`, `Dan_Clear.png`, `Title/0/0.png`).
   Four of the five were byte-identical to the `Open-World Memories` skin shipped
-  with a local OpenTaiko build, and the SimpleStyle art has non-commercial
+  with OpenTaiko, and the SimpleStyle art has non-commercial
   contributors. They are replaced by the original module in `pocket-defaults`,
   drawn at the same 330x81 and 331x49 sizes so every skin's configured offsets
   and scale are unchanged.
@@ -61,34 +64,7 @@ fails if a release build tries to include them.
 1. The commercial redistribution rights for the fonts and skins listed under
    "development fixtures" have not been established. Keep them out of release
    builds, or obtain written permission and then change `asset-rights.tsv`.
-2. Omo-Daiko is original art authored against the Akira Nijiiro layout, which
-   itself has no redistribution grant. Its layout values are being re-derived
-   before the skin can be released.
-3. OpenTaiko skin layout numbers (offsets, cell sizes) are still reproduced in
+2. OpenTaiko skin layout numbers (offsets, cell sizes) are still reproduced in
    `pocket-defaults/NamePlateConfig.ini` and the Pocket Simple configuration.
    Numeric layout constants are treated as unprotectable facts; if upstream
    object to this reading, replace them with independently measured values.
-
-## Four-screen port asset inventory (2026-09-30)
-
-The pinned SimpleStyle reference contains 1,313 PNG files across song selection,
-loading/transitions, gameplay and results. All reference files in those four
-directories are available locally with matching SHA-256; 896 missing files were
-copied without replacing preexisting assets. Machine inventory:
-"docs/verification/opentaiko-four-screen-assets-v151.json". Asset availability
-does not prove that every actor, game mode or animation is implemented.
-Redistribution permission remains an independent, unverified gate; no public
-distribution was performed.
-
-## Nijiiro private fixture (2026-09-30)
-
-The user's specified local package had an empty System folder and a README
-pointing to OpenTaiko1.zip on MediaFire. The Nijiiro Style v0.5.1 original 3,085
-files are retained under `skins/jpn-nijiiro`; the original INI is preserved
-before explicit compatibility defaults. Provided DF-MaruGothic-Pro-5.otf and
-FOT-大江戸勘亭流 Std E.otf are copied as skin-local private fixtures, not
-globally installed. Their commercial font redistribution rights and the skin's
-redistribution rights are unverified; APK builds and installation here are local
-verification, not public distribution. See
-`verification/jpn-nijiiro-source-inventory.json` and
-`verification/v153-packaged-skins.json`. Existing SimpleStyle remains separate.

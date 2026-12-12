@@ -41,18 +41,10 @@ rust/target/
 # Rust-built JNI libraries (copied by scripts/build-rust-android.sh)
 app/src/main/jniLibs/
 
-
-
-
-
-.tooling/
-
 /docs/verification/*
 !/docs/verification/*.json
 
 # Local scratch notes, shell artifacts and throwaway difftest output
 /OMO
-
 /local.properties.bak-*
 /scripts/__pycache__/
-
