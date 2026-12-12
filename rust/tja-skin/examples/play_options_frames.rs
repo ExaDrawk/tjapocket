@@ -8,8 +8,8 @@ use tja_skin::{
 
 fn main() {
     let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets");
-    let out = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../app/build/verification/play-options-20261011");
+    let out =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/build/verification/play-options");
     fs::create_dir_all(&out).unwrap();
     for (name, relative) in [
         ("nijiiro", "skins/jpn-nijiiro"),

@@ -6,6 +6,10 @@ mod allocations;
 #[test]
 fn closing_and_opening_curtain_commands_allocate_nothing_after_skin_loading() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+    if !root.is_dir() {
+        eprintln!("skip: the open-taiko asset is not present");
+        return;
+    }
     let fifo = FifoStart::load(&root).unwrap();
     let mut count = 0usize;
     let mut checksum = 0.0f32;

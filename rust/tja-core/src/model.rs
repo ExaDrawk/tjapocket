@@ -3,6 +3,10 @@
 //! 0.6.0.111). Field names and defaults mirror the Kotlin originals so
 //! differential fixtures can compare values 1:1.
 
+mod dan;
+
+pub use dan::*;
+
 /// Note kinds appearing in a TJA chart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NoteType {
@@ -135,7 +139,7 @@ impl CourseId {
         self.index == 6
     }
 
-    /// Japanese difficulty label; kept for skin/UI parity with the Kotlin oracle.
+    /// Japanese difficulty label; kept for skin/UI parity with the Kotlin implementation.
     pub fn display_name(&self) -> &str {
         match self.index {
             0 => "かんたん",
@@ -216,169 +220,6 @@ impl Default for CourseId {
             index: 3,
             label: String::new(),
         }
-    }
-}
-
-/// OpenTaiko Dan_C exam kinds (CTja.cs tDanExamLoad).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DanExamType {
-    Gauge,
-    Score,
-    Accuracy,
-    PercentPerfect,
-    Roll,
-    Hit,
-    Combo,
-    JudgePerfect,
-    JudgeGood,
-    JudgeBad,
-    JudgeAlib,
-    JudgeMine,
-}
-
-/// One EXAMn pass condition: 赤合格(red_value) / 金合格(gold_value), -1 = border not set.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DanExam {
-    pub slot: i32,
-    pub kind: DanExamType,
-    pub red_value: i32,
-    pub gold_value: i32,
-    /// true = 以下 (l), false = 以上 (m, default).
-    pub less: bool,
-}
-
-/// A #NEXTSONG segment inside a Dan-i medley; times are course-relative (OFFSET applied).
-#[derive(Clone, Debug, PartialEq)]
-pub struct DanSong {
-    pub title: String,
-    pub subtitle: String,
-    pub genre: String,
-    pub file_name: String,
-    pub score_init: i32,
-    pub score_diff: i32,
-    pub level: i32,
-    pub difficulty: i32,
-    pub title_show: bool,
-    pub exams: Vec<DanExam>,
-    pub start_time_ms: f64,
-    pub end_time_ms: f64,
-}
-
-/// OpenTaiko Dan-result counters for one `#NEXTSONG` medley segment.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DanSongResult {
-    pub title: String,
-    pub difficulty: i32,
-    pub level: i32,
-    pub score: i64,
-    pub perfect: i64,
-    pub good: i64,
-    pub bad: i64,
-    pub roll_hits: i64,
-    pub max_combo: i64,
-}
-
-/// Live/final counter snapshot fed into Dan-i exam evaluation.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct DanCounters {
-    pub gauge: f64,
-    pub score: i64,
-    pub perfect: i64,
-    pub good: i64,
-    pub bad: i64,
-    pub roll_hits: i64,
-    pub adlib: i64,
-    pub mine: i64,
-    pub max_combo: i64,
-    pub total_notes: i64,
-    pub combo: i64,
-}
-
-impl Default for DanCounters {
-    fn default() -> Self {
-        DanCounters {
-            gauge: 0.0,
-            score: 0,
-            perfect: 0,
-            good: 0,
-            bad: 0,
-            roll_hits: 0,
-            adlib: 0,
-            mine: 0,
-            max_combo: 0,
-            total_notes: 0,
-            combo: 0,
-        }
-    }
-}
-
-/// OpenTaiko Exam.Status: failure, red border (Success), gold border (Better_Success).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DanExamStatus {
-    Failure,
-    Success,
-    BetterSuccess,
-}
-
-/// One judged exam row for the dan result screen.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DanExamResult {
-    pub exam: DanExam,
-    pub song_index: usize,
-    pub song_title: String,
-    pub value: f64,
-    pub status: DanExamStatus,
-}
-
-/// OpenTaiko Dan_Cert: live value compared against the exam borders.
-pub fn dan_exam_value(exam: &DanExam, c: &DanCounters) -> f64 {
-    match exam.kind {
-        DanExamType::Gauge => c.gauge,
-        DanExamType::Score => c.score as f64,
-        // Accuracy borders are percentages; OpenTaiko scores 良=100 / 可=50 points.
-        DanExamType::Accuracy => {
-            if c.total_notes == 0 {
-                0.0
-            } else {
-                (c.perfect as f64 * 100.0 + c.good as f64 * 50.0) / c.total_notes as f64
-            }
-        }
-        DanExamType::PercentPerfect => {
-            if c.total_notes == 0 {
-                0.0
-            } else {
-                c.perfect as f64 * 100.0 / c.total_notes as f64
-            }
-        }
-        DanExamType::Roll => c.roll_hits as f64,
-        DanExamType::Hit => (c.perfect + c.good + c.roll_hits) as f64,
-        DanExamType::Combo => c.max_combo as f64,
-        DanExamType::JudgePerfect => c.perfect as f64,
-        DanExamType::JudgeGood => c.good as f64,
-        DanExamType::JudgeBad => c.bad as f64,
-        DanExamType::JudgeAlib => c.adlib as f64,
-        DanExamType::JudgeMine => c.mine as f64,
-    }
-}
-
-pub fn evaluate_dan_exam(exam: &DanExam, c: &DanCounters) -> DanExamStatus {
-    let value = dan_exam_value(exam, c);
-    let red = (exam.red_value >= 0).then_some(exam.red_value as f64);
-    let gold = (exam.gold_value >= 0).then_some(exam.gold_value as f64);
-    if exam.less {
-        if gold.is_some_and(|g| value <= g) {
-            DanExamStatus::BetterSuccess
-        } else if red.is_some_and(|r| value <= r) {
-            DanExamStatus::Success
-        } else {
-            DanExamStatus::Failure
-        }
-    } else if gold.is_some_and(|g| value >= g) {
-        DanExamStatus::BetterSuccess
-    } else if red.is_some_and(|r| value >= r) {
-        DanExamStatus::Success
-    } else {
-        DanExamStatus::Failure
     }
 }
 
@@ -594,7 +435,12 @@ pub struct BranchPoint {
 #[derive(Clone, Debug, Default)]
 pub struct TjaCourse {
     pub course: CourseId,
+    /// `.KEY:value` headers after the course's COURSE (`customMetadataCScope`, the chart's `GetCustomCommand`).
+    pub custom_commands: std::collections::BTreeMap<String, String>,
     pub level: i32,
+    /// The level as written with its decimals (OpenTaiko `LEVELtaikoDecimal`);
+    /// `None` when LEVEL carries no value (a default-built course has none).
+    pub level_decimal: Option<f64>,
     /// common notes (branch == -1)
     pub notes: Vec<TjaNote>,
     /// [segment_index][branch 0..2] notes inside each branch section.
@@ -602,6 +448,10 @@ pub struct TjaCourse {
     /// flat per-branch (0..2) note list across all segments (convenience).
     pub branch_notes: [Vec<TjaNote>; 3],
     pub bars: Vec<TjaBar>,
+    /// Measures on the common path (the bar lines outside every branch section).
+    pub common_measures: u32,
+    /// Measures of each branch section, per path: [branch 0, branch 1, branch 2], in section order.
+    pub branch_section_measures: Vec<[u32; 3]>,
     pub branch_points: Vec<BranchPoint>,
     pub score_init: i32,
     pub score_diff: i32,
@@ -640,8 +490,14 @@ pub struct TjaCourse {
     /// OpenTaiko Tower headers (LIFE / TOWERTYPE); None outside tower charts.
     pub tower_lives: Option<i32>,
     pub tower_type: Option<String>,
+    /// OpenTaiko `DANTICK`: the danplate frame index (0-based; the skin wraps it).
+    pub dan_tick: i32,
+    /// OpenTaiko `DANTICKCOLOR`: the danplate tint.
+    pub dan_tick_color: DanTickColor,
     /// OpenTaiko SIDE header: player side for 2P play; BOTH in single-player.
     pub side: Side,
+    /// In-chart video switches (`#BGAON` / `#BGAOFF`), in chart time.
+    pub video_events: Vec<TjaVideoEvent>,
 
     /// Derived in [`TjaCourse::init_derived`]: per-branch sorted clock samples.
     /// Public so the parser can construct the struct literally; callers must
@@ -652,11 +508,30 @@ pub struct TjaCourse {
 }
 
 impl TjaCourse {
+    /// `nTotalFloor` (CSongManager.cs:629-637): on a tower course, one more than the largest measure number of its 0x50
+    /// bar lines (CTja.cs:3155-3157); 0 on the other courses. The measure count after the last `,` of the longest path is
+    /// the largest number plus one: the common measures, plus for each branch section the longest of its paths (a section
+    /// ends at the longest of them, CTja.cs:2955-2972), and the start count of 1 (CTja.cs:2830).
+    pub fn tower_floor_count(&self) -> i64 {
+        if !self.course.is_tower() {
+            return 0;
+        }
+        let branches: i64 = self
+            .branch_section_measures
+            .iter()
+            .map(|paths| i64::from(paths.iter().copied().max().unwrap_or(0)))
+            .sum();
+        i64::from(self.common_measures) + branches + 1
+    }
+}
+
+impl TjaCourse {
     /// Fill the derived scroll-clock views. Call once after constructing the
     /// course (the parser does this; JSON-fixture loading must too).
     pub fn init_derived(&mut self) {
         // Stable order keeps the last command at an identical timestamp active.
-        self.tempo_changes.sort_by(|a,b| a.time_ms.total_cmp(&b.time_ms));
+        self.tempo_changes
+            .sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
         for (branch, out) in self.scroll_points_by_branch.iter_mut().enumerate() {
             out.clear();
             out.extend(
@@ -685,6 +560,46 @@ impl TjaCourse {
         self.notes.iter().filter(|n| n.is_judgeable()).count()
     }
 
+    /// `DTX.nノーツ数[3]` (CDTX.cs:4498-4521): only the chips 1-4 (Don, Kat, big Don, big Kat) are counted, over
+    /// the whole course, the songs not played included. Rolls, balloons and hands are not.
+    pub fn dan_notes_total(&self) -> i64 {
+        self.notes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.kind,
+                    NoteType::Don | NoteType::Kat | NoteType::DonBig | NoteType::KatBig
+                )
+            })
+            .count() as i64
+    }
+
+    /// `Dan_Cert`'s 0x9B curtain time for a medley segment: the chart start for
+    /// the first song, else the previous song's `#NEXTSONG` (`end_time_ms`).
+    /// The song's audio and notes start `Dan_Cert`'s delay after this clock.
+    pub fn dan_segment_clock_start(&self, segment: usize) -> f64 {
+        if segment == 0 {
+            0.0
+        } else {
+            self.dan_songs
+                .get(segment - 1)
+                .map_or(0.0, |song| song.end_time_ms)
+        }
+    }
+
+    /// The medley segment playing at `t` and its elapsed time from
+    /// `dan_segment_clock_start`. The render snapshot and the Android panel
+    /// path both use this so the Dan_Cert clock has one definition.
+    pub fn dan_segment_at(&self, t: f64) -> (usize, f64) {
+        let segment = (0..self.dan_songs.len())
+            .rfind(|&segment| self.dan_segment_clock_start(segment) <= t)
+            .unwrap_or(0);
+        (
+            segment,
+            (t - self.dan_segment_clock_start(segment)).max(0.0),
+        )
+    }
+
     pub fn total_rolls(&self) -> usize {
         self.notes.iter().filter(|n| n.kind.is_roll()).count()
     }
@@ -704,7 +619,7 @@ impl TjaCourse {
 
     /// Musical position in sixteenth-note units at an absolute chart time.
     pub fn musical_position_at(&self, time_ms: f64, branch: i32) -> f64 {
-        // Kotlin oracle semantics: a per-branch clock that exists but has no
+        // Kotlin implementation semantics: a per-branch clock that exists but has no
         // samples falls back to the BPM formula, not to the common path.
         let branch_index = usize::try_from(branch).ok().filter(|b| *b < 3);
         let points: &[TjaScrollPoint] = match branch_index {
@@ -739,14 +654,58 @@ impl TjaCourse {
     }
 }
 
+/// One in-chart video switch, following CTja.cs's 0x54/0x55 chips.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TjaVideoEvent {
+    pub time_ms: f64,
+    pub branch: i32,
+    pub segment_index: i32,
+    pub kind: TjaVideoEventKind,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TjaVideoEventKind {
+    /// `#BGAON <index> <start seconds>`: show the decoder for `index`, seeking to `start_ms`.
+    Start { index: i32, start_ms: f64 },
+    /// `#BGAOFF <index>`: stop that video (the main BGMOVIE returns if it is running).
+    Stop { index: i32 },
+}
+
+/// `CTja.ECutSceneRepeatMode` (CTja.cs:557).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CutSceneRepeat {
+    #[default]
+    FirstMet,
+    EverytimeMet,
+    UntilFirstUnmet,
+}
+
+/// One `.CUTSCENE_INTRO`/`.CUTSCENE_OUTRO` entry (CTja.cs:564, 3994-4058).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CutSceneDef {
+    /// The referenced file, relative to the chart folder.
+    pub path: String,
+    /// Outro only: the clear status it asks for (BestPlayRecords.EClearStatus, 0..=5).
+    pub clear_requirement: i32,
+    /// Outro only: how the played status compares (`l`, `le`, `e`, `m`, `d`, `me`).
+    pub requirement_range: String,
+    pub repeat: CutSceneRepeat,
+}
+
 /// A whole .tja file: metadata + courses.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SongMetadata {
-    pub level_icons: [Option<u8>;5],
-    pub branches: [bool;5],
+    pub level_icons: [Option<u8>; 5],
+    pub branches: [bool; 5],
     pub explicit: bool,
     pub movie: bool,
+    /// `.KEY:value` headers before the first COURSE (`GlobalCustomMetadata`, the song's `GetCustomCommand`).
+    pub custom_commands: std::collections::BTreeMap<String, String>,
 }
+
+/// `CSound.MaximumSongVol` (FDK/src/03.Sound/CSound.cs:18): the largest SONGVOL, 200 percent (linear gain 2.0, about +6 dB).
+/// `CTja.cs:3870` clamps SONGVOL to `CSound.MinimumSongVol..=MaximumSongVol`.
+pub const MAX_SONG_VOL: i32 = 200;
 
 #[derive(Clone, Debug, Default)]
 pub struct TjaSong {
@@ -759,6 +718,16 @@ pub struct TjaSong {
     /// Optional song-select preview image from the TJA PREIMAGE header.
     pub preimage: Option<String>,
     pub offset_ms: f64,
+    /// `BGMOVIE`: the chart's background video, relative to the chart folder (CTja listVD key 1).
+    pub movie: Option<String>,
+    /// `MOVIEOFFSET` in milliseconds; positive delays the video behind the chart.
+    pub movie_offset_ms: f64,
+    /// `#BGA01:`-style extra videos by CTja listVD key (`10 * first digit + second digit + 2`).
+    pub bga_videos: Vec<(i32, String)>,
+    /// `.CUTSCENE_INTRO`: the video played before the game stage (CStageCutScene).
+    pub cut_scene_intro: Option<CutSceneDef>,
+    /// `.CUTSCENE_OUTRO`: the videos checked after the results, in file order.
+    pub cut_scene_outros: Vec<CutSceneDef>,
     pub demo_start_ms: Option<f64>,
     pub genre: Option<String>,
     pub courses: Vec<TjaCourse>,
@@ -776,12 +745,34 @@ pub struct TjaSong {
     pub localized_subtitles: Vec<(String, String)>,
     /// OpenTaiko-recognized chart commands whose effects are not implemented.
     pub unsupported_commands: Vec<UnsupportedTjaCommand>,
+    /// Commands OpenTaiko recognizes but refuses (its `Bad <command> arguments` warning, CTja.cs:1770-1773): they
+    /// have no effect, as C# skips them.
+    pub rejected_commands: Vec<RejectedTjaCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnsupportedTjaCommand {
     pub command: String,
     pub line_no: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RejectedTjaCommand {
+    pub command: String,
+    pub argument: String,
+    pub line_no: usize,
+    /// C#'s reason text (`GetTjaErrorReason`, CTja.cs:1734-1762).
+    pub reason: String,
+}
+
+impl RejectedTjaCommand {
+    /// The warning line C# shows: `Bad #BGAON arguments: [1 0.5]: Too few arguments` (CTja.cs:1770).
+    pub fn warning(&self) -> String {
+        format!(
+            "line {}: Bad {} arguments: [{}]: {}",
+            self.line_no, self.command, self.argument, self.reason
+        )
+    }
 }
 
 impl TjaSong {
@@ -810,6 +801,11 @@ impl TjaSong {
             wave: None,
             preimage: None,
             offset_ms: 0.0,
+            movie: None,
+            movie_offset_ms: 0.0,
+            bga_videos: Vec::new(),
+            cut_scene_intro: None,
+            cut_scene_outros: Vec::new(),
             demo_start_ms: None,
             genre: None,
             courses: Vec::new(),
@@ -821,13 +817,35 @@ impl TjaSong {
             localized_titles: Vec::new(),
             localized_subtitles: Vec::new(),
             unsupported_commands: Vec::new(),
+            rejected_commands: Vec::new(),
         }
     }
+}
+
+/// The figures of a regular result the play's counts do not carry: the course, its gauge, the norma and the kill zone
+/// of the gauge, the clear and score-rank states (CStageResult.cs:128-150 `tRegularResultInfo`, and the results calculus
+/// at CStageResult.cs:307-341).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RegularResultFacts {
+    /// The course index (`nChoosenSongDifficulty`: 0 Easy .. 4 Edit).
+    pub difficulty: i32,
+    /// The gauge of the play (`EGaugeType`: Normal 0, Hard 1, Extreme 2).
+    pub gauge_type: GaugeType,
+    /// `UNSAFE_Norma`: the clear line of the normal gauge (`tGetCurrentGaugeNorma`).
+    pub norma: f32,
+    /// `UNSAFE_KillZonePercent`: the kill zone of the extreme gauge, 0 for the others.
+    pub kill_zone: f32,
+    /// `nClear`: 0 not cleared, 1 assisted, 2 cleared, 3 full combo, 4 perfect.
+    pub clear_type: i32,
+    /// `nScoreRank`: 0 below 500000, else 1..7 for the highest rank threshold the score reaches.
+    pub score_rank: i32,
 }
 
 /// Result of one finished playthrough (Kotlin `PlayResult`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayResultTja {
+    /// The figures of a regular result that the play's counts do not carry (`LuaResultInfo`, results_regular).
+    pub regular: RegularResultFacts,
     pub score: i64,
     /// Per-chart Gen4 ceiling used by gameplay, result badges and saved rank.
     pub rank_ceiling: i64,
@@ -835,6 +853,8 @@ pub struct PlayResultTja {
     pub good: i64,
     pub bad: i64,
     pub roll_hits: i64,
+    /// `nADLIB` (`LuaResultInfo.adlib[0]`, CStageResult.cs:136, 193).
+    pub adlib: i64,
     pub mine: i64,
     pub mine_avoid: i64,
     pub max_combo: i64,
@@ -849,8 +869,14 @@ pub struct PlayResultTja {
     /// Segment index whose exam made the run unqualifiable; -1 while alive.
     pub dan_failed_segment: i32,
     pub dan_failure_song_title: Option<String>,
+    /// `LuaResultInfo.songReached`: the last medley song that started (`None`
+    /// outside Dan-i, where every song counts as reached).
+    pub dan_song_reached: Option<usize>,
     /// 金合格 / 赤合格 / 失格 for Dan-i; None outside Dan-i.
     pub dan_overall_status: Option<DanExamStatus>,
+    /// `DTX.nノーツ数[3]` for Dan_Cert's notesremain (Dan_Cert.cs:231): the course's Don/Kat notes.
+    /// The gauge's reach check runs only when this minus the judged notes is 0 (Dan_Cert.cs:231-233).
+    pub dan_notes_total: i64,
     /// Tower mode: lives remaining / max at the end; -1 outside Tower.
     pub tower_failed: bool,
     pub tower_lives_remaining: i64,
@@ -880,153 +906,6 @@ pub fn score_rank_thresholds(ceiling: i64) -> [i64; 7] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn select_bpms(chart: &str) -> [i32; 3] {
-        crate::parse_with(chart, crate::ParseOptions::new("bpm-panel.tja"))
-            .expect("valid BPM fixture")
-            .select_bpms()
-    }
-
-    #[test]
-    fn select_bpms_truncate_constant_metadata_and_handle_missing_courses() {
-        assert_eq!(TjaSong::new("empty.tja").select_bpms(), [120; 3]);
-        assert_eq!(select_bpms("BPM:199.9\nCOURSE:Oni\n#START\n0,\n#END"), [199; 3]);
-    }
-
-    #[test]
-    fn select_bpms_use_the_first_available_difficulty_not_file_order_or_all_courses() {
-        let chart = "BPM:120.9\nCOURSE:Oni\n#START\n#BPMCHANGE 400\n0,\n#END\n\
-                     COURSE:Easy\n#START\n#BPMCHANGE 90.7\n0,\n#BPMCHANGE 150.9\n#END";
-        assert_eq!(select_bpms(chart), [120, 90, 150]);
-    }
-
-    #[test]
-    fn select_bpms_include_every_branch_and_commands_without_following_notes() {
-        let chart = "BPM:120.9\nCOURSE:Oni\n#START\n#BPMCHANGE 999\n0,\n#END\n\
-                     COURSE:Normal\n#START\n#BRANCHSTART p,50,80\n\
-                     #N\n#BPMCHANGE 60.4\n0,\n\
-                     #E\n#BPMCHANGE 300.8\n0,\n\
-                     #M\n#BPMCHANGE 90.3\n0,\n\
-                     #BRANCHEND\n#BPMCHANGE 400.9\n#END";
-        assert_eq!(select_bpms(chart), [120, 60, 400]);
-    }
-
-    #[test]
-    fn course_id_parse_matches_kotlin_oracle() {
-        assert_eq!(
-            CourseId::parse("3"),
-            CourseId {
-                index: 3,
-                label: String::new()
-            }
-        );
-        assert_eq!(
-            CourseId::parse("5"),
-            CourseId {
-                index: 5,
-                label: "Dan".into()
-            }
-        );
-        assert_eq!(
-            CourseId::parse("99"),
-            CourseId {
-                index: 6,
-                label: "Tower".into()
-            }
-        );
-        assert_eq!(
-            CourseId::parse("Oni"),
-            CourseId {
-                index: 3,
-                label: String::new()
-            }
-        );
-        assert_eq!(
-            CourseId::parse("Edit"),
-            CourseId {
-                index: 4,
-                label: String::new()
-            }
-        );
-        // Unknown strings fall through to Oni like the Kotlin oracle.
-        assert_eq!(
-            CourseId::parse("whatever"),
-            CourseId {
-                index: 3,
-                label: String::new()
-            }
-        );
-        assert!(CourseId::parse("5").is_dan());
-        assert!(CourseId::parse("Tower").is_tower());
-    }
-
-    #[test]
-    fn side_parsing() {
-        assert_eq!(parse_side("ex"), Some(Side::Ex));
-        assert_eq!(parse_side("BOTH"), Some(Side::Both));
-        assert_eq!(parse_side("junk"), None);
-    }
-
-    #[test]
-    fn dan_exam_evaluation_red_and_gold() {
-        let exam = DanExam {
-            slot: 1,
-            kind: DanExamType::Score,
-            red_value: 700_000,
-            gold_value: 900_000,
-            less: false,
-        };
-        let mut c = DanCounters::default();
-        assert_eq!(evaluate_dan_exam(&exam, &c), DanExamStatus::Failure);
-        c.score = 700_000;
-        assert_eq!(evaluate_dan_exam(&exam, &c), DanExamStatus::Success);
-        c.score = 900_000;
-        assert_eq!(evaluate_dan_exam(&exam, &c), DanExamStatus::BetterSuccess);
-    }
-
-    #[test]
-    fn musical_position_falls_back_to_bpm_interpolation() {
-        let mut course = TjaCourse {
-            bpm: 120.0,
-            ..TjaCourse::default()
-        };
-        course.init_derived();
-        // Empty clock: time * bpm / 15000 like the Kotlin oracle.
-        assert_eq!(course.musical_position_at(15000.0, 0), 120.0);
-
-        course.scroll_points = vec![
-            TjaScrollPoint {
-                time_ms: 0.0,
-                scroll_position: 0.0,
-                bpm: 120.0,
-                branch: -1,
-            },
-            TjaScrollPoint {
-                time_ms: 1000.0,
-                scroll_position: 8.0,
-                bpm: 120.0,
-                branch: -1,
-            },
-        ];
-        course.init_derived();
-        assert_eq!(course.musical_position_at(500.0, 0), 4.0);
-        // Per-branch views include the common (branch < 0) samples, so branch 1
-        // interpolates the same clock like the Kotlin oracle.
-        assert_eq!(course.musical_position_at(500.0, 1), 4.0);
-    }
-
-    #[test]
-    fn note_kinds_carry_open_taiko_flags() {
-        assert!(NoteType::DonBig.big());
-        assert!(!NoteType::Don.big());
-        assert!(NoteType::Balloon.is_roll() && NoteType::Balloon.is_balloon());
-        assert!(NoteType::FuseRoll.is_balloon());
-        assert!(!NoteType::Mine.is_roll());
-        let n = TjaNote::at(100.0, NoteType::Mine);
-        assert!(!n.is_judgeable());
-        let n = TjaNote::at(100.0, NoteType::Don);
-        assert!(n.is_judgeable() && n.scroll == 1.0 && n.branch == -1);
-    }
-}
+mod dan_reach_tests;
+#[cfg(test)]
+mod tests;

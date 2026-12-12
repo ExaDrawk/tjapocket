@@ -6,6 +6,10 @@ mod allocations;
 fn rank_popup_commands_allocate_nothing_after_loading() {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro");
+    if !root.is_dir() {
+        eprintln!("skip: the jpn-nijiiro asset is not present");
+        return;
+    }
     let skin = tja_skin::GameSkin::load(&root).unwrap();
     let mut commands = 0;
     let mut checksum = 0.0;

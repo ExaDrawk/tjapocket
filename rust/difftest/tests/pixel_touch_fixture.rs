@@ -1,12 +1,12 @@
 use tja_core::model::NoteType;
 use tja_core::{parse_with, ParseOptions};
 
-const CHART: &str = include_str!("../../../docs/verification/pixel_touch_judgement.tja");
+const CHART: &str = include_str!("touch_judgement.tja");
 
 #[test]
-fn pixel_touch_fixture_places_sparse_don_ka_notes_at_the_verified_audio_times() {
-    let song = parse_with(CHART, ParseOptions::new("pixel_touch_judgement.tja"))
-        .expect("the Pixel touch fixture must remain a valid OpenTaiko TJA chart");
+fn touch_fixture_places_sparse_don_ka_notes_at_the_expected_audio_times() {
+    let song = parse_with(CHART, ParseOptions::new("touch_judgement.tja"))
+        .expect("the touch fixture must remain a valid OpenTaiko TJA chart");
     let course = song
         .courses
         .iter()

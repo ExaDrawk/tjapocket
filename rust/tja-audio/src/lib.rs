@@ -1,5 +1,5 @@
 //! tja-audio: decode → PCM ring buffer → realtime mixer, plus the audio
-//! master clock (PLAN #11/#12).
+//! master clock.
 //!
 //! The game clock is derived from frames actually handed to the audio device:
 //! `played frames ÷ sample rate = audio timeline`. The platform backend
@@ -13,7 +13,7 @@ pub mod ring;
 pub mod wav;
 
 pub use clock::AudioClock;
-pub use decode::decode_audio;
+pub use decode::{decode_audio, decode_owned_audio};
 pub use mixer::{Mixer, SeVoice};
 pub use ring::SpscRing;
 pub use wav::{decode_wav, DecodedAudio, WavError};

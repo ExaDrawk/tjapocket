@@ -2,17 +2,36 @@
 //! Rendering and audio only observe this struct; all judgement, branch, score,
 //! gauge and roll state lives here. `update(audio_time)` + `tap(timestamp)`
 //! drive everything; identical chart + identical input stream → identical
-//! result (PLAN #10).
+//! result.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    dan_exam_value, evaluate_dan_exam, BoomRule, DanCounters, DanExam, DanExamResult,
-    DanExamStatus, DanExamType, GaugeIncreaseMode, GaugeType, Judge, NoteType, PlayResultTja,
-    ScrollMode, Side, TjaCourse, TjaNote,
+    dan_exam_value, evaluate_dan_exam, update_dan_reach, BoomRule, DanCounters, DanExam,
+    DanExamLive, DanExamResult, DanExamStatus, DanReachStatus, GaugeIncreaseMode, GaugeType, Judge,
+    NoteType, PlayResultTja, ScrollMode, Side, TjaCourse, TjaNote,
 };
 
-/// Timing windows in milliseconds: perfect, good, bad.
+mod dan;
+mod judging;
+mod playback;
+mod results;
+mod rolls;
+
+/// One-shot Dan-i sounds (`Dan_Cert`'s Sound_Section / Sound_Section_First /
+/// Sound_Failed).  The engine only records what became due; the session plays
+/// them from the skin's `Sounds/Dan/` folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DanSound {
+    /// `Section.ogg`: the next song's curtain, at its `#NEXTSONG` boundary.
+    Section,
+    /// `Section_First.wav`: the first song's curtain at the chart start.
+    SectionFirst,
+    /// `Failed.ogg`: an exam's live reach status became Failure.
+    Failed,
+}
+
+/// Timing windows in real milliseconds: perfect, good, bad.
 pub fn judge_windows(score_mode: i32) -> (f64, f64, f64) {
     match score_mode {
         0 => (25.0, 75.0, 125.0),
@@ -21,20 +40,57 @@ pub fn judge_windows(score_mode: i32) -> (f64, f64, f64) {
     }
 }
 
+/// Chart milliseconds per real millisecond (OpenTaiko's SongPlaybackSpeed).
+/// The only place the practice rate becomes a time factor.
+fn chart_ms_per_real_ms(practice_rate: Option<f64>) -> f64 {
+    match practice_rate {
+        None => 1.0,
+        Some(rate) => {
+            assert!(
+                rate.is_finite() && rate > 0.0,
+                "practice_rate {rate} must be a positive finite rate"
+            );
+            rate
+        }
+    }
+}
+
+/// A real-time length in chart time: OpenTaiko's `CTja.GameDurationToTjaDuration`.
+/// The one conversion for every real-time length (session note offset included).
+pub fn real_ms_to_chart_ms(practice_rate: Option<f64>, real_ms: f64) -> f64 {
+    real_ms * chart_ms_per_real_ms(practice_rate)
+}
+
+/// Inverse of `real_ms_to_chart_ms` (OpenTaiko's `TjaDurationToGameDuration`).
+fn chart_ms_to_real_ms(practice_rate: Option<f64>, chart_ms: f64) -> f64 {
+    chart_ms / chart_ms_per_real_ms(practice_rate)
+}
+
+/// Judge windows as the engine compares them against chart time.
+fn windows_in_chart_ms(practice_rate: Option<f64>, real: (f64, f64, f64)) -> (f64, f64, f64) {
+    (
+        real_ms_to_chart_ms(practice_rate, real.0),
+        real_ms_to_chart_ms(practice_rate, real.1),
+        real_ms_to_chart_ms(practice_rate, real.2),
+    )
+}
+
 /// OpenTaiko's soul-gauge clear line for a course.
 pub fn clear_gauge_threshold(course_index: i32, course_level: i32) -> f64 {
-    if course_level >= 13 {
-        96.0
-    } else if course_level == 11 {
-        88.0
-    } else if course_level == 12 {
-        92.0
-    } else if course_index == 0 {
-        60.0
-    } else if course_index == 1 || course_index == 2 {
-        70.0
-    } else {
-        80.0
+    // OpenTaiko's `tGaugeGetValue` (HGaugeMethods.cs:67-78) with `DifficultyToNorma` and `LevelExtraToNorma`
+    // (HGaugeMethods.cs:51-63): the difficulty's norma (6.5 for a difficulty with no entry, as Tower and Dan), then the
+    // level's override, with the level capped at 13 (`Math.Min(13, level)`), so a level of 14 or more takes 96.
+    let difficulty = match course_index {
+        0 => 60.0,
+        1 | 2 => 70.0,
+        3 | 4 => 80.0,
+        _ => 6.5,
+    };
+    match course_level.min(13) {
+        11 => 88.0,
+        12 => 92.0,
+        13 => 96.0,
+        _ => difficulty,
     }
 }
 
@@ -94,14 +150,27 @@ pub struct GameSettings {
     pub windows_override: Option<(f64, f64, f64)>,
     /// False follows OpenTaiko's past non-BAD note priority; true uses distance.
     pub judge_nearest: bool,
-    /// Runtime playback rate (practice).
-    pub speed: f32,
+    /// Practice playback rate (`training_mode`). `None` is normal play: its chart
+    /// is already compressed to real time (`play_options::apply_course`). When set,
+    /// chart time runs at this multiple of real time, and every real-time length
+    /// (judge windows, big-note wait, autoplay spacing) is converted with it, as
+    /// OpenTaiko's `CTja.GameDurationToTjaDuration` does with SongPlaybackSpeed.
+    pub practice_rate: Option<f64>,
     /// OpenTaiko Config.ini `BigNotesJudge`; when enabled, judged big notes
     /// require opposite hands on the same drum side.
     pub judge_big_notes: bool,
     /// OpenTaiko Config.ini `BigNotesWaitTime`, clamped to 1..100 ms.
     /// `None` uses OpenTaiko's default 50 ms.
     pub big_note_wait_ms: Option<f64>,
+    /// OpenTaiko Config.ini `RollsPerSec`: autoplay regular-roll hits per
+    /// second. `None` uses `OPEN_TAIKO_DEFAULT_ROLLS_PER_SEC`; other values
+    /// must lie in `OPEN_TAIKO_ROLLS_PER_SEC_RANGE`: -1 is uncapped (see
+    /// `UNCAPPED_ROLLS_PER_SEC_ENGINE_RATE`), 0 makes no autoplay regular-roll hit.
+    pub rolls_per_sec: Option<i32>,
+    /// OpenTaiko Config.ini `BalloonHitsPerSec`: autoplay balloon hits per second.
+    /// `None` uses `OPEN_TAIKO_DEFAULT_BALLOON_HITS_PER_SEC`; the range is
+    /// `OPEN_TAIKO_BALLOON_HITS_PER_SEC_RANGE` (-1 uncapped, 0 no autoplay hit).
+    pub balloon_hits_per_sec: Option<i32>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -142,20 +211,217 @@ pub struct JudgeEvent {
     pub score_delta: i64,
 }
 
+/// One step of the 1P gameplay character, in the order CStagePlayScreenCommon raises it. The engine emits each where the
+/// play changes state; the skin applies them as CActImplCharacter does (tja-skin `CharaFlags`). Judgements come in the
+/// order of `judge_note`: a counted miss sets its flag before the gauge moves (cs:4120-4122), the gauge's transitions
+/// come next (cs:1801-1857), then the hit or the counted miss (cs:1914-1971, 4123-4126).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CharaCue {
+    /// The play starts. A hard or extreme gauge starts with its clear held (cs:4636-4645).
+    Start {
+        cleared: bool,
+    },
+    /// A counted miss sets the miss flag before its gauge effect (cs:4120-4122).
+    MissFlag,
+    /// The gauge after a judgement: the max and clear state, whether the judgement lowered it (`decrease`, cs:1803-1805),
+    /// and whether the gauge is hard or extreme (a lost clear then fails the stage, cs:1851-1856).
+    Gauge {
+        maxed: bool,
+        cleared: bool,
+        decrease: bool,
+        hard: bool,
+    },
+    /// A perfect or good hit: the combo after it, whether it resets the counted misses (not an ad-lib, cs:1919, 1971), and
+    /// whether the chip itself is in go-go time (a multiple of ten combo plays its action only outside it, cs:2089-2091).
+    Hit {
+        combo: i64,
+        resets_misses: bool,
+        chip_gogo: bool,
+    },
+    /// A counted miss after its gauge effect (cs:4123-4126).
+    CountMiss,
+    /// The stage failed for a reason other than the gauge: the tower's lives ran out (CFloorManagement, FailedStop).
+    StageFailed,
+    /// Go-go time starts (cs:3220-3222) or ends (cs:3231-3233).
+    GogoStart,
+    GogoEnd,
+    /// A kusudama's head is reached (cs:4043-4048): the kusudama is in progress.
+    KusudamaIn,
+    /// A balloon or kusudama is hit, and the hits so far (cs:1551-1570: kusudama `KusudamaRollCount`, balloon `nRollCount`).
+    RollHit {
+        kusudama: bool,
+        hits: i64,
+    },
+    /// A balloon or kusudama ends: broken (popped), or missed (cs:4133-4142, 4213-4220).
+    RollEnd {
+        kusudama: bool,
+        broken: bool,
+        hits: i64,
+    },
+}
+
+/// A [`CharaCue`] with the audio-clock time it was raised at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CharaCueEvent {
+    pub time_ms: f64,
+    pub cue: CharaCue,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ActiveRoll {
     pub note: TjaNote,
     pub hits: i64,
 }
 
-// OpenTaiko reference runs count autoplay roll hits at 70 ms samples.
-const OPEN_TAIKO_REFERENCE_ROLL_SAMPLE_MS: f64 = 70.0;
-// The body interval is [start, end); scheduled events still use the configured rate.
-const AUTOPLAY_ROLL_INTERVAL_MS: f64 = 1000.0 / 15.0;
-fn autoplay_regular_roll_budget(duration_ms: f64) -> i64 {
-    (duration_ms / OPEN_TAIKO_REFERENCE_ROLL_SAMPLE_MS)
-        .round()
-        .max(1.0) as i64
+/// OpenTaiko 0.7.0.7 `CConfigIni.nRollsPerSec` default
+/// (`OpenTaiko/src/Common/CConfigIni.cs:855`, `this.nRollsPerSec = 15`).
+/// The only place this value is defined on the Rust side.
+pub const OPEN_TAIKO_DEFAULT_ROLLS_PER_SEC: i32 = 15;
+/// The range OpenTaiko's option UI offers (`CConfigOptionBuilder.cs:260`):
+/// -1 = uncapped, 0 = no autoroll, 1..=1000 = hits per second.
+pub const OPEN_TAIKO_ROLLS_PER_SEC_RANGE: std::ops::RangeInclusive<i32> = -1..=1000;
+/// OpenTaiko's uncapped value (-1) is limited by wall-clock time: `WithinInputFrame`
+/// allows about 2 ms of hits per frame (CStagePlayScreenCommon.cs:1176-1193), so the
+/// hit count cannot be reproduced. Pocket uses this fixed rate instead, the top of
+/// the option range, which keeps the schedule deterministic.
+pub const UNCAPPED_ROLLS_PER_SEC_ENGINE_RATE: i32 = 1000;
+
+/// OpenTaiko 0.7.0.7 `CConfigIni.nBalloonHitsPerSec` default
+/// (`OpenTaiko/src/Common/CConfigIni.cs:856`, `this.nBalloonHitsPerSec = 30`).
+pub const OPEN_TAIKO_DEFAULT_BALLOON_HITS_PER_SEC: i32 = 30;
+/// Same option range as RollsPerSec (`CConfigOptionBuilder.cs:261`).
+pub const OPEN_TAIKO_BALLOON_HITS_PER_SEC_RANGE: std::ops::RangeInclusive<i32> = -1..=1000;
+
+/// Resolves a per-second autoplay setting; `None` keeps the OpenTaiko default.
+/// Out-of-range values fail here, at the source, rather than being clamped.
+fn resolve_per_sec(
+    value: Option<i32>,
+    default: i32,
+    range: &std::ops::RangeInclusive<i32>,
+    key: &str,
+) -> i32 {
+    let rate = value.unwrap_or(default);
+    assert!(range.contains(&rate), "{key} {rate} is outside {range:?}");
+    rate
+}
+
+pub fn resolve_rolls_per_sec(value: Option<i32>) -> i32 {
+    resolve_per_sec(
+        value,
+        OPEN_TAIKO_DEFAULT_ROLLS_PER_SEC,
+        &OPEN_TAIKO_ROLLS_PER_SEC_RANGE,
+        "RollsPerSec",
+    )
+}
+
+pub fn resolve_balloon_hits_per_sec(value: Option<i32>) -> i32 {
+    resolve_per_sec(
+        value,
+        OPEN_TAIKO_DEFAULT_BALLOON_HITS_PER_SEC,
+        &OPEN_TAIKO_BALLOON_HITS_PER_SEC_RANGE,
+        "BalloonHitsPerSec",
+    )
+}
+
+/// Sample spacing of AutorollBalloon's autoplay: `GameDurationToTjaDuration(1000 / rollSpeed)`
+/// (CStagePlayScreenCommon.cs:1392). Rate 0 makes no hit (`:1375-1377`). Uncapped (-1) takes
+/// the limit of that spacing, 0: balloons have no wall-clock limit (`WithinInputFrame()` at `:1412`
+/// without a forced skip, and `bTaikoAutoCanSkipHit` defaults to false), so the spacing is set
+/// only by the remaining-time term in `autoplay_balloon_schedule`. This is exact, not an approximation.
+fn autoplay_balloon_spacing_ms(hits_per_sec: i32) -> Option<f64> {
+    match hits_per_sec {
+        0 => None,
+        rate if rate < 0 => Some(0.0),
+        rate => Some(1000.0 / f64::from(rate)),
+    }
+}
+
+/// OpenTaiko AutorollBalloon's autoplay hit times for a balloon of `hits` hits from `start` to `end`.
+/// Each hit is `max(spacing, remaining / hits_left)` after the previous one (CStagePlayScreenCommon.cs:1392-1396).
+/// The term is computed at the time the hit fires, so the hit time T is the fixed point
+/// `T = last + max(spacing, (end - T) / R)`, R being the hits still to make. That solves to
+/// `T = max(last + spacing, (last * R + end) / (R + 1))`. The roll-end flush (at `end`, spacing only)
+/// adds nothing beyond the loop: a hit past `end` has `last + spacing > end`, so the flush cannot fire it.
+fn autoplay_balloon_schedule(start: f64, end: f64, hits: i64, spacing: f64) -> Vec<f64> {
+    let mut times = Vec::new();
+    if hits <= 0 {
+        return times;
+    }
+    times.push(start);
+    let mut last = start;
+    while (times.len() as i64) < hits {
+        let remaining = (hits - times.len() as i64) as f64;
+        let fired = (last + spacing).max((last * remaining + end) / (remaining + 1.0));
+        if fired > end {
+            break;
+        }
+        times.push(fired);
+        last = fired;
+    }
+    times
+}
+
+/// The rate per second the autoplay schedule uses. -1 maps to the engine rate.
+fn autoplay_roll_rate(rolls_per_sec: i32) -> i32 {
+    if rolls_per_sec < 0 {
+        UNCAPPED_ROLLS_PER_SEC_ENGINE_RATE
+    } else {
+        rolls_per_sec
+    }
+}
+
+/// AutorollRoll's sample spacing `1000 / RollsPerSec` ms, the first hit at the roll start.
+fn autoplay_roll_interval_ms(rate: i32) -> f64 {
+    1000.0 / f64::from(rate)
+}
+
+/// Autoplay hits for a regular roll of `duration_ms`: the samples at 0, step, 2*step, ...
+/// up to and including the roll end (the roll is flushed at its end time,
+/// CStagePlayScreenCommon.cs:3758-3762 and 3835-3839). Rate 0 makes no hit at all
+/// (CStagePlayScreenCommon.cs:1336-1338).
+fn autoplay_regular_roll_budget(duration_ms: f64, rate: i32) -> i64 {
+    if rate <= 0 {
+        return 0;
+    }
+    // Multiply before dividing: 1000 * 15 / 1000 is exactly 15, while 1000 / (1000 / 15)
+    // can land just below 15. Tails such as 1138.9ms give 18 at 15/s, not 17.
+    (duration_ms * f64::from(rate) / 1000.0).floor().max(0.0) as i64 + 1
+}
+
+/// Time of the autoplay hit for the sample at `nominal_ms`. OpenTaiko keeps every
+/// autoplay hit before the whole-millisecond roll end, `BitDecrement(end.nSoundTimems)`
+/// (CStagePlayScreenCommon.cs:1349-1351); `nSoundTimems` is `floor(dbSoundTimems)` (CChip.cs:88).
+fn autoplay_roll_hit_time(nominal_ms: f64, end_ms: f64) -> f64 {
+    nominal_ms.min(end_ms.floor().next_down())
+}
+
+/// OpenTaiko's `JudgeWindows.MsBalloonHeadWindow`: a balloon takes hits this many game
+/// ms before its head (CStagePlayScreenCommon.cs:1148-1149).
+const OPEN_TAIKO_BALLOON_HEAD_WINDOW_MS: f64 = 17.0;
+
+/// The balloon head window in chart ms. OpenTaiko casts it with `(int)` (`:1148`), so it truncates.
+fn balloon_head_window_chart_ms(practice_rate: Option<f64>) -> i64 {
+    real_ms_to_chart_ms(practice_rate, OPEN_TAIKO_BALLOON_HEAD_WINDOW_MS).trunc() as i64
+}
+
+/// First whole-ms chart time at which a manual tap can land on the roll or balloon.
+/// A balloon takes hits from its head minus the head window (`evaluateNodeJudge`,
+/// CStagePlayScreenCommon.cs:1147-1149); a roll takes hits from its head (`:1146`).
+fn manual_hit_start_ms(note: &TjaNote, practice_rate: Option<f64>) -> i64 {
+    let head = if note.kind.is_balloon() {
+        balloon_head_window_chart_ms(practice_rate)
+    } else {
+        0
+    };
+    note.time_ms.floor() as i64 - head
+}
+
+/// Whether a manual tap at `time_ms` lands on the roll. OpenTaiko compares whole
+/// milliseconds with the end exclusive: `(long)t >= nSoundTimems && (long)t < end.nSoundTimems`
+/// (CStagePlayScreenCommon.cs:1447). Taps before the start (less the balloon head window) are outside.
+fn roll_contains_manual_hit(note: &TjaNote, time_ms: f64, practice_rate: Option<f64>) -> bool {
+    let t = time_ms as i64;
+    t >= manual_hit_start_ms(note, practice_rate) && t < note.end_time_ms.floor() as i64
 }
 
 /// OpenTaiko's `CalculateGen4ShinUchiScoreParameters` / `GetAddScore...`.
@@ -167,32 +433,97 @@ pub struct ShinuchiScoreParameters {
     pub rank_ceiling: i64,
 }
 
+#[derive(Default)]
+struct ShinuchiNoteBudget {
+    notes: i128,
+    balloon_hits: i128,
+    roll_ms: i128,
+}
+
 impl ShinuchiScoreParameters {
     pub fn for_course(course: &TjaCourse) -> Self {
-        // OpenTaiko's master list includes common notes as well as master-only
-        // notes. TjaCourse stores those in separate vectors.
-        let master = if course.has_branch { course.branch_notes[2].as_slice() } else { &[] };
-        let mut note_count = 0i128;
-        let mut balloon_hits = 0i128;
-        let mut roll_ms = 0i128;
-        for note in course.notes.iter().chain(master) {
-            note_count += i128::from(note.is_judgeable());
-            // CountGen4ShinUchiScoreNotes uses the integer chip timestamps.
-            let duration = (note.end_time_ms as i64).saturating_sub(note.time_ms as i64).max(0) as i128;
-            if note.kind.is_balloon() {
-                balloon_hits += (166 * duration / 10_000).min(i128::from(note.balloon_hits.max(0)));
-            } else if note.kind.is_roll() {
-                roll_ms += duration;
+        let mut budget = ShinuchiNoteBudget::default();
+        for note in Self::score_notes(course) {
+            budget.add(note);
+        }
+        budget.parameters()
+    }
+
+    fn score_notes(course: &TjaCourse) -> impl Iterator<Item = &TjaNote> {
+        // The reference's master list includes common notes and master-only notes.
+        let master = if course.has_branch {
+            course.branch_notes[2].as_slice()
+        } else {
+            &[]
+        };
+        course.notes.iter().chain(master)
+    }
+
+    fn for_dan_songs(course: &TjaCourse) -> Vec<i64> {
+        if !course.course.is_dan() || course.dan_songs.is_empty() {
+            return Vec::new();
+        }
+        let mut budgets = Vec::with_capacity(course.dan_songs.len());
+        budgets.resize_with(course.dan_songs.len(), ShinuchiNoteBudget::default);
+        for note in Self::score_notes(course) {
+            if let Some(index) = dan_song_at(course, note.time_ms) {
+                budgets[index].add(note);
             }
         }
-        let ceil_div = |value: i128, divisor: i128| value.div_euclid(divisor) + i128::from(value.rem_euclid(divisor) != 0);
-        let per_note = if note_count == 0 { 1_000_000 } else {
-            // Exact 16.6 hits/s budget, rounded up to the next 10 points.
-            ceil_div(100_000_000 - balloon_hits * 10_000 - 166 * roll_ms, note_count * 1000) * 10
+        budgets
+            .iter()
+            .map(|budget| budget.parameters().score_per_note)
+            .collect()
+    }
+}
+
+fn dan_song_at(course: &TjaCourse, time_ms: f64) -> Option<usize> {
+    course
+        .dan_songs
+        .partition_point(|song| song.start_time_ms <= time_ms)
+        .checked_sub(1)
+}
+
+impl ShinuchiNoteBudget {
+    fn add(&mut self, note: &TjaNote) {
+        self.notes += i128::from(note.is_judgeable());
+        // CountGen4ShinUchiScoreNotes uses integer chip timestamps.
+        let duration = (note.end_time_ms as i64)
+            .saturating_sub(note.time_ms as i64)
+            .max(0) as i128;
+        if note.kind.is_balloon() {
+            self.balloon_hits +=
+                (166 * duration / 10_000).min(i128::from(note.balloon_hits.max(0)));
+        } else if note.kind.is_roll() {
+            self.roll_ms += duration;
+        }
+    }
+
+    fn parameters(&self) -> ShinuchiScoreParameters {
+        let Self {
+            notes: note_count,
+            balloon_hits,
+            roll_ms,
+        } = *self;
+        let ceil_div = |value: i128, divisor: i128| {
+            value.div_euclid(divisor) + i128::from(value.rem_euclid(divisor) != 0)
         };
-        let ceiling = (per_note * note_count + balloon_hits * 100 + ceil_div(166 * roll_ms,100_000) * 1000).max(1_000_000);
-        Self { score_per_note: per_note.clamp(i64::MIN as i128,i64::MAX as i128) as i64,
-            rank_ceiling: ceiling.min(i64::MAX as i128) as i64 }
+        let per_note = if note_count == 0 {
+            1_000_000
+        } else {
+            // Exact 16.6 hits/s budget, rounded up to the next 10 points.
+            ceil_div(
+                100_000_000 - balloon_hits * 10_000 - 166 * roll_ms,
+                note_count * 1000,
+            ) * 10
+        };
+        let ceiling =
+            (per_note * note_count + balloon_hits * 100 + ceil_div(166 * roll_ms, 100_000) * 1000)
+                .max(1_000_000);
+        ShinuchiScoreParameters {
+            score_per_note: per_note.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            rank_ceiling: ceiling.min(i64::MAX as i128) as i64,
+        }
     }
 }
 
@@ -200,6 +531,10 @@ struct DanLive {
     segment: i32,
     exam: DanExam,
     locked: Option<DanExamStatus>,
+    final_value: Option<f64>,
+    /// `Dan_C.ReachStatus` of the previous frame (Failure and Danger are
+    /// sticky inside `update_dan_reach`).
+    reach: DanReachStatus,
 }
 
 #[derive(Clone, Copy)]
@@ -238,7 +573,10 @@ const OPEN_TAIKO_MULTI_HIT_WAIT_MS: f64 = 50.0;
 pub struct GameEngine {
     course: TjaCourse,
     settings: GameSettings,
+    /// Judge windows in chart ms: `real_windows` converted by the practice rate.
     windows: (f64, f64, f64),
+    /// Judge windows in real ms, as configured (`judge_windows` or the override).
+    real_windows: (f64, f64, f64),
 
     branch_choices: Vec<i32>,
     built_for_choices: Vec<i32>,
@@ -259,6 +597,7 @@ pub struct GameEngine {
     now_ms: f64,
     score: i64,
     shinuchi_score_per_note: i64,
+    dan_shinuchi_scores: Vec<i64>,
     rank_ceiling: i64,
     combo: i64,
     max_combo: i64,
@@ -275,7 +614,13 @@ pub struct GameEngine {
 
     last_judge: Option<Judge>,
     last_judge_time: f64,
+    /// Signed ms from the judged note to the tap, input offset included (read by the TjaJudge log).
+    last_judge_offset_ms: f64,
     judge_events: Vec<JudgeEvent>,
+    /// The 1P character's cues since the last drain (see [`CharaCue`]).
+    chara_cues: Vec<CharaCueEvent>,
+    /// The kusudamas whose head has been reached (their `KusudamaIn` cue is raised once), by note id.
+    kusudama_heads: std::collections::HashSet<u32>,
     dan_result_events: Vec<JudgeEvent>,
 
     // Metrics used by the next branch condition.
@@ -305,27 +650,44 @@ pub struct GameEngine {
     tower_lives_max: i64,
     tower_lives: i64,
     tower_failed: bool,
+    /// CStagePlayScreenCommon.IsStageFailed: a hard/extreme run that ran out of gauge, or a tower that ran out of lives.
+    stage_failed: bool,
     tower_last_damage_ms: Option<f64>,
 
     dan_lives: Option<Vec<DanLive>>,
     dan_failure_segment: i32,
+    /// One-shot `Sounds/Dan/` events that became due since the last drain.
+    dan_sounds: Vec<DanSound>,
+    /// Medley boundaries (`#NEXTSONG`) already crossed.
+    dan_sections_fired: usize,
+    dan_first_section_fired: bool,
+    /// How long the notes are still judged after a dan failure cut: the skin's
+    /// end sequence (hold + fade), during which OpenTaiko keeps judging.
+    dan_failed_hold_ms: f64,
+    dan_failed_judging_until: f64,
 }
 
 impl GameEngine {
     pub fn new(course: TjaCourse, settings: GameSettings) -> GameEngine {
-        let windows = settings
+        let real_windows = settings
             .windows_override
             .unwrap_or_else(|| judge_windows(course.score_mode));
+        let windows = windows_in_chart_ms(settings.practice_rate, real_windows);
+        // a hard or extreme gauge starts with its clear held (cs:4636-4645)
+        let start_cleared = course.gauge_type != GaugeType::Normal;
         let score_parameters = ShinuchiScoreParameters::for_course(&course);
-        let shinuchi_score_per_note = if settings.shinuchi_mode || settings.scoring.is_some_and(|rules| !rules.combo_bonus) {
-            score_parameters.score_per_note
-        } else {
-            0
-        };
+        let dan_shinuchi_scores = ShinuchiScoreParameters::for_dan_songs(&course);
+        let shinuchi_score_per_note =
+            if settings.shinuchi_mode || settings.scoring.is_some_and(|rules| !rules.combo_bonus) {
+                score_parameters.score_per_note
+            } else {
+                0
+            };
         GameEngine {
             course,
             settings,
             windows,
+            real_windows,
             branch_choices: Vec::new(),
             built_for_choices: Vec::new(),
             active_notes: Vec::new(),
@@ -344,6 +706,7 @@ impl GameEngine {
             now_ms: 0.0,
             score: 0,
             shinuchi_score_per_note,
+            dan_shinuchi_scores,
             rank_ceiling: score_parameters.rank_ceiling,
             combo: 0,
             max_combo: 0,
@@ -359,7 +722,15 @@ impl GameEngine {
             training_branch: None,
             last_judge: None,
             last_judge_time: -1e9,
+            last_judge_offset_ms: 0.0,
             judge_events: Vec::new(),
+            chara_cues: vec![CharaCueEvent {
+                time_ms: 0.0,
+                cue: CharaCue::Start {
+                    cleared: start_cleared,
+                },
+            }],
+            kusudama_heads: std::collections::HashSet::new(),
             dan_result_events: Vec::new(),
             bm_great: 0,
             bm_good: 0,
@@ -385,9 +756,15 @@ impl GameEngine {
             tower_lives_max: 0,
             tower_lives: 0,
             tower_failed: false,
+            stage_failed: false,
             tower_last_damage_ms: None,
             dan_lives: None,
             dan_failure_segment: -1,
+            dan_sounds: Vec::new(),
+            dan_sections_fired: 0,
+            dan_first_section_fired: false,
+            dan_failed_hold_ms: 0.0,
+            dan_failed_judging_until: 0.0,
         }
     }
 
@@ -400,6 +777,68 @@ impl GameEngine {
         self.course = course;
         self.built_for_choices.push(i32::MIN);
         self.rebuild_active();
+    }
+
+    /// Changes the autoplay roll rate (OpenTaiko `RollsPerSec`) for rolls that
+    /// have not finished. Hits already registered stay counted; the new rate
+    /// applies from the next scheduled hit. `None` restores the default.
+    pub fn set_rolls_per_sec(&mut self, rolls_per_sec: Option<i32>) {
+        resolve_rolls_per_sec(rolls_per_sec);
+        self.settings.rolls_per_sec = rolls_per_sec;
+    }
+
+    /// Changes the autoplay balloon hit rate (OpenTaiko `BalloonHitsPerSec`). Balloons
+    /// already in progress keep their hits; the schedule is recomputed from the
+    /// balloon's start, so the new rate applies to the hits not yet made.
+    pub fn set_balloon_hits_per_sec(&mut self, balloon_hits_per_sec: Option<i32>) {
+        resolve_balloon_hits_per_sec(balloon_hits_per_sec);
+        self.settings.balloon_hits_per_sec = balloon_hits_per_sec;
+    }
+
+    /// Re-apply the judgement-related settings while preserving everything
+    /// else (score/gauge progress, branch choice, timing windows the caller
+    /// did not touch). Used when settings change mid-performance.
+    pub fn apply_runtime_settings(
+        &mut self,
+        windows_override: Option<(f64, f64, f64)>,
+        scoring: Option<ScoringRules>,
+        auto_play: Option<bool>,
+        judge_nearest: Option<bool>,
+        judge_big_notes: Option<bool>,
+    ) {
+        self.real_windows =
+            windows_override.unwrap_or_else(|| judge_windows(self.course.score_mode));
+        self.windows = windows_in_chart_ms(self.settings.practice_rate, self.real_windows);
+        if let Some(rules) = scoring {
+            self.settings.scoring = Some(rules);
+        }
+        if let Some(value) = auto_play {
+            self.settings.auto_play = value;
+        }
+        if let Some(value) = judge_nearest {
+            self.settings.judge_nearest = value;
+        }
+        if let Some(value) = judge_big_notes {
+            self.settings.judge_big_notes = value;
+        }
+        let score_parameters = ShinuchiScoreParameters::for_course(&self.course);
+        self.shinuchi_score_per_note = if self.settings.shinuchi_mode
+            || self
+                .settings
+                .scoring
+                .is_some_and(|rules| !rules.combo_bonus)
+        {
+            score_parameters.score_per_note
+        } else {
+            0
+        };
+    }
+
+    /// The practice rate changed mid-session. The judge windows follow it at once;
+    /// the rest of the judgement state is kept.
+    pub fn set_practice_rate(&mut self, practice_rate: Option<f64>) {
+        self.settings.practice_rate = practice_rate;
+        self.windows = windows_in_chart_ms(practice_rate, self.real_windows);
     }
 
     pub fn windows(&self) -> (f64, f64, f64) {
@@ -430,11 +869,69 @@ impl GameEngine {
         self.finished
     }
 
+    /// A deterministic tap schedule for the current branch, used by the
+    /// on-device input verifier. Unlike autoplay this is only a suggestion:
+    /// the caller sends ordinary input events at these song times.
+    pub fn input_schedule(&self) -> Vec<(f64, u8)> {
+        let mut out = Vec::new();
+        for (index, note) in self.active_notes.iter().enumerate() {
+            if self.note_state.get(index) != Some(&NoteState::Pending) {
+                continue;
+            }
+            if note.kind == NoteType::Mine || note.kind == NoteType::Adlib {
+                continue;
+            }
+            if !note.kind.is_roll() && !note.is_judgeable() {
+                continue;
+            }
+            let don = !matches!(
+                note.kind,
+                NoteType::Kat
+                    | NoteType::KatBig
+                    | NoteType::KatHand
+                    | NoteType::RollKat
+                    | NoteType::RollClap
+            );
+            let code = if don { 0u8 } else { 2u8 };
+            if note.kind == NoteType::Kadon {
+                out.push((note.time_ms, 0));
+                out.push((note.time_ms, 2));
+            } else if note.kind.is_roll() {
+                let end = note.end_time_ms.max(note.time_ms);
+                if note.kind.is_balloon() && note.balloon_hits > 0 {
+                    let hits = note.balloon_hits as usize;
+                    for hit in 0..hits {
+                        let fraction = if hits <= 1 {
+                            0.0
+                        } else {
+                            hit as f64 / (hits - 1) as f64
+                        };
+                        let t = note.time_ms + 2.0 + (end - note.time_ms - 4.0).max(0.0) * fraction;
+                        out.push((t, 0));
+                    }
+                } else {
+                    let mut t = note.time_ms + 2.0;
+                    let limit = (end - 0.5).max(note.time_ms);
+                    while t <= limit {
+                        out.push((t, 0));
+                        t += 25.0;
+                    }
+                }
+            } else {
+                out.push((note.time_ms, code));
+            }
+        }
+        out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        out
+    }
+
     pub fn gogo(&self) -> bool {
         self.gogo
     }
 
-    pub fn rank_ceiling(&self) -> i64 { self.rank_ceiling }
+    pub fn rank_ceiling(&self) -> i64 {
+        self.rank_ceiling
+    }
 
     /// Latest start on the selected branch, retained after GOGO ends so its
     /// entry animation survives a short range or a skipped display frame.
@@ -462,11 +959,31 @@ impl GameEngine {
         self.last_judge_time
     }
 
+    /// Signed ms between the last judged note and the tap, input offset included.
+    pub fn last_judge_offset_ms(&self) -> f64 {
+        self.last_judge_offset_ms
+    }
+
+    /// The justice mode (0 normal, 1 Just, 2 Safe) that maps the offset to a judgement.
+    pub fn justice(&self) -> u8 {
+        self.settings.justice
+    }
+
     /// Move all judgements emitted since the previous drain into a caller
     /// owned buffer without allocating on the normal frame path.
     pub fn drain_judge_events(&mut self, out: &mut Vec<JudgeEvent>) {
         out.clear();
         out.append(&mut self.judge_events);
+    }
+
+    /// Move the 1P character's cues raised since the previous drain into a caller-owned buffer, in order.
+    pub fn drain_chara_cues(&mut self, out: &mut Vec<CharaCueEvent>) {
+        out.clear();
+        out.append(&mut self.chara_cues);
+    }
+
+    fn push_chara_cue(&mut self, time_ms: f64, cue: CharaCue) {
+        self.chara_cues.push(CharaCueEvent { time_ms, cue });
     }
 
     fn push_judge_event(&mut self, event: JudgeEvent) {
@@ -491,12 +1008,30 @@ impl GameEngine {
     pub fn tower_failed(&self) -> bool {
         self.tower_failed
     }
+
+    /// `IsStageFailed(player)` (CStagePlayScreenCommon.cs:2756) for the one player.
+    pub fn stage_failed(&self) -> bool {
+        self.stage_failed
+    }
+
+    /// OpenTaiko's SongPlaybackSpeed (CTja.cs:4779): chart time per real time, the practice rate or 1.
+    pub fn chart_speed(&self) -> f64 {
+        chart_ms_per_real_ms(self.settings.practice_rate)
+    }
     pub fn tower_last_damage_ms(&self) -> Option<f64> {
         self.tower_last_damage_ms
     }
 
     pub fn dan_failure_segment(&self) -> i32 {
         self.dan_failure_segment
+    }
+
+    /// The length of the dan end sequence (the skin's ending hold + fade). A dan
+    /// failure cut finishes the engine so the ending starts, but OpenTaiko's play
+    /// screen keeps judging notes while its end animation and fade-out run, so the
+    /// engine keeps judging for this long after the cut.
+    pub fn set_dan_failed_hold_ms(&mut self, ms: f64) {
+        self.dan_failed_hold_ms = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
     }
 
     pub fn counters(&self) -> (i64, i64, i64, i64, i64) {
@@ -524,20 +1059,27 @@ impl GameEngine {
     /// LEVELHOLD events must not affect judgement during a large clock jump.
     pub fn is_branch_event_visible(&self, branch: i32, segment_index: i32) -> bool {
         if branch < 0 || segment_index < 0 {
-            return self.is_branch_event_active(branch,segment_index);
+            return self.is_branch_event_active(branch, segment_index);
         }
-        self.branch_choices.get(segment_index as usize).copied()
-            .unwrap_or(self.current_branch)==branch
+        self.branch_choices
+            .get(segment_index as usize)
+            .copied()
+            .unwrap_or(self.current_branch)
+            == branch
     }
 
     /// Latest target change for the source lane/text animation. No render
     /// callback advances this state; its age is sampled on the audio clock.
     pub fn branch_transition(&self) -> Option<(i32, i32, f64)> {
-        if self.course.branch_points.is_empty() { return None; }
+        if self.course.branch_points.is_empty() {
+            return None;
+        }
         let mut previous = 0;
         let mut transition = (0, 0, f64::NEG_INFINITY);
         for (point, &choice) in self.course.branch_points.iter().zip(&self.branch_choices) {
-            if choice != previous { transition = (previous, choice, point.judge_time_ms); }
+            if choice != previous {
+                transition = (previous, choice, point.judge_time_ms);
+            }
             previous = choice;
         }
         Some(transition)
@@ -546,11 +1088,13 @@ impl GameEngine {
     /// Tempo follows explicit commands on the selected chart path. Do not
     /// infer it from note samples: a command can precede a delay/empty measure.
     pub fn bpm_at(&self, time_ms: f64) -> f64 {
-        let events=&self.course.tempo_changes;
-        let after=events.partition_point(|event|event.time_ms<=time_ms);
-        events[..after].iter().rev()
-            .find(|event|self.is_branch_event_active(event.branch,event.segment_index))
-            .map_or(self.course.bpm,|event|event.bpm)
+        let events = &self.course.tempo_changes;
+        let after = events.partition_point(|event| event.time_ms <= time_ms);
+        events[..after]
+            .iter()
+            .rev()
+            .find(|event| self.is_branch_event_active(event.branch, event.segment_index))
+            .map_or(self.course.bpm, |event| event.bpm)
     }
 
     /// CActImplLaneTaiko JPOS motion in the reference 1280x720 units.
@@ -597,11 +1141,13 @@ impl GameEngine {
     }
 
     fn multi_hit_wait_ms(&self) -> f64 {
-        self.settings
+        let real_ms = self
+            .settings
             .big_note_wait_ms
             .filter(|value| value.is_finite())
             .map(|value| value.clamp(1.0, 100.0))
-            .unwrap_or(OPEN_TAIKO_MULTI_HIT_WAIT_MS)
+            .unwrap_or(OPEN_TAIKO_MULTI_HIT_WAIT_MS);
+        real_ms_to_chart_ms(self.settings.practice_rate, real_ms)
     }
 
     /// The OpenTaiko roll/balloon HUD currently owning the input window.
@@ -609,8 +1155,7 @@ impl GameEngine {
         for (i, note) in self.active_notes.iter().enumerate() {
             if note.kind.is_roll()
                 && self.note_state.get(i).copied() == Some(NoteState::Pending)
-                && time_ms >= note.time_ms
-                && time_ms < note.end_time_ms
+                && roll_contains_manual_hit(note, time_ms, self.settings.practice_rate)
             {
                 return Some(ActiveRoll {
                     note: note.clone(),
@@ -690,10 +1235,11 @@ impl GameEngine {
         self.active_notes = merged;
         self.active_end_prefix.clear();
         let mut end = f64::NEG_INFINITY;
-        self.active_end_prefix.extend(self.active_notes.iter().map(|note| {
-            end = end.max(note.time_ms).max(note.end_time_ms);
-            end
-        }));
+        self.active_end_prefix
+            .extend(self.active_notes.iter().map(|note| {
+                end = end.max(note.time_ms).max(note.end_time_ms);
+                end
+            }));
         self.note_state = self
             .active_notes
             .iter()
@@ -737,1604 +1283,70 @@ impl GameEngine {
     }
 
     pub fn training_live_options(&mut self, auto_play: bool, branch: Option<i32>) {
-        if self.settings.auto_play!=auto_play {
-            self.autoplay_started_ms=self.now_ms;
+        if self.settings.auto_play != auto_play {
+            self.autoplay_started_ms = self.now_ms;
             self.autoplay_roll_anchors.clear();
         }
-        self.settings.auto_play=auto_play;
-        let Some(branch)=branch.filter(|b|(0..=2).contains(b)) else { return; };
-        self.training_branch=Some(branch); self.current_branch=branch;
-        self.branch_choices.iter_mut().for_each(|choice|*choice=branch);
+        self.settings.auto_play = auto_play;
+        let Some(branch) = branch.filter(|b| (0..=2).contains(b)) else {
+            return;
+        };
+        self.training_branch = Some(branch);
+        self.current_branch = branch;
+        self.branch_choices
+            .iter_mut()
+            .for_each(|choice| *choice = branch);
         self.rebuild_active();
-        for (i,note) in self.active_notes.iter().enumerate() {
-            if note.time_ms<self.now_ms && !(note.kind.is_roll() && note.end_time_ms>self.now_ms) {
-                self.note_state[i]=NoteState::Done;
-                self.state_by_key.insert(Self::key_of(note),NoteState::Done);
+        for (i, note) in self.active_notes.iter().enumerate() {
+            if note.time_ms < self.now_ms
+                && !(note.kind.is_roll() && note.end_time_ms > self.now_ms)
+            {
+                self.note_state[i] = NoteState::Done;
+                self.state_by_key
+                    .insert(Self::key_of(note), NoteState::Done);
             }
         }
-        self.pending_from=self.note_state.iter().position(|s|*s==NoteState::Pending).unwrap_or(self.active_notes.len());
+        self.pending_from = self
+            .note_state
+            .iter()
+            .position(|s| *s == NoteState::Pending)
+            .unwrap_or(self.active_notes.len());
     }
 
     /// Restore a practice position without judging notes before that position.
     pub fn training_seek(&mut self, time: f64, auto_play: bool, branch: i32) {
         self.start();
         self.settings.auto_play = auto_play;
-        self.autoplay_started_ms=time;
-        self.current_branch = branch.clamp(0,2);
+        self.autoplay_started_ms = time;
+        self.current_branch = branch.clamp(0, 2);
         self.training_branch = Some(self.current_branch);
-        self.branch_choices = self.course.branch_points.iter().take_while(|p| p.time_ms <= time)
-            .map(|_| self.current_branch).collect();
-        self.rebuild_active();
-        for (i,note) in self.active_notes.iter().enumerate() {
-            if note.time_ms < time && !(note.kind.is_roll() && note.end_time_ms>time) {
-                self.note_state[i] = NoteState::Done;
-                self.state_by_key.insert(Self::key_of(note), NoteState::Done);
-            }
-        }
-        self.pending_from = self.note_state.iter().position(|s| *s == NoteState::Pending).unwrap_or(self.active_notes.len());
-        self.applied_section_events = self.course.section_events.iter().map(|e| e.time_ms < time).collect();
-        self.now_ms = time;
-    }
-
-    pub fn start(&mut self) {
-        self.branch_choices.clear();
-        self.built_for_choices = vec![i32::MIN];
-        self.active_notes.clear();
-        self.note_state.clear();
-        self.state_by_key.clear();
-        self.pending_multi_hits.clear();
-        self.roll_hits.clear();
-        self.manual_roll_last_hit.clear();
-        self.autoplay_roll_anchors.clear();
-        self.autoplay_started_ms=f64::NEG_INFINITY;
-        self.roll_effects.clear();
-        self.popped_rolls.clear();
-        self.active_roll_key = None;
-        self.current_branch = 0;
-        self.rebuild_active();
-
-        self.now_ms = 0.0;
-        self.score = 0;
-        self.combo = 0;
-        self.max_combo = 0;
-        self.count_perfect = 0;
-        self.count_good = 0;
-        self.count_bad = 0;
-        self.count_roll_hits = 0;
-        self.count_adlib = 0;
-        self.count_mine = 0;
-        self.count_mine_avoid = 0;
-        self.gauge = if self.course.gauge_type == GaugeType::Normal {
-            0.0
-        } else {
-            100.0
-        };
-        self.current_branch = 0;
-        self.finished = false;
-        self.gogo = false;
-        self.gogo_start_ms = None;
-        self.balloon_pop_count = 0;
-        self.reset_branch_metrics();
-        self.section_idx = 0;
-        self.applied_section_events = vec![false; self.course.section_events.len()];
-        self.level_hold_idx = 0;
-        self.level_hold = false;
-        self.last_judge = None;
-        self.last_judge_time = -1e9;
-        self.judge_events.clear();
-        self.dan_result_events.clear();
-        self.dan_lives = None;
-        self.dan_failure_segment = -1;
-        if self.course.course.is_tower() {
-            self.init_tower_lives();
-        }
-    }
-
-    /// One unrounded great increment for the currently selected OpenTaiko branch.
-    fn raw_gauge_unit(&self, branch: i32) -> f64 {
-        let effective_branch = if (0..=2).contains(&branch) {
-            branch
-        } else {
-            self.current_branch
-        };
-        let branch_count = usize::try_from(effective_branch)
-            .ok()
-            .and_then(|b| self.course.branch_notes.get(b))
-            .map(|notes| notes.iter().filter(|n| n.is_judgeable()).count())
-            .unwrap_or(0);
-        let note_count = (self.course.total_notes() + branch_count).max(1);
-        let gauge_rate: f64 = match self.course.level {
-            0..=7 => 70.7,
-            8 => 70.0,
-            9 | 10 => 75.0,
-            11 => 78.5,
-            12 => 80.5,
-            _ => 82.0,
-        };
-        10000.0 / (note_count as f64 * gauge_rate)
-    }
-
-    /// One rounded great increment for the currently selected OpenTaiko branch.
-    fn gauge_unit(&self, branch: i32) -> f64 {
-        round_gauge_delta(self.raw_gauge_unit(branch), self.course.gauge_increase_mode)
-    }
-
-    fn mine_damage(&self, branch: i32) -> f64 {
-        match self.course.boom_rule {
-            BoomRule::Scale => -self.course.boom_rule_value.abs(),
-            BoomRule::Ratio => -(self.course.boom_rule_value * self.gauge_unit(branch)).abs(),
-            BoomRule::Fatal => 0.0,
-        }
-    }
-
-    fn change_gauge(&mut self, delta: f64) {
-        self.gauge = ((self.gauge + delta) * 100000.0).round_ties_even() / 100000.0;
-        self.gauge = self.gauge.clamp(0.0, 100.0);
-        // OpenTaiko stops a Hard/Extreme run as soon as the soul gauge reaches
-        // zero; a normal gauge may remain empty until the chart ends.
-        if self.course.gauge_type != GaugeType::Normal && self.gauge <= 0.0 {
-            self.finished = true;
-        }
-    }
-
-    /// Advance chart state to an absolute song time. Calls may skip frames safely.
-    pub fn update(&mut self, t: f64) {
-        if t.is_nan() {
-            return;
-        }
-        self.now_ms = t;
-        self.rebuild_active();
-        self.process_level_holds_through(t);
-        if self.finished {
-            (self.gogo, self.gogo_start_ms) = self.gogo_state_at(t);
-            return;
-        }
-
-        // A large frame jump must still process notes before each branch decision.
-        for i in 0..self.course.branch_points.len() {
-            if i < self.branch_choices.len() {
-                continue;
-            }
-            let point_time = self.course.branch_points[i].judge_time_ms;
-            if t < point_time {
-                break;
-            }
-            self.process_sections_through(point_time);
-            self.process_until(point_time);
-            let choice = if self.level_hold {
-                self.current_branch
-            } else {
-                self.evaluate_branch(&self.course.branch_points[i])
-            };
-            self.branch_choices.push(choice);
-            self.current_branch = choice;
-            if self.course.branch_points[i]
-                .level_hold_branches
-                .contains(&choice)
-            {
-                self.level_hold = true;
-            }
-            self.rebuild_active();
-        }
-
-        self.process_sections_through(t);
-        self.process_until(t);
-        (self.gogo, self.gogo_start_ms) = self.gogo_state_at(t);
-
-        let seg_end = self
+        self.branch_choices = self
             .course
-            .segment_end_times
+            .branch_points
             .iter()
-            .copied()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let last_chart_time = (self.course.chart_end_time_ms)
-            .max(if seg_end.is_finite() { seg_end } else { 0.0 })
-            .max(self.active_chart_end_ms);
-        if t >= last_chart_time + 1500.0 {
-            self.finished = true;
-        }
-    }
-
-    fn process_sections_through(&mut self, t: f64) {
-        if !self.course.section_events.is_empty() {
-            // Branch-local SECTION events share one timeline, but only become
-            // active after that segment's branch choice is known. Do not
-            // consume inactive events permanently while resolving a branch.
-            for index in 0..self.course.section_events.len() {
-                if self.applied_section_events.get(index).copied() == Some(true) {
-                    continue;
-                }
-                let event = self.course.section_events[index].clone();
-                if event.time_ms > t {
-                    continue;
-                }
-                if self.is_branch_event_active(event.branch, event.segment_index) {
-                    self.reset_branch_metrics();
-                    if let Some(flag) = self.applied_section_events.get_mut(index) {
-                        *flag = true;
-                    }
-                }
-            }
-            self.section_idx = self
-                .course
-                .section_events
-                .iter()
-                .rposition(|e| e.time_ms <= t)
-                .map_or(0, |p| p + 1);
-            return;
-        }
-        while self.section_idx < self.course.section_times.len()
-            && self.course.section_times[self.section_idx] <= t
-        {
-            self.reset_branch_metrics();
-            self.section_idx += 1;
-        }
-    }
-
-    /// Presentation may use the audio playhead while judgement waits for input delivery.
-    pub fn gogo_state_at(&self, t: f64) -> (bool, Option<f64>) {
-        let mut active = false;
-        let mut start: Option<f64> = None;
-        for range in &self.course.gogo_ranges {
-            if range.start <= t && self.is_branch_event_active(range.branch, range.segment_index) {
-                active |= t < range.end;
-                start = Some(start.map_or(range.start, |previous| previous.max(range.start)));
+            .take_while(|p| p.time_ms <= time)
+            .map(|_| self.current_branch)
+            .collect();
+        self.rebuild_active();
+        for (i, note) in self.active_notes.iter().enumerate() {
+            if note.time_ms < time && !(note.kind.is_roll() && note.end_time_ms > time) {
+                self.note_state[i] = NoteState::Done;
+                self.state_by_key
+                    .insert(Self::key_of(note), NoteState::Done);
             }
         }
-        (active, start)
-    }
-
-    fn process_level_holds_through(&mut self, t: f64) {
-        while self.level_hold_idx < self.course.level_hold_times.len()
-            && self.course.level_hold_times[self.level_hold_idx] <= t
-        {
-            self.level_hold = true;
-            self.level_hold_idx += 1;
-        }
-    }
-
-    /// Process autoplay, expired notes and roll state without evaluating branches.
-    fn process_until(&mut self, t: f64) {
-        self.now_ms = t;
-        // rebuild_active sorts by song time. Future notes cannot be hit by
-        // autoplay or expire yet; do not clone/scan the entire remaining chart
-        // on every audio burst (240 frames / 5 ms on Android device).
-        let due_end = self.active_notes.partition_point(|note| note.time_ms <= t);
-        let judged_time = t + self.settings.input_offset_ms;
-        if judged_time.is_finite() {
-            let wait_ms = self.multi_hit_wait_ms();
-            self.pending_multi_hits
-                .retain(|_, pending| judged_time - pending.first_judge_time_ms < wait_ms);
-        }
-        if self.settings.auto_play {
-            for i in self.pending_from..due_end {
-                if self.note_state[i] != NoteState::Pending {
-                    continue;
-                }
-                let n = self.active_notes[i].clone();
-                if n.is_judgeable() && n.time_ms <= t {
-                    self.judge_note(i, Judge::Perfect, n.time_ms, true, false);
-                } else if n.kind.is_roll() {
-                    self.autoplay_roll(i, t);
-                } else if n.kind == NoteType::Adlib && n.time_ms <= t {
-                    self.register_adlib(i, n.time_ms);
-                } else if n.kind == NoteType::Mine && n.time_ms <= t {
-                    self.register_mine_avoid(i);
-                }
-            }
-        }
-
-        let bad_window = self.windows.2;
-        for i in self.pending_from..due_end {
-            if self.finished {
-                break; // a tower abort or hard-gauge death stops the run mid-frame
-            }
-            if self.note_state[i] != NoteState::Pending {
-                continue;
-            }
-            let n = self.active_notes[i].clone();
-            if self.pending_multi_hits.contains_key(&Self::key_of(&n)) {
-                continue;
-            }
-            if n.is_judgeable() && t > n.time_ms + bad_window {
-                self.judge_note(i, Judge::Bad, t, false, true);
-            } else if n.kind == NoteType::Adlib && t > n.time_ms + bad_window {
-                self.mark_done(i);
-            } else if n.kind == NoteType::Mine && t > n.time_ms + bad_window {
-                self.register_mine_avoid(i);
-            } else if n.kind.is_roll() && !self.settings.auto_play && t > n.end_time_ms {
-                self.finish_roll(i);
-            }
-        }
-        self.advance_pending();
-    }
-
-    fn autoplay_roll(&mut self, idx: usize, t: f64) {
-        let n = self.active_notes[idx].clone();
-        if t < n.time_ms {
-            return;
-        }
-        let key = Self::key_of(&n);
-        let previous = self.roll_hits.get(&key).copied().unwrap_or(0);
-        let (start,baseline)=*self.autoplay_roll_anchors.entry(key)
-            .or_insert((n.time_ms.max(self.autoplay_started_ms),previous));
-        if t<start {return;}
-        let duration = (n.end_time_ms - start).max(1.0);
-        if n.kind.is_balloon() && n.balloon_hits <= 0 {
-            if t >= n.end_time_ms {
-                self.finish_roll(idx);
-            }
-            return;
-        }
-        let target = if n.kind.is_balloon() {
-            (n.balloon_hits as i64).max(1)
-        } else {
-            baseline+autoplay_regular_roll_budget(duration)
-        };
-        if previous >= target {
-            if n.kind.is_balloon() {
-                self.pop_roll(idx);
-            } else if t >= n.end_time_ms {
-                self.finish_roll(idx);
-            }
-            return;
-        }
-
-        let step = if n.kind.is_balloon() {
-            duration / (target-baseline).max(1) as f64
-        } else {
-            AUTOPLAY_ROLL_INTERVAL_MS
-        };
-        let until = t.min(n.end_time_ms - 0.000001);
-        let desired = baseline+(((until - start) / step).floor() as i64 + 1).clamp(0, target-baseline);
-        let mut hits = previous;
-        while hits < desired {
-            let event_time = start + (hits-baseline) as f64 * step;
-            if !self.register_roll_hit(idx, event_time, true) {
-                break;
-            }
-            hits += 1;
-        }
-
-        if n.kind.is_balloon() && hits >= target {
-            self.pop_roll(idx);
-        } else if t >= n.end_time_ms {
-            self.finish_roll(idx);
-        }
-    }
-
-    fn register_roll_hit(&mut self, idx: usize, event_time: f64, don: bool) -> bool {
-        if idx >= self.active_notes.len() || self.note_state[idx] != NoteState::Pending {
-            return false;
-        }
-        let n = self.active_notes[idx].clone();
-        let key = Self::key_of(&n);
-        *self.roll_hits.entry(key).or_insert(0) += 1;
-        self.count_roll_hits += 1;
-        self.bm_roll += 1;
-        let is_big_for_branch = n.kind.big() || n.kind == NoteType::Kusudama;
-        if is_big_for_branch {
-            self.bm_big_roll += 1;
-        }
-        if n.kind.is_balloon() {
-            self.bm_balloon += 1;
-            if is_big_for_branch {
-                self.bm_big_balloon += 1;
-            }
-        }
-        let level = (self.roll_effect_level(key, event_time) + 10).min(100);
-        self.roll_effects.insert(key, (level, event_time));
-        self.manual_roll_last_hit.insert(key, event_time);
-        let hits = self.roll_hits[&key];
-        let points = if self.settings.scoring.is_some_and(|rules| !rules.legacy_roll) ||
-            (self.settings.scoring.is_none() && self.settings.shinuchi_mode) {
-            100
-        } else if n.kind.is_balloon() {
-            if hits >= n.balloon_hits as i64 {
-                0
-            } else {
-                300
-            }
-        } else if self.settings.scoring.is_none() && self.course.score_mode <= 1 {
-            if n.kind.big() {
-                360
-            } else {
-                300
-            }
-        } else if n.kind.big() {
-            200
-        } else {
-            100
-        };
-        let points = if self.settings.scoring.is_none() && self.shinuchi_score_per_note > 0 {
-            points
-        } else {
-            self.apply_gogo(points as f64, n.gogo) as i64
-        };
-        let points = self.add_score(points);
-        self.active_roll_key = Some(key);
-        self.push_judge_event(JudgeEvent {
-            combo: self.combo,
-            time_ms: event_time,
-            kind: n.kind,
-            judge: None,
-            missed: false,
-            roll: true,
-            note_id: n.id,
-            input_don: don,
-            roll_hits: hits,
-            balloon_total: n.balloon_hits,
-            balloon_result: None,
-            big_input: n.kind.big(),
-            score_delta: points,
-        });
-        true
-    }
-
-    fn pop_roll(&mut self, idx: usize) {
-        if idx >= self.active_notes.len() {
-            return;
-        }
-        let n = self.active_notes[idx].clone();
-        let key = Self::key_of(&n);
-        if self.popped_rolls.insert(key) {
-            self.balloon_pop_count += 1;
-            for events in [&mut self.judge_events, &mut self.dan_result_events] {
-                if let Some(event) = events
-                    .iter_mut()
-                    .rev()
-                    .find(|event| event.note_id == n.id && event.roll)
-                {
-                    event.balloon_result = Some(true);
-                }
-            }
-            if n.kind == NoteType::FuseRoll {
-                self.count_mine_avoid += 1;
-            }
-            let bonus_points = if self.settings.scoring.map_or(!self.settings.shinuchi_mode, |rules| rules.legacy_roll) {
-                let hit_time = self.judge_events.iter().rev().find(|event| event.note_id == n.id && event.roll)
-                    .map_or(self.now_ms, |event| event.time_ms);
-                // CTja's default kusudama bonus border is 60% of the roll duration.
-                let late_kusudama = self.settings.scoring.is_some() && n.kind == NoteType::Kusudama &&
-                    hit_time >= n.time_ms + (n.end_time_ms - n.time_ms) * 0.6;
-                let bonus = if late_kusudama { 1000.0 } else { 5000.0 };
-                self.apply_gogo(bonus, n.gogo) as i64
-            } else {
-                0
-            };
-            let bonus_points = self.add_score(bonus_points);
-            for events in [&mut self.judge_events, &mut self.dan_result_events] {
-                if let Some(event) = events
-                    .iter_mut()
-                    .rev()
-                    .find(|event| event.note_id == n.id && event.roll)
-                {
-                    event.score_delta = event.score_delta.saturating_add(bonus_points);
-                }
-            }
-        }
-        self.mark_done(idx);
-        if self.active_roll_key == Some(key) {
-            self.active_roll_key = None;
-        }
-    }
-
-    fn finish_roll(&mut self, idx: usize) {
-        if idx >= self.active_notes.len() {
-            return;
-        }
-        let n = self.active_notes[idx].clone();
-        let key = Self::key_of(&n);
-        if n.kind.is_balloon() && !self.popped_rolls.contains(&key) {
-            self.push_judge_event(JudgeEvent {
-            combo: self.combo,
-                time_ms: n.end_time_ms,
-                kind: n.kind,
-                judge: None,
-                missed: false,
-                roll: false,
-                note_id: n.id,
-                input_don: true,
-                roll_hits: self.roll_hits.get(&key).copied().unwrap_or(0),
-                balloon_total: n.balloon_hits,
-                balloon_result: Some(false),
-                big_input: false,
-                score_delta: 0,
-            });
-        }
-        if n.kind == NoteType::FuseRoll && !self.popped_rolls.contains(&key) {
-            // OpenTaiko treats an unbroken fuse roll as a mine, not as an
-            // ordinary balloon miss. It also breaks the combo and damages
-            // the soul gauge without inflating the ordinary BAD count.
-            self.count_mine += 1;
-            self.combo = 0;
-            let branch = n.branch;
-            self.change_gauge(self.mine_damage(branch));
-            self.last_judge = Some(Judge::Bad);
-            self.last_judge_time = self.now_ms;
-            if self.course.course.is_dan() {
-                self.dan_result_events.push(JudgeEvent {
-                    combo: self.combo,
-                    time_ms: n.time_ms,
-                    kind: n.kind,
-                    judge: None,
-                    missed: false,
-                    roll: false,
-                    note_id: n.id,
-                    input_don: false,
-                    roll_hits: 0,
-                    balloon_total: n.balloon_hits,
-                    balloon_result: Some(false),
-                    big_input: false,
-                    score_delta: 0,
-                });
-            }
-        }
-        self.mark_done(idx);
-        if self.active_roll_key == Some(key) {
-            self.active_roll_key = None;
-        }
-    }
-
-    fn register_adlib(&mut self, idx: usize, event_time: f64) {
-        if idx >= self.active_notes.len() || self.note_state[idx] != NoteState::Pending {
-            return;
-        }
-        let note = self.active_notes[idx].clone();
-        self.count_adlib += 1;
-        self.push_judge_event(JudgeEvent {
-            combo: self.combo,
-            time_ms: event_time,
-            kind: NoteType::Adlib,
-            judge: None,
-            missed: false,
-            roll: false,
-            note_id: note.id,
-            input_don: true,
-            roll_hits: 0,
-            balloon_total: 0,
-            balloon_result: None,
-            big_input: false,
-            score_delta: 0,
-        });
-        self.mark_done(idx);
-    }
-
-    fn register_mine_avoid(&mut self, idx: usize) {
-        if idx >= self.active_notes.len() || self.note_state[idx] != NoteState::Pending {
-            return;
-        }
-        self.count_mine_avoid += 1;
-        self.mark_done(idx);
-    }
-
-    fn mark_done(&mut self, idx: usize) {
-        if idx >= self.note_state.len() || self.note_state[idx] != NoteState::Pending {
-            return;
-        }
-        self.pending_multi_hits
-            .remove(&Self::key_of(&self.active_notes[idx]));
-        self.note_state[idx] = NoteState::Done;
-        self.state_by_key
-            .insert(Self::key_of(&self.active_notes[idx]), NoteState::Done);
-    }
-
-    fn advance_pending(&mut self) {
-        while self.pending_from < self.note_state.len()
-            && self.note_state[self.pending_from] != NoteState::Pending
-        {
-            self.pending_from += 1;
-        }
-    }
-
-    fn judge_note(&mut self, idx: usize, judge: Judge, event_time: f64, big_input: bool, missed: bool) {
-        if idx >= self.active_notes.len() || self.note_state[idx] != NoteState::Pending {
-            return;
-        }
-        let n = self.active_notes[idx].clone();
-        match judge {
-            Judge::Perfect => {
-                self.count_perfect += 1;
-                self.combo += 1;
-                self.bm_great += 1;
-                if n.kind.big() {
-                    self.bm_big_great += 1;
-                }
-            }
-            Judge::Good => {
-                self.count_good += 1;
-                self.combo += 1;
-                self.bm_good += 1;
-                if n.kind.big() {
-                    self.bm_big_good += 1;
-                }
-            }
-            Judge::Bad => {
-                self.count_bad += 1;
-                self.combo = 0;
-                self.bm_bad += 1;
-                if n.kind.big() {
-                    self.bm_big_bad += 1;
-                }
-            }
-        }
-        self.max_combo = self.max_combo.max(self.combo);
-        let score_delta = if judge != Judge::Bad {
-            self.judge_score(judge, &n, self.combo, big_input)
-        } else {
-            0
-        };
-        let score_delta = self.add_score(score_delta);
-        let branch = n.branch;
-        self.update_gauge(judge, branch);
-        if judge == Judge::Bad {
-            self.tower_damage(event_time);
-        }
-        self.last_judge = Some(judge);
-        self.last_judge_time = event_time;
-        self.push_judge_event(JudgeEvent {
-            combo: self.combo,
-            time_ms: event_time,
-            kind: n.kind,
-            judge: Some(judge),
-            missed,
-            roll: false,
-            note_id: n.id,
-            input_don: matches!(n.kind, NoteType::Don | NoteType::DonBig | NoteType::DonHand),
-            roll_hits: 0,
-            balloon_total: 0,
-            balloon_result: None,
-            big_input,
-            score_delta,
-        });
-        self.mark_done(idx);
-    }
-
-    // ---- Tower mode: each 不可 costs one life; zero lives aborts the climb ----
-
-    fn tower_damage(&mut self, event_time_ms: f64) {
-        if !self.course.course.is_tower() || self.tower_lives <= 0 {
-            return;
-        }
-        self.tower_lives -= 1;
-        self.tower_last_damage_ms = Some(event_time_ms);
-        if self.tower_lives <= 0 {
-            self.tower_failed = true;
-            self.finished = true; // CFloorManagement: 0 lives => EStageAbort.FailedStop
-        }
-    }
-
-    fn init_tower_lives(&mut self) {
-        // CTja default: a missing or non-positive LIFE header means 5 lives.
-        self.tower_lives_max = match self.course.tower_lives {
-            Some(l) if l > 0 => l as i64,
-            _ => 5,
-        };
-        self.tower_lives = self.tower_lives_max;
-        self.tower_failed = false;
-        self.tower_last_damage_ms = None;
-    }
-
-    fn update_gauge(&mut self, judge: Judge, branch: i32) {
-        match self.course.gauge_type {
-            GaugeType::Normal => {
-                let unit = self.raw_gauge_unit(branch);
-                let delta = match judge {
-                    Judge::Perfect => unit,
-                    Judge::Good => 0.5 * unit,
-                    Judge::Bad => -0.625 * unit * if self.course.level <= 8 { 1.0 } else { 3.2 },
-                };
-                self.change_gauge(round_gauge_delta(delta, self.course.gauge_increase_mode));
-            }
-            GaugeType::Hard | GaugeType::Extreme => {
-                let unit = self.raw_gauge_unit(branch);
-                match judge {
-                    Judge::Perfect => {
-                        self.change_gauge(round_gauge_delta(unit, self.course.gauge_increase_mode))
-                    }
-                    Judge::Good => self.change_gauge(round_gauge_delta(
-                        0.5 * unit,
-                        self.course.gauge_increase_mode,
-                    )),
-                    Judge::Bad => self.change_gauge(-hard_gauge_miss_damage(
-                        self.course.course.index,
-                        self.course.level,
-                    )),
-                }
-            }
-        }
-    }
-
-    /// OpenTaiko-style score ladders for the three TJA score modes.
-    fn judge_score(&self, judge: Judge, n: &TjaNote, combo: i64, big_input: bool) -> i64 {
-        if let Some(rules) = self.settings.scoring {
-            let base = if rules.combo_bonus {
-                let step = match combo { c if c < 10 => 0, c if c < 30 => 1, c if c < 50 => 2, c if c < 100 => 4, _ => 8 };
-                (self.course.score_init as i64 + self.course.score_diff as i64 * step) / 10 * 10
-            } else { self.shinuchi_score_per_note.max(10) };
-            // AC15.2+ truncates 可 and GoGo before applying the big-note multiplier.
-            let quality = if judge == Judge::Good { base / 20 * 10 } else { base };
-            let gogo = self.apply_gogo(quality as f64, n.gogo) as i64 / 10 * 10;
-            let normal = gogo * if rules.big_bonus && n.kind.big() && big_input { 2 } else { 1 };
-            return normal + if rules.combo_bonus && combo > 0 && combo % 100 == 0 { 10_000 } else { 0 };
-        }
-        if self.shinuchi_score_per_note > 0 {
-            return if judge == Judge::Perfect {
-                self.shinuchi_score_per_note
-            } else {
-                // OpenTaiko: `(nAddScore / 20) * 10` for 可 in Shinuchi.
-                (self.shinuchi_score_per_note / 20) * 10
-            };
-        }
-        let base = match self.course.score_mode {
-            0 => {
-                if combo < 200 {
-                    1000.0
-                } else {
-                    2000.0
-                }
-            }
-            2 => {
-                let multiplier: f64 = match combo {
-                    c if c < 10 => 0.0,
-                    c if c < 30 => 1.0,
-                    c if c < 50 => 2.0,
-                    c if c < 100 => 4.0,
-                    _ => 8.0,
-                };
-                self.course.score_init as f64 + self.course.score_diff as f64 * multiplier
-            }
-            _ => {
-                (self.course.score_init as i64
-                    + self.course.score_diff as i64 * (combo / 10).min(10)) as f64
-            }
-        };
-        let quality = if judge == Judge::Good { 0.5 } else { 1.0 };
-        let multiplier = quality * if n.kind.big() { 2.0 } else { 1.0 };
-        let value = self.apply_gogo(base * multiplier, n.gogo);
-        let rounded = if self.course.score_mode == 1 || self.course.score_mode == 2 {
-            (value / 10.0).floor() * 10.0
-        } else {
-            value.floor()
-        };
-        rounded as i64
-    }
-
-    fn apply_gogo(&self, value: f64, active: bool) -> f64 {
-        if active && self.settings.scoring.is_none_or(|rules| rules.gogo_bonus) {
-            value * 1.2
-        } else {
-            value
-        }
-    }
-
-    fn add_score(&mut self, value: i64) -> i64 {
-        let factor = self
-            .settings
-            .score_multiplier
-            .filter(|value| value.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
-        let value = if factor == 1.0 {
-            value.max(0)
-        } else {
-            (value.max(0) as f64 * factor) as i64
-        };
-        self.score += value;
-        value
-    }
-
-    /// Player hit. Returns a judgement for ordinary notes; roll ticks return None.
-    pub fn tap(&mut self, t: f64, don: bool) -> Option<Judge> {
-        self.tap_with_hand(t, don, false)
-    }
-
-    /// Timestamped input with the physical hand retained for optional big-note judging.
-    pub fn tap_with_hand(&mut self, t: f64, don: bool, right_hand: bool) -> Option<Judge> {
-        if self.settings.auto_play {
-            return None;
-        }
-        self.update(t);
-        if self.finished {
-            return None;
-        }
-        let judge_time = t + self.settings.input_offset_ms;
-        let bad_window = self.windows.2;
-
-        // OpenTaiko treats G/Kadon as a red+blue two-hit swap even when
-        // BigNotesJudge is disabled. With that option enabled, big notes pair
-        // opposite hands on one side. The first hit's timestamp sets judgement.
-        let multi_hit_wait_ms = self.multi_hit_wait_ms();
-        let pending_pair = self
-            .pending_multi_hits
+        self.pending_from = self
+            .note_state
             .iter()
-            .filter(|(_, pending)| {
-                pending.rule.accepts_second(
-                    pending.first_don,
-                    pending.first_right_hand,
-                    don,
-                    right_hand,
-                ) && judge_time - pending.first_judge_time_ms < multi_hit_wait_ms
-            })
-            .map(|(&note_id, &pending)| (note_id, pending))
-            .min_by_key(|(note_id, _)| *note_id);
-        if let Some((note_id, pending)) = pending_pair {
-            let matching_index = self.active_notes.iter().position(|note| {
-                Self::key_of(note) == note_id
-                    && match pending.rule {
-                        MultiHitRule::KadonOppositeSide => note.kind == NoteType::Kadon,
-                        MultiHitRule::BigNoteOppositeHand => {
-                            note.kind.big() && !note.kind.is_roll()
-                        }
-                    }
-            });
-            self.pending_multi_hits.remove(&note_id);
-            if let Some(idx) =
-                matching_index.filter(|&idx| self.note_state[idx] == NoteState::Pending)
-            {
-                let note_time = self.active_notes[idx].time_ms;
-                let judge = self.judge_from_dt((note_time - pending.first_judge_time_ms).abs());
-                self.judge_note(idx, judge, pending.first_audio_time_ms, true, false);
-                self.advance_pending();
-                return Some(judge);
-            }
-        }
-
-        // Continue the roll already under the player's stick before looking for a chip.
-        let active_idx = self.active_roll_key.and_then(|key| {
-            self.active_notes
-                .iter()
-                .position(|n| Self::key_of(n) == key)
-        });
-        if let Some(idx) = active_idx {
-            if self.note_state[idx] == NoteState::Pending {
-                let n = self.active_notes[idx].clone();
-                if judge_time >= n.time_ms && judge_time < n.end_time_ms {
-                    if !n.kind.is_balloon() || don {
-                        self.register_roll_hit(idx, judge_time, don);
-                        let hits = self.roll_hits.get(&Self::key_of(&n)).copied().unwrap_or(0);
-                        if n.kind.is_balloon() && hits >= n.balloon_hits as i64 {
-                            self.pop_roll(idx);
-                        }
-                    }
-                    return None;
-                }
-                self.active_roll_key = None;
-            }
-        }
-
-        // A roll can be entered by the first tap anywhere in its active interval.
-        let mut i = self.pending_from;
-        while i < self.active_notes.len() {
-            let n = self.active_notes[i].clone();
-            if n.time_ms > judge_time {
-                break;
-            }
-            if self.note_state[i] == NoteState::Pending
-                && n.kind.is_roll()
-                && (!n.kind.is_balloon() || don)
-                && judge_time < n.end_time_ms
-            {
-                let key = Self::key_of(&n);
-                self.active_roll_key = Some(key);
-                self.manual_roll_last_hit.insert(key, judge_time);
-                self.register_roll_hit(i, judge_time, don);
-                let hits = self.roll_hits.get(&key).copied().unwrap_or(0);
-                if n.kind.is_balloon() && hits >= n.balloon_hits as i64 {
-                    self.pop_roll(i);
-                }
-                return None;
-            }
-            i += 1;
-        }
-
-        let mut best_idx: i64 = -1;
-        let mut best_dt = f64::MAX;
-        let mut best_priority = (true, true, usize::MAX);
-        for i in self.pending_from..self.active_notes.len() {
-            let n = &self.active_notes[i];
-            if n.time_ms > judge_time + bad_window {
-                break;
-            }
-            if self.note_state[i] != NoteState::Pending || !n.is_judgeable() {
-                continue;
-            }
-            if self.pending_multi_hits.contains_key(&Self::key_of(n)) {
-                continue;
-            }
-            if !Self::matches_side(n, don) {
-                continue;
-            }
-            let dt = (n.time_ms - judge_time).abs();
-            let priority = (dt > self.windows.1, n.time_ms > judge_time, i);
-            if dt <= bad_window && (if self.settings.judge_nearest { dt < best_dt } else { priority < best_priority }) {
-                best_idx = i as i64;
-                best_dt = dt;
-                best_priority = priority;
-            }
-        }
-        if best_idx >= 0 {
-            let idx = best_idx as usize;
-            let judge = self.judge_from_dt(best_dt);
-            let note = &self.active_notes[idx];
-            let multi_hit_rule = if note.kind == NoteType::Kadon {
-                Some(MultiHitRule::KadonOppositeSide)
-            } else if self.settings.judge_big_notes && note.kind.big() && !note.kind.is_roll() {
-                Some(MultiHitRule::BigNoteOppositeHand)
-            } else {
-                None
-            };
-            if let Some(rule) = multi_hit_rule.filter(|_| judge != Judge::Bad) {
-                let key = Self::key_of(note);
-                self.pending_multi_hits.insert(
-                    key,
-                    PendingMultiHit {
-                        first_audio_time_ms: t,
-                        first_judge_time_ms: judge_time,
-                        first_don: don,
-                        first_right_hand: right_hand,
-                        rule,
-                    },
-                );
-                return None;
-            }
-            self.judge_note(idx, judge, t, !self.settings.judge_big_notes, false);
-            return Some(judge);
-        }
-
-        // Mines are hit-detectable but do not add to the bad counter.
-        for i in self.pending_from..self.active_notes.len() {
-            let n = self.active_notes[i].clone();
-            if n.time_ms > judge_time + bad_window {
-                break;
-            }
-            if self.note_state[i] == NoteState::Pending
-                && n.kind == NoteType::Mine
-                && (n.time_ms - judge_time).abs() <= bad_window
-            {
-                self.mark_done(i);
-                self.count_mine += 1;
-                self.combo = 0;
-                let branch = n.branch;
-                self.change_gauge(self.mine_damage(branch));
-                self.last_judge = Some(Judge::Bad);
-                self.last_judge_time = t;
-                self.push_judge_event(JudgeEvent {
-            combo: self.combo,
-                        time_ms: t,
-                        kind: n.kind,
-                        judge: None,
-                        missed: false,
-                        roll: false,
-                        note_id: n.id,
-                        input_don: false,
-                        roll_hits: 0,
-                        balloon_total: 0,
-                        balloon_result: None,
-                        big_input: false,
-                        score_delta: 0,
-                    });
-                return Some(Judge::Bad);
-            }
-        }
-        // ADLIBs are nearest-judged and accept either drum side, but do not
-        // consume a normal note's judgement or break its combo.
-        for i in self.pending_from..self.active_notes.len() {
-            let n = self.active_notes[i].clone();
-            if n.time_ms > judge_time + bad_window {
-                break;
-            }
-            if self.note_state[i] == NoteState::Pending
-                && n.kind == NoteType::Adlib
-                && (n.time_ms - judge_time).abs() <= bad_window
-            {
-                self.register_adlib(i, t);
-                return None;
-            }
-        }
-        self.advance_pending();
-        None
-    }
-
-    fn matches_side(n: &TjaNote, don: bool) -> bool {
-        match n.kind {
-            NoteType::Don | NoteType::DonBig | NoteType::DonHand => don,
-            NoteType::Kat | NoteType::KatBig | NoteType::KatHand => !don,
-            NoteType::Kadon => true,
-            _ => true,
-        }
-    }
-
-    fn judge_from_dt(&self, dt: f64) -> Judge {
-        if dt <= self.windows.0 {
-            Judge::Perfect
-        } else if dt <= self.windows.1 {
-            if self.settings.justice == 1 {
-                Judge::Bad
-            } else {
-                Judge::Good
-            }
-        } else {
-            if self.settings.justice == 2 {
-                Judge::Good
-            } else {
-                Judge::Bad
-            }
-        }
-    }
-
-    fn evaluate_branch(&self, point: &crate::model::BranchPoint) -> i32 {
-        if let Some(branch) = self.training_branch { return branch; }
-        if point.cond_type.trim().is_empty() {
-            return self.current_branch;
-        }
-        let use_big = point.big_only;
-        let use_regular = point.regular_only;
-        let selected = |total: i64, big: i64| -> i64 {
-            if use_big {
-                big
-            } else if use_regular {
-                (total - big).max(0)
-            } else {
-                total
-            }
-        };
-        let great = selected(self.bm_great, self.bm_big_great);
-        let good = selected(self.bm_good, self.bm_big_good);
-        let bad = selected(self.bm_bad, self.bm_big_bad);
-        let judged = great + good + bad;
-        let accuracy = if judged == 0 {
-            0.0
-        } else {
-            (great as f64 + good as f64 * 0.5) / judged as f64 * 100.0
-        };
-        let perfect_percent = if judged == 0 {
-            0.0
-        } else {
-            great as f64 / judged as f64 * 100.0
-        };
-        let value = match point.cond_type.to_ascii_lowercase().as_str() {
-            "p" => accuracy,
-            "pp" => perfect_percent,
-            "jb" => bad as f64,
-            "r" => selected(self.bm_roll, self.bm_big_roll) as f64,
-            "rb" => selected(self.bm_balloon, self.bm_big_balloon) as f64,
-            "s" => (self.score as f64).max(0.0),
-            "d" | "jp" => great as f64,
-            "jg" => good as f64,
-            _ => return self.current_branch,
-        };
-        let n = point.threshold_normal;
-        let e = point.threshold_expert;
-        if !point.less_than {
-            if value >= e {
-                2
-            } else if value >= n {
-                1
-            } else {
-                0
-            }
-        } else if value < e {
-            2
-        } else if value < n {
-            1
-        } else {
-            0
-        }
-    }
-
-    fn reset_branch_metrics(&mut self) {
-        self.bm_great = 0;
-        self.bm_good = 0;
-        self.bm_bad = 0;
-        self.bm_roll = 0;
-        self.bm_balloon = 0;
-        self.bm_big_great = 0;
-        self.bm_big_good = 0;
-        self.bm_big_bad = 0;
-        self.bm_big_roll = 0;
-        self.bm_big_balloon = 0;
-    }
-
-    /// Marks a #SECTION point (metrics reset).
-    pub fn section(&mut self, t: f64) {
-        self.process_sections_through(t);
-    }
-
-    /// Note state at `idx` for rendering (DONE past the end, like the oracle).
-    pub fn state_of(&self, idx: usize) -> NoteState {
-        self.note_state.get(idx).copied().unwrap_or(NoteState::Done)
-    }
-
-    pub fn is_waiting_for_multi_hit(&self, note_id: u32) -> bool {
-        self.pending_multi_hits.contains_key(&note_id)
-    }
-
-    pub fn note_at(&self, idx: usize) -> &TjaNote {
-        &self.active_notes[idx]
-    }
-
-    pub fn active_notes(&self) -> &[TjaNote] {
-        &self.active_notes
-    }
-
-    /// Indices of visible notes in [from, to] (renderer helper).
-    pub fn visible_note_indices(&self, from_ms: f64, to_ms: f64) -> Vec<usize> {
-        let mut out = Vec::new();
-        for i in self.visible_note_range(from_ms, to_ms) {
-            out.push(i);
-        }
-        out
-    }
-
-    /// Allocation-free renderer view of the same interval as
-    /// `visible_note_indices`. Sorted heads and prefix maximum tail times
-    /// give both bounds in logarithmic time, including completed long notes.
-    pub fn visible_note_range(&self, from_ms: f64, to_ms: f64) -> std::ops::Range<usize> {
-        // Display lifetime is independent of judgement state. A completed
-        // roll's tail can remain onscreen after many later heads were judged.
-        let start = self.active_end_prefix.partition_point(|end| *end < from_ms);
-        let end = self.active_notes.partition_point(|note| note.time_ms <= to_ms);
-        start.min(end)..end
-    }
-
-    pub fn roll_hits_of(&self, idx: usize) -> i64 {
-        self.active_notes
-            .get(idx)
-            .map(|n| *self.roll_hits.get(&Self::key_of(n)).unwrap_or(&0))
-            .unwrap_or(0)
-    }
-
-    fn is_cleared(&self) -> bool {
-        if self.course.course.is_tower() {
-            !self.tower_failed
-        } else if self.course.gauge_type == GaugeType::Normal {
-            self.gauge >= clear_gauge_threshold(self.course.course.index, self.course.level)
-        } else if self.course.gauge_type == GaugeType::Hard {
-            self.gauge > 0.0
-        } else {
-            let total = (self.course.total_notes() as i64).max(1);
-            let kill_zone = clear_gauge_threshold(self.course.course.index, self.course.level)
-                * ((self.count_perfect as f64 / total as f64).clamp(0.0, 1.0));
-            self.gauge > kill_zone
-        }
-    }
-
-    pub fn result(&self) -> PlayResultTja {
-        let exam_results = self.dan_exam_results();
-        PlayResultTja {
-            score: self.score,
-            rank_ceiling: self.rank_ceiling,
-            perfect: self.count_perfect,
-            good: self.count_good,
-            bad: self.count_bad,
-            roll_hits: self.count_roll_hits,
-            mine: self.count_mine,
-            mine_avoid: self.count_mine_avoid,
-            max_combo: self.max_combo,
-            gauge: self.gauge,
-            cleared: self.is_cleared(),
-            total_notes: self.total_judge_notes as i64,
-            branch: self.current_branch,
-            full_combo: self.count_bad == 0 && self.count_mine == 0,
-            all_perfect: self.count_bad == 0
-                && self.count_mine == 0
-                && self.count_good == 0
-                && self.count_perfect == self.total_judge_notes as i64,
-            dan_song_results: self.dan_song_results(),
-            dan_exam_results: exam_results.clone(),
-            dan_failed_segment: self.dan_failure_segment,
-            dan_failure_song_title: if self.dan_failure_segment >= 0 {
-                self.course
-                    .dan_songs
-                    .get(self.dan_failure_segment as usize)
-                    .map(|s| s.title.clone())
-            } else {
-                None
-            },
-            dan_overall_status: Self::dan_overall_status(
-                self.course.course.is_dan(),
-                self.dan_failure_segment,
-                &exam_results,
-            ),
-            tower_failed: self.tower_failed,
-            tower_lives_remaining: if self.course.course.is_tower() {
-                self.tower_lives
-            } else {
-                -1
-            },
-            tower_lives_max: if self.course.course.is_tower() {
-                self.tower_lives_max
-            } else {
-                -1
-            },
-        }
-    }
-
-    /// Live counter snapshot for in-game dan exam displays.
-    pub fn dan_counters(&self) -> DanCounters {
-        DanCounters {
-            gauge: self.gauge,
-            score: self.score,
-            perfect: self.count_perfect,
-            good: self.count_good,
-            bad: self.count_bad,
-            roll_hits: self.count_roll_hits,
-            adlib: self.count_adlib,
-            mine: self.count_mine,
-            max_combo: self.max_combo,
-            total_notes: self.total_judge_notes as i64,
-            combo: self.combo,
-        }
-    }
-
-    fn dan_individual_exam(&self, exam: &DanExam) -> bool {
-        let (Some(first), Some(last)) =
-            (self.course.dan_songs.first(), self.course.dan_songs.last())
-        else {
-            return false;
-        };
-        first
-            .exams
+            .position(|s| *s == NoteState::Pending)
+            .unwrap_or(self.active_notes.len());
+        self.applied_section_events = self
+            .course
+            .section_events
             .iter()
-            .any(|candidate| candidate.slot == exam.slot)
-            && last
-                .exams
-                .iter()
-                .any(|candidate| candidate.slot == exam.slot)
-    }
-
-    fn dan_segment_counters(&self, segment: usize) -> DanCounters {
-        let Some(song) = self.course.dan_songs.get(segment) else {
-            return self.dan_counters();
-        };
-        let mut counters = DanCounters {
-            gauge: self.gauge,
-            total_notes: self
-                .active_notes
-                .iter()
-                .filter(|note| {
-                    note.is_judgeable()
-                        && note.time_ms >= song.start_time_ms
-                        && note.time_ms < song.end_time_ms
-                })
-                .count() as i64,
-            ..DanCounters::default()
-        };
-        let mut combo = 0;
-        for event in self
-            .dan_result_events
-            .iter()
-            .filter(|event| event.time_ms >= song.start_time_ms && event.time_ms < song.end_time_ms)
-        {
-            counters.score = counters.score.saturating_add(event.score_delta);
-            if event.roll {
-                counters.roll_hits += 1;
-            }
-            if event.kind == NoteType::Adlib && !event.roll {
-                counters.adlib += 1;
-            }
-            if event.kind == NoteType::Mine
-                || (event.kind == NoteType::FuseRoll && event.balloon_result == Some(false))
-            {
-                counters.mine += 1;
-                combo = 0;
-            }
-            match event.judge {
-                Some(Judge::Perfect) => {
-                    counters.perfect += 1;
-                    combo += 1;
-                    counters.max_combo = counters.max_combo.max(combo);
-                }
-                Some(Judge::Good) => {
-                    counters.good += 1;
-                    combo += 1;
-                    counters.max_combo = counters.max_combo.max(combo);
-                }
-                Some(Judge::Bad) => {
-                    counters.bad += 1;
-                    combo = 0;
-                }
-                None => {}
-            }
-        }
-        counters.combo = combo;
-        counters
-    }
-
-    fn dan_segment_pending_judgeable(&self, segment: usize) -> i64 {
-        let Some(song) = self.course.dan_songs.get(segment) else {
-            return 0;
-        };
-        self.active_notes
-            .iter()
-            .zip(&self.note_state)
-            .filter(|(note, state)| {
-                **state == NoteState::Pending
-                    && note.is_judgeable()
-                    && note.time_ms >= song.start_time_ms
-                    && note.time_ms < song.end_time_ms
-            })
-            .count() as i64
-    }
-
-    fn dan_active_segment(&self) -> Option<usize> {
-        self.course
-            .dan_songs
-            .iter()
-            .enumerate()
-            .find(|(index, song)| {
-                self.now_ms >= song.start_time_ms
-                    && (self.now_ms < song.end_time_ms
-                        || self
-                            .course
-                            .dan_songs
-                            .get(*index + 1)
-                            .is_some_and(|next| self.now_ms < next.start_time_ms))
-            })
-            .map(|(index, _)| index)
-    }
-
-    /// Continuous dan exam judgment (Dan_Cert.cs judgeGeneric/judgeFailure).
-    pub fn dan_judge_tick(&mut self) {
-        if !self.course.course.is_dan()
-            || self.dan_failure_segment >= 0
-            || self.course.has_branch
-            || self.finished
-        {
-            return;
-        }
-        self.init_dan_lives_if_needed();
-        let lives_len = self.dan_lives.as_ref().map(|l| l.len()).unwrap_or(0);
-        if lives_len == 0 {
-            return;
-        }
-        let active_segment = self.dan_active_segment();
-        for live_index in 0..lives_len {
-            let (locked, exam, segment) = {
-                let live = &self.dan_lives.as_ref().unwrap()[live_index];
-                (live.locked, live.exam.clone(), live.segment)
-            };
-            if locked.is_some()
-                || (self.dan_individual_exam(&exam) && active_segment != Some(segment as usize))
-            {
-                continue;
-            }
-            let Some(red) = (exam.red_value >= 0).then_some(exam.red_value as f64) else {
-                continue;
-            };
-            let (counters, remaining) = if self.dan_individual_exam(&exam) {
-                let segment_index = segment as usize;
-                (
-                    self.dan_segment_counters(segment_index),
-                    self.dan_segment_pending_judgeable(segment_index),
-                )
-            } else {
-                (self.dan_counters(), self.pending_judgeable())
-            };
-            let value = dan_exam_value(&exam, &counters);
-            if exam.less {
-                if value > red {
-                    self.lock_dan_live(live_index, DanExamStatus::Failure);
-                }
-            } else if value >= red {
-                self.lock_dan_live(live_index, DanExamStatus::Success);
-            } else if Self::dan_live_failure_type(exam.kind) {
-                let segment_index = self.dan_individual_exam(&exam).then_some(segment as usize);
-                let special_remaining = self.dan_pending_exam_notes(exam.kind, segment_index);
-                let potential = Self::dan_remaining_potential(
-                    exam.kind,
-                    &counters,
-                    remaining,
-                    special_remaining,
-                );
-                if potential.is_some_and(|potential| potential < red) {
-                    self.lock_dan_live(live_index, DanExamStatus::Failure);
-                }
-            }
-        }
-    }
-
-    fn lock_dan_live(&mut self, live_index: usize, status: DanExamStatus) {
-        if let Some(lives) = self.dan_lives.as_mut() {
-            if let Some(live) = lives.get_mut(live_index) {
-                live.locked = Some(status);
-                if status == DanExamStatus::Failure {
-                    self.dan_failure_segment = live.segment;
-                    self.finished = true; // the medley aborts like OpenTaiko's 失格
-                }
-            }
-        }
-    }
-
-    fn init_dan_lives_if_needed(&mut self) {
-        if self.dan_lives.is_some() {
-            return;
-        }
-        let mut lives = Vec::new();
-        for (index, song) in self.course.dan_songs.iter().enumerate() {
-            for exam in &song.exams {
-                lives.push(DanLive {
-                    segment: index as i32,
-                    exam: exam.clone(),
-                    locked: None,
-                });
-            }
-        }
-        self.dan_lives = Some(lives);
-    }
-
-    /// Types whose failure is monitored live (Dan_Cert judgeFailureEveryTime).
-    fn dan_live_failure_type(kind: DanExamType) -> bool {
-        !matches!(
-            kind,
-            DanExamType::Gauge | DanExamType::Score | DanExamType::PercentPerfect
-        )
-    }
-
-    /// Best-case final value assuming every remaining note helps.
-    fn dan_remaining_potential(
-        kind: DanExamType,
-        counters: &DanCounters,
-        remaining: i64,
-        special_remaining: i64,
-    ) -> Option<f64> {
-        match kind {
-            DanExamType::Accuracy => {
-                let total = counters.total_notes.max(1) as f64;
-                Some(
-                    ((counters.perfect + remaining) as f64 * 100.0 + counters.good as f64 * 50.0)
-                        / total,
-                )
-            }
-            DanExamType::Combo => Some((counters.combo + remaining) as f64),
-            DanExamType::Hit if special_remaining == 0 => {
-                Some((counters.perfect + counters.good + counters.roll_hits + remaining) as f64)
-            }
-            DanExamType::Hit => None,
-            DanExamType::JudgePerfect => Some((counters.perfect + remaining) as f64),
-            DanExamType::JudgeGood => Some((counters.good + remaining) as f64),
-            DanExamType::JudgeBad => Some((counters.bad + remaining) as f64),
-            DanExamType::JudgeMine => Some((counters.mine + special_remaining) as f64),
-            DanExamType::JudgeAlib => Some((counters.adlib + special_remaining) as f64),
-            DanExamType::Roll if special_remaining == 0 => Some(counters.roll_hits as f64),
-            DanExamType::Roll => None,
-            _ => Some(counters.gauge),
-        }
-    }
-
-    fn dan_pending_exam_notes(&self, kind: DanExamType, segment: Option<usize>) -> i64 {
-        let range = segment.and_then(|index| self.course.dan_songs.get(index));
-        self.active_notes
-            .iter()
-            .zip(&self.note_state)
-            .filter(|(note, state)| {
-                **state == NoteState::Pending
-                    && range.is_none_or(|song| {
-                        note.time_ms >= song.start_time_ms && note.time_ms < song.end_time_ms
-                    })
-                    && match kind {
-                        DanExamType::Hit | DanExamType::Roll => note.kind.is_roll(),
-                        DanExamType::JudgeMine => {
-                            matches!(note.kind, NoteType::Mine | NoteType::FuseRoll)
-                        }
-                        DanExamType::JudgeAlib => note.kind == NoteType::Adlib,
-                        _ => false,
-                    }
-            })
-            .count() as i64
-    }
-
-    fn pending_judgeable(&self) -> i64 {
-        let mut count = 0;
-        for i in self.pending_from..self.active_notes.len() {
-            if self.note_state[i] == NoteState::Pending && self.active_notes[i].is_judgeable() {
-                count += 1;
-            }
-        }
-        count
-    }
-
-    /// Final evaluation of every exam slot; continuous locks take precedence.
-    fn dan_exam_results(&self) -> Vec<DanExamResult> {
-        if !self.course.course.is_dan() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (segment_index, song) in self.course.dan_songs.iter().enumerate() {
-            for exam in &song.exams {
-                let counters = if self.dan_individual_exam(exam) {
-                    self.dan_segment_counters(segment_index)
-                } else {
-                    self.dan_counters()
-                };
-                let live = self.dan_lives.as_ref().and_then(|lives| {
-                    lives
-                        .iter()
-                        .find(|l| l.segment == segment_index as i32 && &l.exam == exam)
-                });
-                let status = live
-                    .and_then(|l| l.locked)
-                    .unwrap_or_else(|| evaluate_dan_exam(exam, &counters));
-                out.push(DanExamResult {
-                    exam: exam.clone(),
-                    song_index: segment_index,
-                    song_title: song.title.clone(),
-                    value: dan_exam_value(exam, &counters),
-                    status,
-                });
-            }
-        }
-        out
-    }
-
-    fn dan_song_results(&self) -> Vec<crate::DanSongResult> {
-        if !self.course.course.is_dan() {
-            return Vec::new();
-        }
-        self.course
-            .dan_songs
-            .iter()
-            .map(|song| {
-                let mut result = crate::DanSongResult {
-                    title: song.title.clone(),
-                    difficulty: song.difficulty,
-                    level: song.level,
-                    ..crate::DanSongResult::default()
-                };
-                let mut combo = 0;
-                for event in self.dan_result_events.iter().filter(|event| {
-                    event.time_ms >= song.start_time_ms && event.time_ms < song.end_time_ms
-                }) {
-                    result.score = result.score.saturating_add(event.score_delta);
-                    if event.roll {
-                        result.roll_hits += 1;
-                    }
-                    match event.judge {
-                        Some(Judge::Perfect) => {
-                            result.perfect += 1;
-                            combo += 1;
-                            result.max_combo = result.max_combo.max(combo);
-                        }
-                        Some(Judge::Good) => {
-                            result.good += 1;
-                            combo += 1;
-                            result.max_combo = result.max_combo.max(combo);
-                        }
-                        Some(Judge::Bad) => {
-                            result.bad += 1;
-                            combo = 0;
-                        }
-                        None if event.balloon_result == Some(false) => combo = 0,
-                        None => {}
-                    }
-                }
-                result
-            })
-            .collect()
-    }
-
-    /// 金合格 / 赤合格 / 失格 for the whole medley; None outside Dan-i.
-    fn dan_overall_status(
-        is_dan: bool,
-        dan_failure_segment: i32,
-        rows: &[DanExamResult],
-    ) -> Option<DanExamStatus> {
-        if !is_dan || rows.is_empty() {
-            return None;
-        }
-        Some(if dan_failure_segment >= 0 {
-            DanExamStatus::Failure
-        } else if rows
-            .iter()
-            .all(|r| r.status == DanExamStatus::BetterSuccess)
-        {
-            DanExamStatus::BetterSuccess
-        } else if rows.iter().all(|r| r.status != DanExamStatus::Failure) {
-            DanExamStatus::Success
-        } else {
-            DanExamStatus::Failure
-        })
+            .map(|e| e.time_ms < time)
+            .collect();
+        self.now_ms = time;
     }
 }
 
@@ -2356,7 +1368,7 @@ pub fn two_player_partner(all: &[TjaCourse], started: &TjaCourse) -> TjaCourse {
     }
 }
 
-// Silence unused warnings for ScrollMode (kept for parity with the oracle).
+// Silence unused warnings for ScrollMode (kept for parity with the reference implementation).
 const _: Option<ScrollMode> = None;
 
 #[allow(non_snake_case)]
@@ -2368,568 +1380,4 @@ mod play_result_alias {
 pub use play_result_alias::PlayResult;
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn audio_updates_only_process_due_notes_in_a_long_chart() {
-        let mut text = String::from("BPM:120\nCOURSE:Oni\n#START\n");
-        for _ in 0..10_000 { text.push_str("12,\n"); }
-        text.push_str("#END\n");
-        let song = parse_min(&text);
-        for auto_play in [false, true] {
-            let mut engine = GameEngine::new(song.courses[0].clone(), GameSettings { auto_play, ..Default::default() });
-            engine.start();
-            for frame in 0..200 { engine.update(frame as f64 * 5.0); }
-            if auto_play {
-                assert_eq!(engine.result().perfect, 1);
-            } else {
-                assert_eq!(engine.result().bad, 1);
-                assert_eq!(engine.tap(1000.0, false), Some(Judge::Perfect));
-            }
-            assert_eq!(engine.result().good, 0);
-            assert_eq!(engine.note_state[2], NoteState::Pending, "future notes remain untouched");
-            engine.update(2010.0);
-            if auto_play { assert_eq!(engine.result().perfect, 3); }
-            else { assert_eq!(engine.result().bad, 1); }
-        }
-    }
-
-    #[test]
-    fn shinuchi_parameters_share_the_gen4_rank_ceiling_and_include_common_master_notes() {
-        let song = parse_min("BPM:120\nCOURSE:Oni\n#START\n111,\n#END");
-        let params = ShinuchiScoreParameters::for_course(&song.courses[0]);
-        assert_eq!(params.score_per_note,333_340);
-        assert_eq!(params.rank_ceiling,1_000_020);
-        let mut course = song.courses[0].clone();
-        course.has_branch = true;
-        course.branch_notes[2] = vec![course.notes.pop().unwrap()];
-        assert_eq!(ShinuchiScoreParameters::for_course(&course),params,
-            "common notes and master notes form one path");
-        let mut engine = GameEngine::new(course,GameSettings { shinuchi_mode:true,..Default::default() });
-        engine.start();
-        assert_eq!(engine.result().rank_ceiling,params.rank_ceiling);
-        assert_eq!(engine.shinuchi_score_per_note,params.score_per_note);
-    }
-
-    #[test]
-    fn shinuchi_balloon_and_roll_budget_match_integer_chip_duration_and_ceiling() {
-        let song = parse_min("BPM:120\nBALLOON:5\nCOURSE:Oni\n#START\n111,\n7008,\n5008,\n#END");
-        let params=ShinuchiScoreParameters::for_course(&song.courses[0]);
-        // 3 notes, 5 capped balloon hits, 1500ms roll -> 24.9 roll hits.
-        // ceil((1M - 500 - 2490)/3/10)*10 = 332340.
-        // ceiling = 997020 + 500 + ceil(24.9/10)*1000 = 1000520.
-        assert_eq!(params,ShinuchiScoreParameters {score_per_note:332_340,rank_ceiling:1_000_520});
-        assert_eq!(crate::score_rank_with_ceiling(1_000_000,params.rank_ceiling),5);
-        assert_eq!(crate::score_rank_with_ceiling(1_000_519,params.rank_ceiling),5);
-        assert_eq!(crate::score_rank_with_ceiling(1_000_520,params.rank_ceiling),6);
-        assert_eq!(crate::score_rank_with_ceiling(499_999,params.rank_ceiling),-1);
-        let empty = ShinuchiScoreParameters::for_course(&TjaCourse::default());
-        assert_eq!(empty,ShinuchiScoreParameters {score_per_note:1_000_000,rank_ceiling:1_000_000});
-    }
-
-    #[test]
-    fn gogo_cue_keeps_chart_start_after_a_skipped_short_range_and_resets_on_restart() {
-        let mut engine = engine_for("BPM:120\nCOURSE:Oni\n#START\n#DELAY 1\n\
-            #GOGOSTART\n#DELAY 0.02\n#GOGOEND\n0000,\n#END", GameSettings::default());
-        engine.update(999.0);
-        assert_eq!(engine.gogo_start_ms(), None);
-        engine.update(1025.0);
-        assert!(!engine.gogo());
-        assert_eq!(engine.gogo_start_ms(), Some(1000.0));
-        engine.start();
-        assert_eq!(engine.gogo_start_ms(), None);
-        engine.update(1010.0);
-        assert!(engine.gogo());
-        assert_eq!(engine.gogo_start_ms(), Some(1000.0));
-    }
-
-    #[test]
-    fn gogo_cue_uses_selected_branch_history_and_the_latest_start() {
-        let range = |start, branch| crate::TjaRange { start, end: start + 10.0, branch, segment_index: 0 };
-        let course = crate::TjaCourse {
-            gogo_ranges: vec![range(100.0, -1), range(140.0, 1), range(120.0, 0)],
-            chart_end_time_ms: 1000.0, ..Default::default()
-        };
-        for (branch, expected) in [(0, 120.0), (1, 140.0), (2, 100.0)] {
-            let mut engine = GameEngine::new(course.clone(), GameSettings::default());
-            engine.start();
-            engine.branch_choices.push(branch);
-            engine.update(200.0);
-            assert!(!engine.gogo());
-            assert_eq!(engine.gogo_start_ms(), Some(expected));
-        }
-    }
-
-    #[test]
-    fn tempo_commands_apply_without_waiting_for_notes_and_preserve_equal_time_order() {
-        let song=crate::parse_with("BPM:120\nOFFSET:0.25\nCOURSE:Oni\n#START\n#BPMCHANGE 180\n#BPMCHANGE 90\n#DELAY 1\n0000,\n#BPMCHANGE 240\n#END\n", crate::ParseOptions::new("tempo.tja")).unwrap();
-        let course=song.courses[0].clone();
-        assert_eq!(course.tempo_changes.len(),3);
-        assert_eq!(course.tempo_changes[0].time_ms,-250.0);
-        assert_eq!(course.tempo_changes[1].time_ms,-250.0);
-        let last=course.tempo_changes[2].time_ms;
-        assert!((last-(750.0+240_000.0/90.0)).abs()<0.000001);
-        let engine=super::GameEngine::new(course,super::GameSettings::default());
-        assert_eq!(engine.bpm_at(-251.0),120.0);
-        assert_eq!(engine.bpm_at(-250.0),90.0);
-        assert_eq!(engine.bpm_at(0.0),90.0,"tempo is already active during the delay before all notes");
-        assert_eq!(engine.bpm_at(last-0.001),90.0);
-        assert_eq!(engine.bpm_at(last),240.0,"a final tempo command needs no following note");
-    }
-
-    #[test]
-    fn tempo_queries_follow_branch_history_and_do_not_leak_between_courses() {
-        let song=crate::parse_with("BPM:120\nCOURSE:Oni\n#START\n0000,\n#BRANCHSTART p,50,80\n#N\n#BPMCHANGE 180\n0000,\n#E\n#BPMCHANGE 240\n0000,\n#M\n#BPMCHANGE 300\n0000,\n#BRANCHEND\n0000,\n#END\nCOURSE:Normal\n#START\n0000,\n#END\n", crate::ParseOptions::new("tempo.tja")).unwrap();
-        let course=song.courses.iter().find(|course|course.course==crate::CourseId::parse("Oni")).unwrap().clone();
-        assert_eq!(course.tempo_changes.len(),3);
-        assert_eq!(course.tempo_changes.iter().map(|event|(event.branch,event.segment_index)).collect::<Vec<_>>(),
-            [(0,0),(1,0),(2,0)]);
-        for (branch,bpm) in [(0,180.0),(1,240.0),(2,300.0)] {
-            let mut engine=super::GameEngine::new(course.clone(),super::GameSettings::default());
-            engine.branch_choices.push(branch);
-            assert_eq!(engine.bpm_at(1999.0),120.0);
-            assert_eq!(engine.bpm_at(2000.0),bpm);
-            assert_eq!(engine.bpm_at(5000.0),bpm,"retain the selected historical branch's last tempo");
-        }
-        let normal=song.courses.iter().find(|course|course.course==crate::CourseId::parse("Normal")).unwrap();
-        assert!(normal.tempo_changes.is_empty());
-    }
-
-    #[test]
-    fn tempo_changes_at_the_embedded_command_boundary() {
-        let song=crate::parse_with("BPM:120\nCOURSE:Oni\n#START\n0000\n#BPMCHANGE 240\n0000,\n#END\n", crate::ParseOptions::new("tempo.tja")).unwrap();
-        let course=song.courses[0].clone();
-        assert_eq!(course.tempo_changes[0].time_ms,1000.0);
-        let engine=super::GameEngine::new(course,super::GameSettings::default());
-        assert_eq!(engine.bpm_at(999.99),120.0);
-        assert_eq!(engine.bpm_at(1000.0),240.0);
-    }
-
-    #[test]
-    fn judge_scroll_follows_audio_time_interrupts_and_selected_branch() {
-        use crate::model::JPosScroll;
-        let event = |time_ms, duration, dx, dy, branch| JPosScroll {
-            time_ms,
-            move_duration_ms: duration,
-            delta_x: dx,
-            delta_y: dy,
-            direction: 1,
-            branch,
-            segment_index: -1,
-        };
-        let course = crate::model::TjaCourse {
-            jpos_scrolls: vec![
-                event(1000.0, 4000.0, 400.0, 200.0, -1),
-                event(2000.0, 1000.0, 900.0, 900.0, 1),
-                event(2000.0, 1000.0, -100.0, 50.0, -1),
-                event(3500.0, 0.0, 10.0, -20.0, -1),
-            ],
-            ..Default::default()
-        };
-        let engine = super::GameEngine::new(course, super::GameSettings::default());
-        assert_eq!(engine.judge_scroll_offset_at(999.0), (0.0, 0.0));
-        assert_eq!(engine.judge_scroll_offset_at(1500.0), (50.0, 25.0));
-        assert_eq!(engine.judge_scroll_offset_at(2000.0), (100.0, 50.0));
-        assert_eq!(engine.judge_scroll_offset_at(2500.0), (50.0, 75.0));
-        assert_eq!(engine.judge_scroll_offset_at(3000.0), (0.0, 100.0));
-        assert_eq!(engine.judge_scroll_offset_at(3500.0), (10.0, 80.0));
-        assert_eq!(engine.judge_scroll_offset_at(10000.0), (10.0, 80.0));
-        assert_eq!(
-            engine.judge_scroll_offset_at(1500.0),
-            (50.0, 25.0),
-            "rewind is deterministic"
-        );
-        assert_eq!(engine.judge_scroll_offset_at(f64::NAN), (0.0, 0.0));
-    }
-    use super::*;
-    use crate::model::TjaSong;
-    use crate::parser::parse_with;
-    use crate::parser::ParseOptions;
-
-    fn parse_min(text: &str) -> TjaSong {
-        parse_with(text, ParseOptions::new("engine.tja")).expect("parse")
-    }
-
-    #[test]
-    fn play_options_justice_changes_only_good_and_bad_windows() {
-        let chart = "BPM:120\nCOURSE:Oni\n#START\n1,\n#END\n";
-        for (mode, dt, expected) in [
-            (0, 50.0, Judge::Good),
-            (1, 50.0, Judge::Bad),
-            (2, 95.0, Judge::Good),
-            (1, 10.0, Judge::Perfect),
-            (2, 10.0, Judge::Perfect),
-        ] {
-            let mut engine = engine_for(
-                chart,
-                GameSettings {
-                    justice: mode,
-                    ..Default::default()
-                },
-            );
-            assert_eq!(engine.tap(dt, true), Some(expected));
-        }
-    }
-
-    #[test]
-    fn play_options_score_multiplier_matches_source_truncation_and_event_delta() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\nSCOREMODE:1\nSCOREINIT:450\nSCOREDIFF:0\n#START\n1,\n#END\n",
-            GameSettings {
-                score_multiplier: Some(0.6),
-                ..Default::default()
-            },
-        );
-        assert_eq!(engine.tap(0.0, true), Some(Judge::Perfect));
-        assert_eq!(engine.score(), 270);
-        let mut events = Vec::new();
-        engine.drain_judge_events(&mut events);
-        assert_eq!(events[0].score_delta, 270);
-    }
-
-    fn engine_for(text: &str, settings: GameSettings) -> GameEngine {
-        let song = parse_min(text);
-        let course = song.courses.into_iter().next().unwrap();
-        let mut engine = GameEngine::new(course, settings);
-        engine.start();
-        engine
-    }
-
-    #[test]
-    fn hard_gauge_ends_the_run_when_soul_gauge_reaches_zero() {
-        let mut engine = engine_for(
-            ".FORCEGAUGE:Hard\nBPM:60\nCOURSE:Oni\nLEVEL:10\n#START\n1111111111111111,\n#END\n",
-            GameSettings::default(),
-        );
-        engine.update(engine.course().notes.last().unwrap().time_ms + 200.0);
-        assert_eq!(engine.result().bad, engine.course().total_notes() as i64);
-        assert_eq!(engine.gauge(), 0.0);
-        assert!(engine.finished());
-        assert!(!engine.result().cleared);
-    }
-
-    #[test]
-    fn taps_score_and_combo_like_the_oracle() {
-        // One note every 2000ms; tap each exactly on time.
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\n1111,\n#END\n",
-            GameSettings::default(),
-        );
-        for k in 0..4 {
-            let t = k as f64 * 500.0;
-            let judge = engine.tap(t, true);
-            assert_eq!(judge, Some(Judge::Perfect), "tap {k}");
-        }
-        let result = engine.result();
-        assert_eq!(result.perfect, 4);
-        assert_eq!(result.max_combo, 4);
-        assert!(result.cleared);
-        assert!(result.all_perfect);
-    }
-
-    #[test]
-    fn dan_result_counters_keep_per_song_data_after_event_drains() {
-        let mut engine = engine_for(
-            "COURSE:Dan\nBPM:120\n#START\nEXAM1:g,70,80\n\
-             #NEXTSONG First,Artist,,first.ogg,350,80,9,2,true\n1111,\n\
-             #NEXTSONG Second,Artist,,second.ogg,350,80,10,4,false\n2222,\n#END\n",
-            GameSettings::default(),
-        );
-        let notes = engine.course().notes.clone();
-        let mut drained = Vec::new();
-        for note in notes {
-            let don = matches!(
-                note.kind,
-                NoteType::Don | NoteType::DonBig | NoteType::DonHand
-            );
-            assert_eq!(engine.tap(note.time_ms, don), Some(Judge::Perfect));
-            engine.drain_judge_events(&mut drained);
-            assert!(!drained.is_empty());
-        }
-
-        let songs = engine.result().dan_song_results;
-        assert_eq!(songs.len(), 2);
-        assert_eq!(songs[0].title, "First");
-        assert_eq!(songs[1].title, "Second");
-        for song in songs {
-            assert_eq!(song.perfect, 4);
-            assert_eq!(song.good, 0);
-            assert_eq!(song.bad, 0);
-            assert_eq!(song.max_combo, 4);
-            assert!(song.score > 0);
-        }
-    }
-
-    #[test]
-    fn dan_individual_exams_use_only_their_medley_segment() {
-        let mut engine = engine_for(
-            "COURSE:Dan\nBPM:120\n#START\n\
-             #NEXTSONG First,Artist,,first.ogg,350,80,9,2,true\n\
-             EXAM1:jp,4,8\n1111,\n\
-             #NEXTSONG Second,Artist,,second.ogg,350,80,10,4,false\n\
-             EXAM1:jp,4,8\n2222,\n#END\n",
-            GameSettings::default(),
-        );
-        let (first_start, first_end) = {
-            let first = &engine.course().dan_songs[0];
-            (first.start_time_ms, first.end_time_ms)
-        };
-        let first_notes: Vec<_> = engine
-            .course()
-            .notes
-            .iter()
-            .filter(|note| note.time_ms >= first_start && note.time_ms < first_end)
-            .map(|note| note.time_ms)
-            .collect();
-        assert_eq!(first_notes.len(), 4);
-        for time_ms in first_notes {
-            assert_eq!(engine.tap(time_ms, true), Some(Judge::Perfect));
-            engine.dan_judge_tick();
-        }
-        let end_ms = engine.course().chart_end_time_ms + 1_000.0;
-        engine.update(end_ms);
-        let exams = engine.result().dan_exam_results;
-        assert_eq!(exams.len(), 2);
-        assert_eq!(exams[0].value, 4.0);
-        assert_eq!(exams[1].value, 0.0);
-        assert_eq!(exams[0].status, DanExamStatus::Success);
-        assert_eq!(exams[1].status, DanExamStatus::Failure);
-    }
-
-    #[test]
-    fn dan_mine_exam_counts_hit_mines() {
-        let mut engine = engine_for(
-            "COURSE:Dan\nBPM:120\n#START\nEXAM1:jm,1,1\nC,\n#END\n",
-            GameSettings::default(),
-        );
-        assert_eq!(engine.tap(0.0, true), Some(Judge::Bad));
-        assert_eq!(engine.result().dan_exam_results[0].value, 1.0);
-    }
-
-    #[test]
-    fn kadon_pair_uses_opposite_sides_and_first_hit_timing() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
-            GameSettings::default(),
-        );
-        let note_id = engine.active_notes()[0].id;
-
-        assert_eq!(engine.tap(30.0, true), None);
-        assert!(engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.result().perfect, 0);
-        assert_eq!(engine.tap(79.0, false), Some(Judge::Good));
-        assert!(!engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.result().good, 1);
-        let mut events = Vec::new();
-        engine.drain_judge_events(&mut events);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, NoteType::Kadon);
-        assert_eq!(events[0].time_ms, 30.0);
-    }
-
-    #[test]
-    fn accepted_adlib_input_emits_a_sound_event_without_a_judgement() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\nF,\n#END\n",
-            GameSettings::default(),
-        );
-        assert_eq!(engine.tap(0.0, true), None);
-        let mut events = Vec::new();
-        engine.drain_judge_events(&mut events);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, NoteType::Adlib);
-        assert_eq!(events[0].time_ms, 0.0);
-    }
-
-    #[test]
-    fn kadon_same_side_hit_does_not_complete_and_wait_timeout_allows_miss() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
-            GameSettings::default(),
-        );
-        let note_id = engine.active_notes()[0].id;
-        assert_eq!(engine.tap(0.0, true), None);
-        assert_eq!(engine.tap(20.0, true), None);
-        assert!(engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.result().perfect, 0);
-
-        engine.update(50.0);
-        assert!(!engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.state_of(0), NoteState::Pending);
-        engine.update(109.0);
-        assert_eq!(engine.result().bad, 1);
-    }
-
-    #[test]
-    fn kadon_pair_timeout_boundary_is_exclusive() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\nG,\n#END\n",
-            GameSettings::default(),
-        );
-        let note_id = engine.active_notes()[0].id;
-        assert_eq!(engine.tap(0.0, true), None);
-        // Exactly 50ms times out the first press; this input starts a new wait.
-        assert_eq!(engine.tap(50.0, false), None);
-        assert!(engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.result().good, 0);
-        assert_eq!(engine.tap(99.0, true), Some(Judge::Good));
-        assert!(!engine.is_waiting_for_multi_hit(note_id));
-        assert_eq!(engine.result().good, 1);
-    }
-
-    #[test]
-    fn wrong_side_is_a_miss_and_breaks_combo() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\n22,\n#END\n",
-            GameSettings::default(),
-        );
-        assert_eq!(engine.tap(0.0, true), None); // kat note, don hit → no chip match
-        let judge = engine.tap(2000.0 + 900.0, true); // past bad window → auto miss first
-        assert_eq!(judge, None);
-        let result = engine.result();
-        assert_eq!(result.bad, 2);
-        assert!(!result.cleared);
-    }
-
-    #[test]
-    fn balloon_pops_after_required_hits() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\nBALLOON:4\n#START\n7,\n#END\n",
-            GameSettings::default(),
-        );
-        for k in 0..4 {
-            engine.tap(k as f64 * 100.0, true);
-        }
-        assert_eq!(engine.balloon_pop_count(), 1);
-        let result = engine.result();
-        assert_eq!(result.roll_hits, 4);
-    }
-
-    #[test]
-    fn balloon_ignores_blue_hits_in_taiko_mode_like_open_taiko() {
-        // NotesManager.IsAcceptRed admits generic balloons unconditionally,
-        // while IsAcceptBlue admits them only for Konga; blue inputs are
-        // no-ops against a balloon in Taiko mode.
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\nBALLOON:2\n#START\n7,\n#END\n",
-            GameSettings::default(),
-        );
-        engine.tap(100.0, false);
-        assert_eq!(engine.balloon_pop_count(), 0);
-        assert_eq!(engine.result().roll_hits, 0);
-        engine.tap(200.0, true);
-        engine.tap(300.0, true);
-        assert_eq!(engine.balloon_pop_count(), 1);
-        assert_eq!(engine.result().roll_hits, 2);
-    }
-
-    #[test]
-    fn autoplay_judges_everything_perfect_and_rolls() {
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\nBALLOON:2\n#START\n1157,\n#END\n",
-            GameSettings {
-                auto_play: true,
-                ..Default::default()
-            },
-        );
-        for t in (0..=2_500).step_by(16) {
-            engine.update(t as f64);
-        }
-        let result = engine.result();
-        assert_eq!(result.bad, 0);
-        assert!(result.roll_hits > 0);
-        assert_eq!(result.max_combo, 2);
-    }
-
-    #[test]
-    fn training_auto_resume_inside_roll_keeps_future_hits_without_catch_up() {
-        let chart="BPM:120\nCOURSE:Oni\n#START\n5000,\n0008,\n1000,\n#END\n";
-        let mut resumed=engine_for(chart,GameSettings::default());
-        resumed.training_seek(1000.0,true,0);resumed.update(1001.0);
-        assert_eq!(resumed.result().roll_hits,1,"an unfinished roll must survive resume");
-        assert_eq!(resumed.result().bad,0);
-        let mut live=engine_for(chart,GameSettings::default());
-        live.update(1000.0);live.training_live_options(true,None);live.update(1001.0);
-        assert_eq!(live.result().roll_hits,1,"turning auto on must not replay earlier roll hits");
-        live.update(1071.0);assert_eq!(live.result().roll_hits,2);
-        resumed.update(4001.0);assert_eq!(resumed.result().perfect,1);assert_eq!(resumed.result().bad,0);
-    }
-
-    #[test]
-    fn training_auto_finishes_remaining_balloon_without_a_past_hit_burst() {
-        let mut engine=engine_for("BPM:120\nCOURSE:Oni\nBALLOON:8\n#START\n7000,\n0008,\n1000,\n#END\n",GameSettings::default());
-        engine.training_seek(1000.0,true,0);engine.update(1001.0);
-        assert_eq!(engine.result().roll_hits,1);assert_eq!(engine.balloon_pop_count(),0);
-        engine.update(3499.0);assert_eq!(engine.result().roll_hits,8);assert_eq!(engine.balloon_pop_count(),1);
-    }
-
-    #[test]
-    fn autoplay_regular_roll_budget_matches_reference_frame_cadence() {
-        assert_eq!(autoplay_regular_roll_budget(1_108.491), 16);
-        assert_eq!(autoplay_regular_roll_budget(825.472), 12);
-        assert_eq!(autoplay_regular_roll_budget(259.434), 4);
-    }
-
-    #[test]
-    fn branch_choice_uses_accuracy_metrics() {
-        // Common measure hit perfectly → accuracy 100 ≥ 100 → master branch.
-        let mut engine = engine_for(
-            "BPM:120\nCOURSE:Oni\n#START\n11,\n0,\n#BRANCHSTART p,50,100\n#N\n11,\n#E\n22,\n#BRANCHEND\n#END\n",
-            GameSettings::default(),
-        );
-        // "11," is a 2-char measure: 1000ms per char at BPM 120.
-        engine.tap(0.0, true);
-        engine.tap(1000.0, true);
-        engine.update(2500.0);
-        assert_eq!(engine.current_branch(), 2);
-    }
-
-    #[test]
-    fn branch_decides_before_the_split_and_previews_the_current_route() {
-        let chart="BPM:120\nCOURSE:Oni\n#START\n1,\n0,\n#BRANCHSTART p,50,90\n#N\n1,\n#E\n2,\n#M\n3,\n#BRANCHEND\n#END\n";
-        for (hit, expected) in [(None,0),(Some(60.0),1),(Some(0.0),2)] {
-            let mut engine=engine_for(chart,GameSettings::default());
-            let point=&engine.course.branch_points[0];
-            assert_eq!((point.judge_time_ms,point.time_ms),(2000.0,4000.0));
-            assert!(engine.active_notes.iter().any(|n|n.time_ms==4000.0 && n.branch==0));
-            if let Some(t)=hit { engine.tap(t,true); }
-            engine.update(1999.0);
-            assert!(engine.branch_choices.is_empty());
-            engine.update(2000.0);
-            assert_eq!(engine.branch_choices,[expected]);
-            assert!(engine.active_notes.iter().any(|n|n.time_ms==4000.0 && n.branch==expected));
-            assert!(!engine.active_notes.iter().any(|n|n.time_ms==4000.0 && n.branch!=expected));
-        }
-    }
-
-    #[test]
-    fn roll_branch_waits_for_the_roll_end() {
-        let mut engine=engine_for("BPM:120\nCOURSE:Oni\n#START\n5008,\n#BRANCHSTART r,1,2\n#N\n1,\n#E\n2,\n#M\n3,\n#BRANCHEND\n#END\n",GameSettings::default());
-        assert_eq!(engine.course.branch_points[0].judge_time_ms,1500.0);
-        engine.tap(1000.0,true); engine.tap(1400.0,true);
-        assert!(engine.branch_choices.is_empty());
-        engine.update(1500.0);
-        assert_eq!(engine.branch_choices,[2]);
-    }
-
-    #[test]
-    fn mada_saitama_2000_authored_branches_and_levelhold() {
-        let chart=crate::decode(include_bytes!("../../difftest/fixtures/real_mada_saitama_2000.tja"));
-        let song=parse_min(&chart);
-        for course in song.courses.iter().filter(|c| (0..=3).contains(&c.course.index)) {
-            for autoplay in [false,true] {
-                let mut engine=GameEngine::new(course.clone(),GameSettings{auto_play:autoplay,..Default::default()});
-                engine.start();
-                let mut t=-3000.0;
-                while t<course.chart_end_time_ms+2000.0 {engine.update(t);t+=5.0;}
-                assert_eq!(engine.branch_choices,if autoplay {vec![0,2,2]} else {vec![0,0,0]});
-                assert_eq!(engine.count_bad==0,autoplay);
-                assert!(course.branch_points.iter().all(|p|p.judge_time_ms<=p.time_ms));
-                let mut jumped=GameEngine::new(course.clone(),GameSettings{auto_play:autoplay,..Default::default()});
-                jumped.start();
-                jumped.update(course.chart_end_time_ms+2000.0);
-                assert_eq!(jumped.branch_choices,engine.branch_choices,"course {} large jump",course.course.index);
-                assert_eq!(jumped.counters(),engine.counters(),"course {} large jump",course.course.index);
-            }
-        }
-    }
-}
+mod tests;

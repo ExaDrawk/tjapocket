@@ -1,4 +1,4 @@
-//! Single-producer / single-consumer PCM frame ring (PLAN #12:
+//! Single-producer / single-consumer PCM frame ring (
 //! decode thread → ring → realtime callback). The callback side never
 //! allocates, locks or logs; it only drains.
 //!

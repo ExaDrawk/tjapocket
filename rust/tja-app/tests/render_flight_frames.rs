@@ -35,9 +35,13 @@ fn write_bmp(path: &Path, pixels: &[u32], width: usize, height: usize) {
 fn render_ctboxopen_flight_frames() {
     let skin_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+    if !skin_dir.is_dir() {
+        eprintln!("skip: open-taiko skin is not present");
+        return;
+    }
     let out_dir =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/session-2026-09-30");
-    let entries: Vec<tja_app::select_session::SelectEntry> = (0..9)
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/build/verification/flight-frames");
+    let mut entries: Vec<tja_app::select_session::SelectEntry> = (0..9)
         .map(|index| tja_app::select_session::SelectEntry {
             metadata: Default::default(),
             title: format!("Song {index}"),
@@ -58,11 +62,21 @@ fn render_ctboxopen_flight_frames() {
             rank_ceilings: [0; 5],
             maker: String::new(),
             dan_songs: Vec::new(),
+            level_decimal: None,
+            dan_tick: 0,
+            dan_tick_color: Default::default(),
         })
         .collect();
+    // HideEmptyFolders keeps a folder only while a chart of this view lives in
+    // it, so the folder gets one (not shown at the root, only after entering).
+    let mut inner = entries[0].clone();
+    inner.title = "Folder Song".into();
+    inner.path = "/songs/box/inner.tja".into();
+    entries.push(inner);
     // Root list: 9 songs, the folder at index 9, then Random (11 nodes).
-    let folders = vec![tja_library::BoxRecord { font_color: None,
-            box_character: "0".into(),
+    let folders = vec![tja_library::BoxRecord {
+        font_color: None,
+        box_character: "0".into(),
         path: "/songs/box".into(),
         title: "交換フォルダ".into(),
         genre: "アニメ".into(),
@@ -74,7 +88,19 @@ fn render_ctboxopen_flight_frames() {
         tja_app::select_session::SelectSession::new_with_boxes(&skin_dir, entries, folders);
     session.attach_save(std::sync::Arc::new(std::sync::Mutex::new({
         let mut store = ScoreStore::default();
-        store.record_result("/songs/song0.tja", 3, 5, 990_000, 200, 0, 0, 0, true, false, 1_000_000);
+        store.record_result(
+            "/songs/song0.tja",
+            3,
+            5,
+            990_000,
+            200,
+            0,
+            0,
+            0,
+            true,
+            false,
+            1_000_000,
+        );
         store
     })));
     let mut now_ms = 0.0f64;

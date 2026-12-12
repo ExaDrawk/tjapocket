@@ -9,6 +9,10 @@ use tja_skin::GameplaySpriteTexture as T;
 fn overlapping_judgements_reach_cpu_and_hardware_with_the_same_jpos_origin() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = workspace.join("app/src/main/assets/skins/jpn-nijiiro");
+    if !root.is_dir() {
+        eprintln!("skip: the jpn-nijiiro asset is not present");
+        return;
+    }
     let layout = fs::read_to_string(root.join("TjaPocketGameplay.ini")).unwrap();
     let mut game = Session::new_with_skin(
         "BPM:120\nCOURSE:Oni\n#START\n#JPOSSCROLL 0 40 1\n1111111111111111,\n0000,\n#END",
@@ -53,7 +57,9 @@ fn overlapping_judgements_reach_cpu_and_hardware_with_the_same_jpos_origin() {
         .write_hardware_sprites(&snapshot, &mut buffer, false, false)
         .unwrap();
     let wire = buffer[..count * NOTE_SPRITE_STRIDE]
-        .chunks_exact(NOTE_SPRITE_STRIDE)
+        .as_chunks::<NOTE_SPRITE_STRIDE>()
+        .0
+        .iter()
         .filter(|command| command[0] == T::JudgePopup as u16 as f32)
         .collect::<Vec<_>>();
     assert_eq!(wire.len(), 2);

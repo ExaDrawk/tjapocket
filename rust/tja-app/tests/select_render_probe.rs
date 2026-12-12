@@ -17,7 +17,7 @@ fn profile_akira_difficulty_entry() {
     let skin =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/akira-nijiiro");
     let entry = SelectEntry {
-            metadata: Default::default(),
+        metadata: Default::default(),
         title: "cityscape".into(),
         subtitle: "Kobaryo".into(),
         genre: "ゲームミュージック".into(),
@@ -29,9 +29,12 @@ fn profile_akira_difficulty_entry() {
         preimage: None,
         levels: [3, 4, 6, 6, -1],
         bpms: [190; 3],
-            rank_ceilings: [0; 5],
+        rank_ceilings: [0; 5],
         maker: String::new(),
         dan_songs: Vec::new(),
+        level_decimal: None,
+        dan_tick: 0,
+        dan_tick_color: Default::default(),
     };
     let stage = Arc::new(Mutex::new(SelectSession::new(&skin, vec![entry; 6])));
     let mut difficulty = DifficultySession::new_with_genre(
@@ -95,6 +98,9 @@ fn select_render_terminates_with_save_attached() {
             rank_ceilings: [0; 5],
             maker: String::new(),
             dan_songs: Vec::new(),
+            level_decimal: None,
+            dan_tick: 0,
+            dan_tick_color: Default::default(),
         },
         tja_app::select_session::SelectEntry {
             metadata: Default::default(),
@@ -112,6 +118,9 @@ fn select_render_terminates_with_save_attached() {
             rank_ceilings: [0; 5],
             maker: String::new(),
             dan_songs: Vec::new(),
+            level_decimal: None,
+            dan_tick: 0,
+            dan_tick_color: Default::default(),
         },
     ];
     let mut session = tja_app::select_session::SelectSession::new(&skin_dir, entries);
@@ -126,7 +135,9 @@ fn select_render_terminates_with_save_attached() {
         50,
         0,
         false,
-        false, 1_000_000);
+        false,
+        1_000_000,
+    );
     session.attach_save(store);
 
     let mut pixels = vec![0u32; 960 * 540];

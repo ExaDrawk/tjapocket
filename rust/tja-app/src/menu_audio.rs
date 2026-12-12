@@ -77,6 +77,8 @@ pub struct MenuAudio {
     intro: Option<Arc<DecodedAudio>>,
     loop_audio: Option<Arc<DecodedAudio>>,
     dan_select: Option<Arc<DecodedAudio>>,
+    /// `Modules/Stages/dan_select/Sounds/tick.ogg`: a wooden tok for each bar the list reveals.
+    dan_tick: Option<Arc<DecodedAudio>>,
     tower_select: Option<Arc<DecodedAudio>>,
     effects: Vec<Option<Arc<DecodedAudio>>>,
     bgm: Option<Voice>,
@@ -103,27 +105,28 @@ pub struct MenuAudio {
     filled_frames: u64,
 }
 
-fn decode_file(path: &Path) -> Option<Arc<DecodedAudio>> {
-    let bytes = std::fs::read(path).ok()?;
-    match tja_audio::decode_audio(&bytes) {
-        Ok(audio) => Some(Arc::new(audio.resampled_to(SAMPLE_RATE))),
-        Err(error) => {
-            eprintln!("TjaMenuAudio decode {}: {error}", path.display());
-            None
-        }
-    }
-}
-
 impl MenuAudio {
     pub fn settings(&mut self, music: f32, effects: f32, voice: bool) {
-        self.music_gain = if music.is_finite() { music.clamp(0.0,1.0) } else { 1.0 };
-        self.effects_gain = if effects.is_finite() { effects.clamp(0.0,1.0) } else { 1.0 };
+        self.music_gain = if music.is_finite() {
+            music.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.effects_gain = if effects.is_finite() {
+            effects.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.voice_enabled = voice;
     }
     pub fn load(skin: &Path) -> Arc<Mutex<Self>> {
         let (sender, receiver) = mpsc::sync_channel::<PreviewRequest>(1);
         let menu = Arc::new(Mutex::new(Self {
-            config_audio: crate::skin_audio::load_skin_audio(skin,"Sounds/BGM/Config",SAMPLE_RATE),
+            config_audio: crate::skin_audio::load_skin_audio(
+                skin,
+                "Sounds/BGM/Config",
+                SAMPLE_RATE,
+            ),
             intro: crate::skin_audio::load_skin_audio(
                 skin,
                 "Sounds/BGM/SongSelect_Start",
@@ -139,6 +142,11 @@ impl MenuAudio {
                 "Sounds/Dan/DanSelectBGM",
                 SAMPLE_RATE,
             ),
+            dan_tick: crate::skin_audio::load_skin_audio(
+                skin,
+                "Modules/Stages/dan_select/Sounds/tick.ogg",
+                SAMPLE_RATE,
+            ),
             tower_select: crate::skin_audio::load_skin_audio(skin, "Sounds/Tower/BGM", SAMPLE_RATE),
             // Indices match the JNI event codes. DiffSelect is the legacy
             // generic voice; absent files remain absent in current skins.
@@ -151,7 +159,8 @@ impl MenuAudio {
                 "DiffSelect",
                 "SongSelect",
                 "Error",
-                "Skip",            ]
+                "Skip",
+            ]
             .iter()
             .map(|name| {
                 crate::skin_audio::load_stage_sound(skin, &format!("Sounds/{name}"), SAMPLE_RATE)
@@ -209,7 +218,10 @@ impl MenuAudio {
                             .ok()
                         });
                     let voice = headers.and_then(|song| {
-                        let audio = decode_file(Path::new(&request.selection.audio))?;
+                        let audio = crate::skin_audio::load_audio_file(
+                            Path::new(&request.selection.audio),
+                            SAMPLE_RATE,
+                        )?;
                         let start_ms = song.demo_start_ms.unwrap_or(0.0);
                         let start = if start_ms.is_finite() {
                             (start_ms.max(0.0) * SAMPLE_RATE as f64 / 1000.0) as usize
@@ -220,7 +232,7 @@ impl MenuAudio {
                             audio,
                             start,
                             true,
-                            song.song_volume.clamp(0, 100) as f32 / 100.0,
+                            song.song_volume.clamp(0, tja_core::model::MAX_SONG_VOL) as f32 / 100.0,
                         )
                     });
                     let mut menu = menu.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,9 +297,15 @@ impl MenuAudio {
                     self.settled = false;
                     self.selected_at = Instant::now();
                     self.voices.clear();
-                    self.automation = Automation { started: Instant::now(), initial: 100, fade_out: false };
+                    self.automation = Automation {
+                        started: Instant::now(),
+                        initial: 100,
+                        fade_out: false,
+                    };
                 }
-                if self.stage != 1 && (self.stage != 0 || !self.intro_played) { self.play_effect(6); }
+                if self.stage != 1 && (self.stage != 0 || !self.intro_played) {
+                    self.play_effect(6);
+                }
                 self.stage = 0;
                 self.difficulty_at = None;
             }
@@ -314,13 +332,20 @@ impl MenuAudio {
                 self.play_effect(if code == 7 { 3 } else { 2 });
             }
             9 | 10 => {
-                self.stage=if code==9 {3}else{0};
-                self.preview=None;self.bgm=None;self.generation=self.generation.wrapping_add(1);
-                self.requested=false;self.selected_at=Instant::now();self.voices.clear();
-                self.bgm_enabled=true;self.difficulty_at=None;
+                self.stage = if code == 9 { 3 } else { 0 };
+                self.preview = None;
+                self.bgm = None;
+                self.generation = self.generation.wrapping_add(1);
+                self.requested = false;
+                self.selected_at = Instant::now();
+                self.voices.clear();
+                self.bgm_enabled = true;
+                self.difficulty_at = None;
             }
             11 => self.play_effect(7),
             12 => self.play_effect(8),
+            // The dan list's `Sounds/tick.ogg` (standard_dan.lua's `snd_tick`).
+            13 => self.play_dan_tick(),
             _ => {}
         }
     }
@@ -382,8 +407,22 @@ impl MenuAudio {
         ]
     }
 
+    fn play_dan_tick(&mut self) {
+        let Some(audio) = self.dan_tick.clone() else {
+            return;
+        };
+        if self.voices.len() >= 16 {
+            self.voices.remove(0);
+        }
+        if let Some(voice) = Voice::new(audio, 0, false, self.effects_gain) {
+            self.voices.push(voice);
+        }
+    }
+
     fn play_effect(&mut self, index: usize) {
-        if (4..=6).contains(&index) && !self.voice_enabled { return; }
+        if (4..=6).contains(&index) && !self.voice_enabled {
+            return;
+        }
         let Some(audio) = self.effects.get(index).and_then(Clone::clone) else {
             return;
         };
@@ -397,7 +436,8 @@ impl MenuAudio {
 
     /// Keeps a reusable JNI buffer. No file IO or decode on the audio thread.
     pub fn fill(&mut self, samples: usize) -> &[i16] {
-        if self.stage != 2 && self.stage != 3
+        if self.stage != 2
+            && self.stage != 3
             && self.settled
             && !self.requested
             && self.selected_at.elapsed() >= PREVIEW_WAIT
@@ -423,21 +463,25 @@ impl MenuAudio {
         self.pcm.resize(samples, 0);
         self.pcm.fill(0);
         let loop_gain = self.automation.level() as f32 / 100.0;
-        for output in self.pcm.chunks_exact_mut(2) {
+        for output in self.pcm.as_chunks_mut::<2>().0.iter_mut() {
             if self.stage != 2 && self.bgm_enabled && self.preview.is_none() && self.bgm.is_none() {
-                let (audio, looping) = if self.stage==3 {(self.config_audio.clone(),true)} else {match self.select_mode {
-                    1 => (self.dan_select.clone(), true),
-                    2 => (self.tower_select.clone(), true),
-                    _ if !self.intro_played => {
-                        self.intro_played = true;
-                        if self.intro.is_some() {
-                            (self.intro.clone(), false)
-                        } else {
-                            (self.loop_audio.clone(), true)
+                let (audio, looping) = if self.stage == 3 {
+                    (self.config_audio.clone(), true)
+                } else {
+                    match self.select_mode {
+                        1 => (self.dan_select.clone(), true),
+                        2 => (self.tower_select.clone(), true),
+                        _ if !self.intro_played => {
+                            self.intro_played = true;
+                            if self.intro.is_some() {
+                                (self.intro.clone(), false)
+                            } else {
+                                (self.loop_audio.clone(), true)
+                            }
                         }
+                        _ => (self.loop_audio.clone(), true),
                     }
-                    _ => (self.loop_audio.clone(), true),
-                }};
+                };
                 if let Some(audio) = audio {
                     self.bgm = Voice::new(audio, 0, looping, 1.0);
                     self.bgm_looping = looping;
@@ -451,7 +495,7 @@ impl MenuAudio {
             };
             if let Some(voice) = source {
                 if let Some(value) = voice.next() {
-                    mixed = [value[0]*self.music_gain, value[1]*self.music_gain];
+                    mixed = [value[0] * self.music_gain, value[1] * self.music_gain];
                     if self.preview.is_none() && self.bgm_looping {
                         mixed[0] *= loop_gain;
                         mixed[1] *= loop_gain;
@@ -497,7 +541,12 @@ pub fn install(handle: i64, skin: &Path) {
     *MENU.lock().unwrap_or_else(|e| e.into_inner()) = Some((handle, menu));
 }
 
-pub fn owner()->i64 {MENU.lock().unwrap_or_else(|e|e.into_inner()).as_ref().map_or(0,|(owner,_)|*owner)}
+pub fn owner() -> i64 {
+    MENU.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |(owner, _)| *owner)
+}
 
 pub fn get(handle: i64) -> Option<Arc<Mutex<MenuAudio>>> {
     MENU.lock()
@@ -525,32 +574,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_config_uses_config_bgm_without_song_preview_and_returns_to_select(){
-        let mut menu=audio();
-        menu.config_audio=Some(Arc::new(DecodedAudio{samples:vec![0.25;480],channels:2,sample_rate:SAMPLE_RATE}));
+    fn native_config_uses_config_bgm_without_song_preview_and_returns_to_select() {
+        let mut menu = audio();
+        menu.config_audio = Some(Arc::new(DecodedAudio {
+            samples: vec![0.25; 480],
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+        }));
         menu.event(9);
-        assert_eq!(menu.stage,3);
-        assert!(menu.fill(8).iter().all(|value|*value>0));
+        assert_eq!(menu.stage, 3);
+        assert!(menu.fill(8).iter().all(|value| *value > 0));
         assert!(menu.preview.is_none());
-        menu.event(10);assert_eq!(menu.stage,0);assert!(menu.bgm.is_none());
+        menu.event(10);
+        assert_eq!(menu.stage, 0);
+        assert!(menu.bgm.is_none());
     }
 
     #[test]
     fn music_effects_and_voice_settings_are_independent() {
-        let mut menu=audio();
-        menu.settings(0.0,1.0,false);
-        assert!(menu.fill(8).iter().all(|sample|*sample==0));
-        assert_eq!(menu.preview.as_ref().unwrap().frame,4);
-        let sound=Some(Arc::new(DecodedAudio { samples:vec![0.5;32],channels:2,sample_rate:SAMPLE_RATE }));
-        menu.effects=vec![sound;6];
+        let mut menu = audio();
+        menu.settings(0.0, 1.0, false);
+        assert!(menu.fill(8).iter().all(|sample| *sample == 0));
+        assert_eq!(menu.preview.as_ref().unwrap().frame, 4);
+        let sound = Some(Arc::new(DecodedAudio {
+            samples: vec![0.5; 32],
+            channels: 2,
+            sample_rate: SAMPLE_RATE,
+        }));
+        menu.effects = vec![sound; 6];
         menu.play_effect(5);
-        assert!(menu.voices.is_empty(),"disabled announcer voice must not be queued");
+        assert!(
+            menu.voices.is_empty(),
+            "disabled announcer voice must not be queued"
+        );
         menu.play_effect(0);
-        assert!(menu.fill(8).iter().any(|sample|*sample!=0),"effects remain audible with muted music");
-        menu.settings(1.0,0.0,true);
-        menu.voices.clear();menu.play_effect(5);
-        assert_eq!(menu.voices.len(),1,"enabled voice is available");
-        assert_eq!(menu.voices[0].gain,0.0);
+        assert!(
+            menu.fill(8).iter().any(|sample| *sample != 0),
+            "effects remain audible with muted music"
+        );
+        menu.settings(1.0, 0.0, true);
+        menu.voices.clear();
+        menu.play_effect(5);
+        assert_eq!(menu.voices.len(), 1, "enabled voice is available");
+        assert_eq!(menu.voices[0].gain, 0.0);
     }
 
     fn audio() -> MenuAudio {
@@ -560,6 +626,7 @@ mod tests {
             intro: None,
             loop_audio: None,
             dan_select: None,
+            dan_tick: None,
             tower_select: None,
             effects: Vec::new(),
             bgm: None,
@@ -620,7 +687,10 @@ mod tests {
         menu.decoder = sender;
         menu.selected_at = Instant::now() - PREVIEW_WAIT;
         menu.fill(8);
-        assert!(menu.requested, "the same selected chart must be decoded again after gameplay");
+        assert!(
+            menu.requested,
+            "the same selected chart must be decoded again after gameplay"
+        );
     }
 
     #[test]
@@ -658,17 +728,17 @@ mod tests {
 
     #[test]
     fn repeated_shared_selection_updates_settling_without_restarting_the_voice() {
-        let mut menu=audio();
-        let selected=Arc::clone(menu.selection.as_ref().unwrap());
-        menu.settled=false;
-        menu.observe(Some(Arc::clone(&selected)),true);
+        let mut menu = audio();
+        let selected = Arc::clone(menu.selection.as_ref().unwrap());
+        menu.settled = false;
+        menu.observe(Some(Arc::clone(&selected)), true);
         assert!(menu.settled && menu.preview.is_some());
-        assert_eq!(menu.generation,0);
-        assert!(Arc::ptr_eq(&selected,menu.selection.as_ref().unwrap()));
+        assert_eq!(menu.generation, 0);
+        assert!(Arc::ptr_eq(&selected, menu.selection.as_ref().unwrap()));
         menu.fill(8);
-        assert_eq!(menu.preview.as_ref().unwrap().frame,4);
-        menu.observe(Some(selected),true);
-        assert_eq!(menu.preview.as_ref().unwrap().frame,4);
+        assert_eq!(menu.preview.as_ref().unwrap().frame, 4);
+        menu.observe(Some(selected), true);
+        assert_eq!(menu.preview.as_ref().unwrap().frame, 4);
     }
 
     #[test]

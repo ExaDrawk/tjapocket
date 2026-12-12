@@ -1,4 +1,4 @@
-//! Host evidence for the same saved-record path used by Android song select.
+//! Host check for the same saved-record path used by Android song select.
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -23,10 +23,22 @@ fn saved_score_ranks_draw_in_nijiiro_and_simple_select() {
             let path = format!("/rank-fixture/{tier}.tja");
             store.record_result(&path, 3, 5, score, 100, 0, 0, 0, true, false, 1_000_000);
             for extra in 1..rank_counts[tier] {
-                store.record_result(&format!("/rank-fixture/{tier}-{extra}.tja"), 3, 5, score, 100, 0, 0, 0, true, false, 1_000_000);
+                store.record_result(
+                    &format!("/rank-fixture/{tier}-{extra}.tja"),
+                    3,
+                    5,
+                    score,
+                    100,
+                    0,
+                    0,
+                    0,
+                    true,
+                    false,
+                    1_000_000,
+                );
             }
             SelectEntry {
-            metadata: Default::default(),
+                metadata: Default::default(),
                 title: format!("Score Rank {}", tier + 1),
                 subtitle: score.to_string(),
                 genre: "ポップス".into(),
@@ -38,9 +50,12 @@ fn saved_score_ranks_draw_in_nijiiro_and_simple_select() {
                 preimage: None,
                 levels: [1, 2, 3, 5, -1],
                 bpms: [120; 3],
-            rank_ceilings: [0; 5],
+                rank_ceilings: [0; 5],
                 maker: String::new(),
                 dan_songs: vec![],
+                level_decimal: None,
+                dan_tick: 0,
+                dan_tick_color: Default::default(),
             }
         })
         .collect::<Vec<_>>();
@@ -55,7 +70,9 @@ fn saved_score_ranks_draw_in_nijiiro_and_simple_select() {
         1,
         0,
         true,
-        false, 1_000_000);
+        false,
+        1_000_000,
+    );
     assert_eq!(store.hud_counts(5).score_rank_counts, rank_counts);
     assert_eq!(store.hud_counts(1).score_rank_counts, [0; 7]);
     let store = Arc::new(Mutex::new(store));
@@ -67,12 +84,14 @@ fn saved_score_ranks_draw_in_nijiiro_and_simple_select() {
         select.attach_save(Arc::clone(&store));
         let mut pixels = vec![0; 1280 * 720];
         let mut rank_board = None;
-        for tier in 0..7 {
+        for (tier, &score) in scores.iter().enumerate().take(7) {
             // Select the fixture explicitly: a cursor walk can visit Random
             // Song and silently leave one of the seven rank rows untested.
             select.set_search_query(&format!("Score Rank {}", tier + 1));
             assert!(select.selected_detail().unwrap().starts_with(&format!(
-                "Score Rank {}\n{}\n", tier + 1, scores[tier]
+                "Score Rank {}\n{}\n",
+                tier + 1,
+                score
             )));
             let epoch = 10_000.0 + tier as f64 * 2000.0;
             select.render(&mut pixels, 1280, 720, epoch);
@@ -85,7 +104,11 @@ fn saved_score_ranks_draw_in_nijiiro_and_simple_select() {
                     .flat_map(|y| pixels[y * 1280 + 30..y * 1280 + 215].iter().copied())
                     .collect::<Vec<_>>();
                 if let Some(reference) = &rank_board {
-                    assert!(&board == reference, "rank board changed at tier {}", tier + 1);
+                    assert!(
+                        &board == reference,
+                        "rank board changed at tier {}",
+                        tier + 1
+                    );
                 } else {
                     rank_board = Some(board);
                 }

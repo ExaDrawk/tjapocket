@@ -411,7 +411,7 @@ fn rust_parser_matches_audited_reference_goldens() {
             if p.is_file() {
                 let name = p.file_name().unwrap().to_string_lossy().into_owned();
                 // This fixture is a short visual/result-screen probe, not a
-                // Kotlin-oracle chart fixture.
+                // Kotlin implementation chart fixture.
                 (name != "visual_clear.tja").then_some(name)
             } else {
                 None
@@ -462,12 +462,25 @@ fn rust_parser_matches_audited_reference_goldens() {
             continue;
         }
         // A checked-in OpenTaiko result overrides a known behavior where the
-        // historical Kotlin oracle differs from the pinned source.
-        let golden = if opentaiko_golden.is_file() {
+        // historical Kotlin implementation differs from the pinned source.
+        // Dan feature expectations are kept separately and follow the pinned
+        // 0.7.0.7 CTja.cs #NEXTSONG timing (6200 + MusicPreTimeMs 2500 at every
+        // boundary, the opening one included), not the older Kotlin recording.
+        let dan_golden = root
+            .join("rust/difftest/goldens-dan")
+            .join(format!("{name}.golden"));
+        let golden = if dan_golden.is_file() {
+            dan_golden
+        } else if opentaiko_golden.is_file() {
             opentaiko_golden
         } else {
             legacy_golden
         };
+        // Goldens derived from supplied real charts are not shipped with the
+        // source tree; skip those fixtures when the golden is absent.
+        if name.starts_with("real_") && !golden.is_file() {
+            continue;
+        }
         let expected = fs::read_to_string(&golden).unwrap_or_else(|_| {
             panic!("missing golden for {name}; regenerate via gradle -Dgolden.update=true")
         });

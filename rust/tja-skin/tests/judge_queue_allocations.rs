@@ -5,6 +5,10 @@ mod allocations;
 #[test]
 fn queued_judgement_sprite_sampling_allocates_nothing() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+    if !root.is_dir() {
+        eprintln!("skip: the open-taiko asset is not present");
+        return;
+    }
     let skin = tja_skin::GameSkin::load(&root).unwrap();
     let mut scene = tja_render::SceneState::empty();
     scene.judge_popups = (0..64)

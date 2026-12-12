@@ -74,7 +74,7 @@ fn rank_ceiling_follows_the_chart_through_gameplay_save_and_select() {
     );
     let loaded = Arc::new(Mutex::new(ScoreStore::load(&save)));
     let entry = SelectEntry {
-            metadata: Default::default(),
+        metadata: Default::default(),
         title: metadata.title.clone(),
         subtitle: String::new(),
         genre: String::new(),
@@ -89,6 +89,9 @@ fn rank_ceiling_follows_the_chart_through_gameplay_save_and_select() {
         rank_ceilings: [0, 0, 0, result.rank_ceiling, 0],
         maker: String::new(),
         dan_songs: vec![],
+        level_decimal: None,
+        dan_tick: 0,
+        dan_tick_color: Default::default(),
     };
     let skin =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/pocket-simple");
@@ -141,5 +144,7 @@ fn rank_ceiling_follows_the_chart_through_gameplay_save_and_select() {
     }
     fs::remove_file(chart).unwrap();
     fs::remove_file(save).unwrap();
+    // the score store's totals sidecar, written beside the score file
+    let _ = fs::remove_file(root.join("score_totals.txt"));
     fs::remove_dir(root).unwrap();
 }

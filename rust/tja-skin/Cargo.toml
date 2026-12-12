@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
 mlua = { version = "0.12.1", default-features = false, features = ["lua54", "vendored", "send"] }
 png = "0.17"
 serde_json = "1.0"

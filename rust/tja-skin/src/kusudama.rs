@@ -1,5 +1,7 @@
 //! Regular 1P CActImplBalloon/KusudamaScript lifecycle. Skin pixels/scripts stay intact.
-use crate::lua::{trim_texture_cache, LuaDrawCommand, LuaScript, LuaScriptError, ResolvedLuaDraw, TextureMetadata};
+use crate::lua::{
+    trim_texture_cache, LuaDrawCommand, LuaScript, LuaScriptError, ResolvedLuaDraw, TextureMetadata,
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -22,8 +24,18 @@ pub(crate) struct KusudamaSkin {
 }
 
 impl KusudamaSkin {
+    #[allow(dead_code)]
     pub fn new(dir: &Path) -> Option<Self> {
-        let path = dir.join("Graphics/5_Game/11_Balloon/Kusudama/Script.lua");
+        let packs =
+            super::PackFiles::for_pack(&dir.join("Graphics/5_Game/Notes Skin (Taiko)"), None);
+        Self::new_with_pack(dir, &packs)
+    }
+
+    pub fn new_with_pack(dir: &Path, packs: &super::PackFiles) -> Option<Self> {
+        let folder = packs
+            .dir("Kusudama")
+            .unwrap_or_else(|| dir.join("Graphics/5_Game/11_Balloon/Kusudama"));
+        let path = folder.join("Script.lua");
         path.is_file().then(|| Self {
             path,
             script: None,
@@ -84,10 +96,13 @@ impl KusudamaSkin {
         let script = self.script.as_ref().unwrap();
         // Includes AddGraph entries that are invisible until a later phase.
         let names = self.metadata.keys().cloned().collect::<Vec<_>>();
-        let mut assets = names.into_iter().map(|filename| {
-            let path = crate::lua::resolve_asset_path(script.script_dir(), &filename)?;
-            Ok((filename, path))
-        }).collect::<Result<Vec<_>, LuaScriptError>>()?;
+        let mut assets = names
+            .into_iter()
+            .map(|filename| {
+                let path = crate::lua::resolve_asset_path(script.script_dir(), &filename)?;
+                Ok((filename, path))
+            })
+            .collect::<Result<Vec<_>, LuaScriptError>>()?;
         assets.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(assets)
     }
@@ -98,7 +113,10 @@ impl KusudamaSkin {
         visit: impl for<'a> FnMut(ResolvedLuaDraw<'a, TextureMetadata>),
     ) -> Result<(), LuaScriptError> {
         self.script.as_ref().unwrap().visit_metadata_draws(
-            &self.commands, scale, &mut self.metadata, visit,
+            &self.commands,
+            scale,
+            &mut self.metadata,
+            visit,
         )
     }
 
@@ -174,17 +192,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_pack_kusudama_folder_uses_the_same_skins_legacy_folder() {
+        let root = std::env::temp_dir().join(format!("tja-pack-kusu-{}", std::process::id()));
+        let pack = root.join("Graphics/5_Game/Notes Skin (Taiko)/1");
+        let legacy = root.join("Graphics/5_Game/11_Balloon/Kusudama");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("Script.lua"), "function init() end").unwrap();
+        assert!(KusudamaSkin::new(&root).unwrap().path.starts_with(&legacy));
+        std::fs::create_dir_all(pack.join("Kusudama")).unwrap();
+        assert!(
+            KusudamaSkin::new(&root).is_none(),
+            "an existing pack folder takes precedence"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn current_world_uses_the_pack_kusudama_script_and_lifecycle() {
+        let Some(path) = std::env::var_os("TJA_POCKET_CURRENT_WORLD_SKIN") else {
+            return;
+        };
+        let mut effect =
+            KusudamaSkin::new(Path::new(&path)).expect("current pack has a kusudama script");
+        assert!(effect
+            .path
+            .ends_with("Notes Skin (Taiko)/1/Kusudama/Script.lua"));
+        let assets = effect.gpu_assets().unwrap();
+        assert!(assets.iter().any(|(name, _)| name == "Kusudama.png"));
+        let mut cue = KusudamaDraw {
+            note_id: 1,
+            start_time_ms: 0.0,
+            now_ms: 0.0,
+            outcome: None,
+        };
+        effect.update(cue, 50.0, false, 120.0).unwrap();
+        cue.now_ms = 500.0;
+        assert!(effect.update(cue, 50.0, false, 120.0).unwrap());
+        cue.now_ms = 800.0;
+        cue.outcome = Some((true, 700.0));
+        assert!(effect.update(cue, 50.0, false, 120.0).unwrap());
+    }
+
+    #[test]
     fn original_kusudama_gpu_commands_do_not_decode_pixels() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../app/src/main/assets/open-taiko");
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+        if !root.is_dir() {
+            eprintln!("skip: the open-taiko asset is not present");
+            return;
+        }
         let mut effect = KusudamaSkin::new(&root).unwrap();
         let start = std::time::Instant::now();
         let assets = effect.gpu_assets().unwrap();
         assert!(!assets.is_empty());
         assert!(assets.iter().any(|(name, _)| name == "Effect_0.png"));
         assert!(effect.textures.is_empty());
-        println!("Kusu GPU prepare: {:.3}ms, {} PNG headers, 0 decoded pixel bytes",
-            start.elapsed().as_secs_f64()*1000.0, assets.len());
+        println!(
+            "Kusu GPU prepare: {:.3}ms, {} PNG headers, 0 decoded pixel bytes",
+            start.elapsed().as_secs_f64() * 1000.0,
+            assets.len()
+        );
         let mut times = Vec::new();
         let mut saw_additive = false;
         for popped in [true, false] {
@@ -192,52 +260,99 @@ mod tests {
             for frame in 0..180 {
                 let now = frame as f64 * STEP_MS;
                 let start = std::time::Instant::now();
-                effect.update(KusudamaDraw {
-                    note_id: if popped { 1 } else { 2 }, start_time_ms: 0.0,
-                    now_ms: now, outcome: (now >= 700.0).then_some((popped,700.0)),
-                }, 80.0, true, 180.0).unwrap();
+                effect
+                    .update(
+                        KusudamaDraw {
+                            note_id: if popped { 1 } else { 2 },
+                            start_time_ms: 0.0,
+                            now_ms: now,
+                            outcome: (now >= 700.0).then_some((popped, 700.0)),
+                        },
+                        80.0,
+                        true,
+                        180.0,
+                    )
+                    .unwrap();
                 let mut count = 0;
-                effect.visit_sprites(1.0, |resolved| match resolved {
-                    ResolvedLuaDraw::Sprite { texture, draw, .. } => {
-                        assert!(draw.source.0 + draw.source.2 <= texture.width);
-                        assert!(draw.source.1 + draw.source.3 <= texture.height);
-                        if draw.opacity > 0.0 {
-                            count += 1;
-                            saw_additive |= draw.blend_mode == tja_render::BlendMode::Add;
+                effect
+                    .visit_sprites(1.0, |resolved| match resolved {
+                        ResolvedLuaDraw::Sprite { texture, draw, .. } => {
+                            assert!(draw.source.0 + draw.source.2 <= texture.width);
+                            assert!(draw.source.1 + draw.source.3 <= texture.height);
+                            if draw.opacity > 0.0 {
+                                count += 1;
+                                saw_additive |= draw.blend_mode == tja_render::BlendMode::Add;
+                            }
                         }
-                    }
-                    _ => panic!("reference Kusudama must be representable as sprites"),
-                }).unwrap();
+                        _ => panic!("reference Kusudama must be representable as sprites"),
+                    })
+                    .unwrap();
                 visible_frames += usize::from(count > 0);
-                times.push(start.elapsed().as_secs_f64()*1000.0);
-                assert!(effect.textures.is_empty(), "GPU path decoded a PNG at frame {frame}");
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                assert!(
+                    effect.textures.is_empty(),
+                    "GPU path decoded a PNG at frame {frame}"
+                );
             }
             assert!(visible_frames > 20);
         }
-        assert!(saw_additive, "preserve Add blend for Android to composite over the actual backdrop");
-        times.sort_by(|a,b| a.total_cmp(b));
-        println!("Kusu GPU commands: {} frames, host p95={:.3}ms max={:.3}ms, 0 decoded pixel bytes",
-            times.len(), times[times.len()*95/100], times.last().unwrap());
+        assert!(
+            saw_additive,
+            "preserve Add blend for Android to composite over the actual backdrop"
+        );
+        times.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "Kusu GPU commands: {} frames, host p95={:.3}ms max={:.3}ms, 0 decoded pixel bytes",
+            times.len(),
+            times[times.len() * 95 / 100],
+            times.last().unwrap()
+        );
     }
 
     #[test]
     fn mirrored_kusudama_metadata_keeps_flip_without_decoding_the_image() {
-        let (_root, mut effect)=fixture();
-        effect.update(KusudamaDraw { note_id:1,start_time_ms:0.0,now_ms:0.0,outcome:None },
-            80.0,true,120.0).unwrap();
-        effect.script.as_ref().unwrap().apply_state_commands(&[
-            LuaDrawCommand::SetScale { x:-2.0,y:2.0,filename:"idle.png".into() },
-        ],&mut effect.textures).unwrap();
-        let mut count=0;
-        effect.visit_sprites(1.0,|resolved| {
-            if let ResolvedLuaDraw::Sprite { draw,.. }=resolved {
-                count+=1;
-                assert!(draw.flip_x);
-                assert!(draw.destination.2>0.0 && draw.destination.3>0.0);
-            }
-        }).unwrap();
-        assert_eq!(count,1);
-        assert!(effect.textures.is_empty(),"metadata must not decode the mirrored sprite");
+        let (_root, mut effect) = fixture();
+        effect
+            .update(
+                KusudamaDraw {
+                    note_id: 1,
+                    start_time_ms: 0.0,
+                    now_ms: 0.0,
+                    outcome: None,
+                },
+                80.0,
+                true,
+                120.0,
+            )
+            .unwrap();
+        effect
+            .script
+            .as_ref()
+            .unwrap()
+            .apply_state_commands(
+                &[LuaDrawCommand::SetScale {
+                    x: -2.0,
+                    y: 2.0,
+                    filename: "idle.png".into(),
+                }],
+                &mut effect.textures,
+            )
+            .unwrap();
+        let mut count = 0;
+        effect
+            .visit_sprites(1.0, |resolved| {
+                if let ResolvedLuaDraw::Sprite { draw, .. } = resolved {
+                    count += 1;
+                    assert!(draw.flip_x);
+                    assert!(draw.destination.2 > 0.0 && draw.destination.3 > 0.0);
+                }
+            })
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            effect.textures.is_empty(),
+            "metadata must not decode the mirrored sprite"
+        );
     }
 
     fn fixture() -> (PathBuf, KusudamaSkin) {
@@ -367,6 +482,10 @@ end
     #[test]
     fn original_script_renders_enter_idle_success_and_miss_with_bounded_retained_pixels() {
         let root = Path::new("../../app/src/main/assets/open-taiko");
+        if !root.is_dir() {
+            eprintln!("skip: the open-taiko asset is not present");
+            return;
+        }
         let mut effect = KusudamaSkin::new(root).unwrap();
         let output =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/build/verification/kusudama-lua");

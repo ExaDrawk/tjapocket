@@ -104,16 +104,23 @@ impl DifficultySession {
     /// 難易度選択画面 L364-399) from the chart's best records.
     pub fn attach_save(&mut self, store: SharedScoreStore, chart_key: &str) {
         self.chart_key = chart_key.to_string();
-        if let Ok(bytes)=std::fs::read(chart_key) {
-            if let Ok(song)=tja_core::parse_with(&tja_core::decode(&bytes),tja_core::ParseOptions::new(chart_key)) {
+        if let Ok(bytes) = std::fs::read(chart_key) {
+            if let Ok(song) = tja_core::parse_with(
+                &tja_core::decode(&bytes),
+                tja_core::ParseOptions::new(chart_key),
+            ) {
                 self.skin.set_metadata(song.metadata);
             }
         }
         self.save = Some(store);
     }
 
-    pub fn base_bpm(&self) -> f64 { self.base_bpm }
-    pub fn set_base_bpm(&mut self, bpm: f64) { self.base_bpm = bpm; }
+    pub fn base_bpm(&self) -> f64 {
+        self.base_bpm
+    }
+    pub fn set_base_bpm(&mut self, bpm: f64) {
+        self.base_bpm = bpm;
+    }
 
     pub fn move_cursor(&mut self, delta: i32, now_ms: f64) {
         self.options.update(now_ms);
@@ -341,7 +348,7 @@ impl DifficultySession {
                 cue,
                 course,
             );
-            self.skin.draw_transition_overlay(
+            if !self.skin.draw_modern_panel(
                 &mut frame,
                 gs,
                 &self.title,
@@ -349,7 +356,17 @@ impl DifficultySession {
                 &items[..2 + page_len],
                 cursor,
                 transition_elapsed_ms,
-            );
+            ) {
+                self.skin.draw_transition_overlay(
+                    &mut frame,
+                    gs,
+                    &self.title,
+                    &self.subtitle,
+                    &items[..2 + page_len],
+                    cursor,
+                    transition_elapsed_ms,
+                );
+            }
             select.render_difficulty_foreground(frame.pixels, width, height, now_ms, cue, course);
         } else {
             self.skin.draw(
@@ -509,10 +526,14 @@ mod tests {
     fn nijiiro_difficulty_keeps_live_select_character_frames_after_entry_and_resize() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        if !root.is_dir() {
+            eprintln!("skip: the jpn-nijiiro asset is not present");
+            return;
+        }
         let select = std::sync::Arc::new(std::sync::Mutex::new(crate::SelectSession::new(
             &root,
             vec![crate::select_session::SelectEntry {
-            metadata: Default::default(),
+                metadata: Default::default(),
                 title: "Live Select Stage".into(),
                 genre: "Namco Original".into(),
                 level: 3,
@@ -524,9 +545,12 @@ mod tests {
                 subtitle: String::new(),
                 levels: [-1, 3, -1, -1, -1],
                 bpms: [120; 3],
-            rank_ceilings: [0; 5],
+                rank_ceilings: [0; 5],
                 maker: String::new(),
                 dan_songs: Vec::new(),
+                level_decimal: None,
+                dan_tick: 0,
+                dan_tick_color: Default::default(),
             }],
         )));
         let mut before = vec![0; 1280 * 720];
@@ -781,6 +805,10 @@ mod tests {
     #[test]
     fn course_moves_sway_the_selection_cursor_with_ctbaranime() {
         let dir = Path::new("../../app/src/main/assets/open-taiko");
+        if !dir.is_dir() {
+            eprintln!("skip: the open-taiko asset is not present");
+            return;
+        }
         let mut session = DifficultySession::new_with_genre(
             dir,
             "MADA".into(),
@@ -818,12 +846,36 @@ mod tests {
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/mada.tja", 3, 10, 1_000_000, 999, 0, 0, 0, true, false, 1_000_000);
+            .record_result(
+                "/songs/mada.tja",
+                3,
+                10,
+                1_000_000,
+                999,
+                0,
+                0,
+                0,
+                true,
+                false,
+                1_000_000,
+            );
         // Normal cleared with misses at 800k: table clear 2, rank 4.
         store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .record_result("/songs/mada.tja", 1, 5, 800_000, 50, 0, 5, 0, true, false, 1_000_000);
+            .record_result(
+                "/songs/mada.tja",
+                1,
+                5,
+                800_000,
+                50,
+                0,
+                5,
+                0,
+                true,
+                false,
+                1_000_000,
+            );
 
         let mut session = DifficultySession::new_with_genre(
             Path::new("__missing_select_skin__"),

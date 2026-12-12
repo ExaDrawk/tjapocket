@@ -114,7 +114,7 @@ impl Replay {
             return Err(ReplayError::InvalidLength);
         }
         let mut events = Vec::with_capacity(count);
-        for chunk in bytes[17..].chunks_exact(EVENT_BYTES) {
+        for chunk in bytes[17..].as_chunks::<EVENT_BYTES>().0 {
             let audio_frame = i64::from_le_bytes(
                 chunk[..8]
                     .try_into()

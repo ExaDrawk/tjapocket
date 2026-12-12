@@ -1,6 +1,6 @@
 //! OpenTaiko SkinConfig.ini parser: flat `key=value` lines, `;` comments,
 //! comma-separated multi-values, `Resolution=w,h` and recursive
-//! `#include filename` from the skin directory (PLAN #5).
+//! `#include filename` from the skin directory.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -24,14 +24,20 @@ impl SkinConfig {
         let mut config = SkinConfig::default();
         // CSkin's 1280x720 defaults must not depend on a particular skin's
         // adapter. Read before user includes so explicit values always win.
-        config.values.extend(include_str!("opentaiko_game_defaults.ini").lines()
-            .filter(|line| !line.starts_with(';'))
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned())));
+        config.values.extend(
+            include_str!("opentaiko_game_defaults.ini")
+                .lines()
+                .filter(|line| !line.starts_with(';'))
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned())),
+        );
         config.include_file(dir, "SkinConfig.ini", 0)?;
         if config.get("TjaPocket_SkinFormat").is_none()
-            && dir.join("Graphics/5_Game/1_Chara").is_dir() {
-            config.values.insert("TjaPocket_SkinFormat".into(), "opentaiko-0.5".into());
+            && dir.join("Graphics/5_Game/1_Chara").is_dir()
+        {
+            config
+                .values
+                .insert("TjaPocket_SkinFormat".into(), "opentaiko-0.5".into());
         }
         Ok(config)
     }
@@ -79,13 +85,22 @@ impl SkinConfig {
 
     /// Optional skin-wide text palette; absent keys retain each stage's defaults.
     pub fn text_colors(&self, defaults: (u32, u32)) -> (u32, u32) {
-        let color = |key, fallback| self.get(key).and_then(tja_render::ini::parse_hex_color).unwrap_or(fallback);
-        (color("Text_ForeColor", defaults.0), color("Text_BackColor", defaults.1))
+        let color = |key, fallback| {
+            self.get(key)
+                .and_then(tja_render::ini::parse_hex_color)
+                .unwrap_or(fallback)
+        };
+        (
+            color("Text_ForeColor", defaults.0),
+            color("Text_BackColor", defaults.1),
+        )
     }
 
     pub fn text_outline_scale(&self) -> f32 {
-        self.get("Text_OutlineScale").and_then(|v|v.parse::<f32>().ok())
-            .filter(|v|v.is_finite() && (0.0..=4.0).contains(v)).unwrap_or(1.0)
+        self.get("Text_OutlineScale")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && (0.0..=4.0).contains(v))
+            .unwrap_or(1.0)
     }
 
     pub fn format(&self) -> SkinFormat {
@@ -99,95 +114,196 @@ impl SkinConfig {
     pub fn character_relative_directory(&self, dir: &Path) -> String {
         if let Some(asset) = self.selected_content_asset(dir, "Characters") {
             let system = dir.parent().and_then(|path| path.canonicalize().ok());
-            if let Some(relative) = system.as_ref().and_then(|system| asset.strip_prefix(system).ok()) {
+            if let Some(relative) = system
+                .as_ref()
+                .and_then(|system| asset.strip_prefix(system).ok())
+            {
                 return format!("../{}", relative.to_string_lossy().replace('\\', "/"));
             }
         }
         if let Some(directory) = self.global_directory(dir, "Characters") {
-            return format!("../../Global/Characters/{}", directory.file_name().unwrap().to_string_lossy());
+            return format!(
+                "../../Global/Characters/{}",
+                directory.file_name().unwrap().to_string_lossy()
+            );
         }
-        if self.format() == SkinFormat::OpenTaiko05 && dir.join("Graphics/5_Game/1_Chara").is_dir() {
+        if self.format() == SkinFormat::OpenTaiko05 && dir.join("Graphics/5_Game/1_Chara").is_dir()
+        {
             "Graphics/5_Game/1_Chara".into()
-        } else { "Graphics/11_Characters/0".into() }
+        } else {
+            "Graphics/11_Characters/0".into()
+        }
     }
 
     /// Resolve a qualified asset only inside a real System skin and a supported layout.
     pub fn selected_content_asset(&self, dir: &Path, kind: &str) -> Option<std::path::PathBuf> {
         let system = dir.parent()?;
-        if system.file_name()? != "System" { return None; }
+        if system.file_name()? != "System" {
+            return None;
+        }
         let content = system.parent()?;
         let values = crate::read_kv_ini(&content.join(".tjapocket-content.ini"));
         let selected = values.get(kind)?;
         let relative = if let Some(relative) = selected.strip_prefix("@content/System/") {
             relative.to_owned()
         } else if kind == "Characters" {
-            format!("{}/{}", dir.file_name()?.to_str()?, selected.strip_prefix("@skin/")?)
-        } else { return None; };
+            format!(
+                "{}/{}",
+                dir.file_name()?.to_str()?,
+                selected.strip_prefix("@skin/")?
+            )
+        } else {
+            return None;
+        };
         let parts = relative.split('/').collect::<Vec<_>>();
-        if parts.iter().any(|part| part.is_empty() || matches!(*part, "." | "..") || part.contains(['\\', ':', '\n', '\r', '='])) { return None; }
+        if parts.iter().any(|part| {
+            part.is_empty()
+                || matches!(*part, "." | "..")
+                || part.contains(['\\', ':', '\n', '\r', '='])
+        }) {
+            return None;
+        }
         let skin = system.join(parts[0]);
         let system = system.canonicalize().ok()?;
         let skin = skin.canonicalize().ok()?;
-        if skin.parent()? != system || !skin.join("SkinConfig.ini").is_file() { return None; }
+        if skin.parent()? != system || !skin.join("SkinConfig.ini").is_file() {
+            return None;
+        }
         let tail = parts[1..].join("/");
         let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
         let valid = match kind {
-            "Characters" => tail == "Graphics/5_Game/1_Chara" || tail.strip_prefix("Graphics/11_Characters/").is_some_and(digits),
-            "PuchiChara" => tail.strip_prefix("Graphics/5_Game/18_PuchiChara/").and_then(|s| s.strip_suffix(".png")).is_some_and(digits)
-                || (parts.len() == 4 && parts[1] == "Global" && parts[2] == "PuchiChara"),
+            "Characters" => {
+                tail == "Graphics/5_Game/1_Chara"
+                    || tail
+                        .strip_prefix("Graphics/11_Characters/")
+                        .is_some_and(digits)
+            }
+            "PuchiChara" => {
+                tail.strip_prefix("Graphics/5_Game/18_PuchiChara/")
+                    .and_then(|s| s.strip_suffix(".png"))
+                    .is_some_and(digits)
+                    || (parts.len() == 4 && parts[1] == "Global" && parts[2] == "PuchiChara")
+            }
             _ => false,
         };
-        if !valid { return None; }
+        if !valid {
+            return None;
+        }
         let asset = skin.join(tail).canonicalize().ok()?;
-        if !asset.starts_with(&skin) { return None; }
-        let exists = if kind == "Characters" { asset.is_dir() && (asset.join("Normal/0.png").is_file() || asset.join("CharaConfig.txt").is_file()) }
-            else { asset.is_file() || asset.join("Chara.png").is_file() };
+        if !asset.starts_with(&skin) {
+            return None;
+        }
+        let exists = if kind == "Characters" {
+            asset.is_dir()
+                && (asset.join("Normal/0.png").is_file() || asset.join("CharaConfig.txt").is_file())
+        } else {
+            asset.is_file() || asset.join("Chara.png").is_file()
+        };
         exists.then_some(asset)
     }
 
     pub(crate) fn character_format(&self, dir: &Path) -> SkinFormat {
-        if self.character_directory(dir).ends_with("Graphics/5_Game/1_Chara") { SkinFormat::OpenTaiko05 }
-        else { SkinFormat::Current }
+        if self
+            .character_directory(dir)
+            .ends_with("Graphics/5_Game/1_Chara")
+        {
+            SkinFormat::OpenTaiko05
+        } else {
+            SkinFormat::Current
+        }
     }
 
     pub fn character_skin_directory(&self, dir: &Path) -> std::path::PathBuf {
         self.selected_content_asset(dir, "Characters")
-            .and_then(|path| path.ancestors().find(|p| p.join("SkinConfig.ini").is_file()).map(Path::to_owned)).unwrap_or_else(|| dir.to_owned())
+            .and_then(|path| {
+                path.ancestors()
+                    .find(|p| p.join("SkinConfig.ini").is_file())
+                    .map(Path::to_owned)
+            })
+            .unwrap_or_else(|| dir.to_owned())
     }
 
     /// Global assets belong to the content root, independently of the selected skin.
     pub fn global_directory(&self, dir: &Path, kind: &str) -> Option<std::path::PathBuf> {
-        if !matches!(kind, "Characters" | "PuchiChara" | "HitSounds") { return None; }
-        if kind=="HitSounds" {
-            let root=dir.parent()?.parent()?;
-            let selected=crate::read_kv_ini(&root.join(".tjapocket-content.ini")).get(kind).cloned();
-            let entries=crate::play_options::hit_sound_entries(dir);
-            return entries.iter().find(|e|Some(&e.id)==selected.as_ref())
-                .or_else(||entries.iter().find(|e|!e.id.starts_with("@content/")))
-                .or_else(||entries.first()).map(|e|e.directory.clone());
+        if !matches!(kind, "Characters" | "PuchiChara" | "HitSounds") {
+            return None;
         }
-        if self.selected_content_asset(dir, kind).is_some() { return None; }
+        if kind == "HitSounds" {
+            let root = dir.parent()?.parent()?;
+            let selected = crate::read_kv_ini(&root.join(".tjapocket-content.ini"))
+                .get(kind)
+                .cloned();
+            let entries = crate::play_options::hit_sound_entries(dir);
+            let own = dir.canonicalize().ok();
+            return entries
+                .iter()
+                .find(|e| Some(&e.id) == selected.as_ref())
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .find(|e| own.as_ref().is_some_and(|own| e.directory.starts_with(own)))
+                })
+                .or_else(|| entries.iter().find(|e| !e.id.starts_with("@content/")))
+                .or_else(|| entries.first())
+                .map(|e| e.directory.clone());
+        }
+        if self.selected_content_asset(dir, kind).is_some() {
+            return None;
+        }
         let system = dir.parent()?;
-        if system.file_name()? != "System" { return None; }
+        if system.file_name()? != "System" {
+            return None;
+        }
         let root = system.parent()?;
         let parent = root.join("Global").join(kind).canonicalize().ok()?;
         let values = crate::read_kv_ini(&root.join(".tjapocket-content.ini"));
         let folder_policy = std::fs::read_to_string(parent.join(".tjapocket-folders")).ok();
-        let mut choices = std::fs::read_dir(&parent).ok()?.filter_map(Result::ok)
-            .map(|entry| entry.path()).filter(|path| {
-                path.is_dir() && tja_core::content_folder_enabled(folder_policy.as_deref(), &path.file_name().unwrap().to_string_lossy())
-                    && path.canonicalize().ok().and_then(|p| p.parent().map(Path::to_owned)) == Some(parent.clone())
-                    && (path.join(match kind { "Characters" => "CharaConfig.txt", "HitSounds" => "HitSounds.json", _ => "PuchiConfig.txt" }).is_file()
+        let mut choices = std::fs::read_dir(&parent)
+            .ok()?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_dir()
+                    && tja_core::content_folder_enabled(
+                        folder_policy.as_deref(),
+                        &path.file_name().unwrap().to_string_lossy(),
+                    )
+                    && path
+                        .canonicalize()
+                        .ok()
+                        .and_then(|p| p.parent().map(Path::to_owned))
+                        == Some(parent.clone())
+                    && (path
+                        .join(match kind {
+                            "Characters" => "CharaConfig.txt",
+                            "HitSounds" => "HitSounds.json",
+                            _ => "PuchiConfig.txt",
+                        })
+                        .is_file()
                         || path.join("Metadata.json").is_file())
-            }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         choices.sort();
         if let Some(selected) = values.get(kind) {
-            if let Some(path) = choices.iter().find(|path| path.file_name().is_some_and(|name| name == selected.as_str())) {
+            if let Some(path) = choices.iter().find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == selected.as_str())
+            }) {
                 return Some(path.clone());
             }
         }
-        choices.iter().find(|path| path.join(match kind { "Characters" => "Normal/0.png", "HitSounds" => "dong.wav", _ => "Chara.png" }).is_file())
-            .cloned().or_else(|| choices.into_iter().next())
+        choices
+            .iter()
+            .find(|path| {
+                path.join(match kind {
+                    "Characters" => "Normal/0.png",
+                    "HitSounds" => "dong.wav",
+                    _ => "Chara.png",
+                })
+                .is_file()
+            })
+            .cloned()
+            .or_else(|| choices.into_iter().next())
     }
 
     pub fn character_directory(&self, dir: &Path) -> std::path::PathBuf {
@@ -200,18 +316,28 @@ impl SkinConfig {
         let mut values = crate::read_kv_ini(&self.character_directory(dir).join("CharaConfig.txt"));
         if self.character_format(dir) == SkinFormat::OpenTaiko05 {
             let source = self.character_skin_directory(dir);
-            let source_config = if source == dir { None } else { Self::load(&source).ok() };
+            let source_config = if source == dir {
+                None
+            } else {
+                Self::load(&source).ok()
+            };
             let source_config = source_config.as_ref().unwrap_or(self);
             values.extend(source_config.values_snapshot());
             let (w, h) = source_config.resolution();
-            values.entry("Chara_Resolution".into()).or_insert_with(|| format!("{w},{h}"));
+            values
+                .entry("Chara_Resolution".into())
+                .or_insert_with(|| format!("{w},{h}"));
         }
         values
     }
 
     /// CSkin.ReferencePoint: Center=0, Left=1, Right=2.
     pub fn reference_anchor(&self, key: &str) -> f32 {
-        match self.int2(key, 0) { 1 => 0.0, 2 => 1.0, _ => 0.5 }
+        match self.int2(key, 0) {
+            1 => 0.0,
+            2 => 1.0,
+            _ => 0.5,
+        }
     }
 
     /// Canonical sheets can be repacked for current OpenTaiko while the legacy
@@ -316,23 +442,67 @@ mod tests {
         let other = root.join("System/Other");
         std::fs::create_dir_all(&other).unwrap();
         std::fs::write(other.join("SkinConfig.ini"), "Resolution=1920,1080\n").unwrap();
-        std::fs::write(root.join(".tjapocket-content.ini"), "Characters=@content/System/Nijiiro/Graphics/5_Game/1_Chara\n").unwrap();
+        std::fs::write(
+            root.join(".tjapocket-content.ini"),
+            "Characters=@content/System/Nijiiro/Graphics/5_Game/1_Chara\n",
+        )
+        .unwrap();
         let other_config = SkinConfig::load(&other).unwrap();
-        assert_eq!(other_config.character_directory(&other).canonicalize().unwrap(), legacy.canonicalize().unwrap());
-        assert_eq!(other_config.character_skin_directory(&other).canonicalize().unwrap(), skin.canonicalize().unwrap());
-        assert_eq!(other_config.character_values(&other)["Game_Chara_Beat_Normal"], "3");
+        assert_eq!(
+            other_config
+                .character_directory(&other)
+                .canonicalize()
+                .unwrap(),
+            legacy.canonicalize().unwrap()
+        );
+        assert_eq!(
+            other_config
+                .character_skin_directory(&other)
+                .canonicalize()
+                .unwrap(),
+            skin.canonicalize().unwrap()
+        );
+        assert_eq!(
+            other_config.character_values(&other)["Game_Chara_Beat_Normal"],
+            "3"
+        );
         let config = SkinConfig::load(&skin).unwrap();
         for (value, directory, format, beat) in [
-            ("@skin/Graphics/5_Game/1_Chara", &legacy, SkinFormat::OpenTaiko05, "3"),
-            ("@skin/Graphics/11_Characters/1", &modern, SkinFormat::Current, "7"),
+            (
+                "@skin/Graphics/5_Game/1_Chara",
+                &legacy,
+                SkinFormat::OpenTaiko05,
+                "3",
+            ),
+            (
+                "@skin/Graphics/11_Characters/1",
+                &modern,
+                SkinFormat::Current,
+                "7",
+            ),
             ("@skin/../../outside", &global, SkinFormat::Current, "7"),
-            ("@skin/Graphics/11_Characters/99", &global, SkinFormat::Current, "7"),
+            (
+                "@skin/Graphics/11_Characters/99",
+                &global,
+                SkinFormat::Current,
+                "7",
+            ),
             ("A", &global, SkinFormat::Current, "7"),
         ] {
-            std::fs::write(root.join(".tjapocket-content.ini"), format!("Characters={value}\n")).unwrap();
-            assert_eq!(config.character_directory(&skin).canonicalize().unwrap(), directory.canonicalize().unwrap());
+            std::fs::write(
+                root.join(".tjapocket-content.ini"),
+                format!("Characters={value}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                config.character_directory(&skin).canonicalize().unwrap(),
+                directory.canonicalize().unwrap()
+            );
             assert_eq!(config.character_format(&skin), format);
-            assert_eq!(config.character_values(&skin)["Game_Chara_Beat_Normal"], beat);
+            assert_eq!(
+                config.character_values(&skin)["Game_Chara_Beat_Normal"],
+                beat
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -347,16 +517,44 @@ mod tests {
         std::fs::create_dir_all(root.join("Global/Characters/None")).unwrap();
         std::fs::write(root.join("Global/Characters/None/Metadata.json"), "{}").unwrap();
         std::fs::write(chara.join("Normal/0.png"), "fixture").unwrap();
-        std::fs::write(chara.join("CharaConfig.txt"), "Chara_Resolution=1920,1080\nGame_Chara_Beat_Normal=3\n").unwrap();
-        std::fs::write(skin.join("SkinConfig.ini"), "Resolution=1280,720\nGame_Chara_Beat_Normal=1\n").unwrap();
+        std::fs::write(
+            chara.join("CharaConfig.txt"),
+            "Chara_Resolution=1920,1080\nGame_Chara_Beat_Normal=3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            skin.join("SkinConfig.ini"),
+            "Resolution=1280,720\nGame_Chara_Beat_Normal=1\n",
+        )
+        .unwrap();
         let config = SkinConfig::load(&skin).unwrap();
-        std::fs::write(root.join(".tjapocket-content.ini"), "Characters=My Character\n").unwrap();
-        assert_eq!(config.character_directory(&skin).canonicalize().unwrap(), chara.canonicalize().unwrap());
-        assert_eq!(config.character_values(&skin).get("Game_Chara_Beat_Normal").unwrap(), "3");
+        std::fs::write(
+            root.join(".tjapocket-content.ini"),
+            "Characters=My Character\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.character_directory(&skin).canonicalize().unwrap(),
+            chara.canonicalize().unwrap()
+        );
+        assert_eq!(
+            config
+                .character_values(&skin)
+                .get("Game_Chara_Beat_Normal")
+                .unwrap(),
+            "3"
+        );
         std::fs::write(root.join(".tjapocket-content.ini"), "Characters=None\n").unwrap();
         assert!(config.character_directory(&skin).ends_with("None"));
-        std::fs::write(root.join(".tjapocket-content.ini"), "Characters=../../outside\n").unwrap();
-        assert_eq!(config.character_directory(&skin).canonicalize().unwrap(), chara.canonicalize().unwrap());
+        std::fs::write(
+            root.join(".tjapocket-content.ini"),
+            "Characters=../../outside\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.character_directory(&skin).canonicalize().unwrap(),
+            chara.canonicalize().unwrap()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -368,17 +566,29 @@ mod tests {
         std::fs::write(dir.join("SkinConfig.ini"), "Name=Original\n").unwrap();
         let config = SkinConfig::load(&dir).unwrap();
         assert_eq!(config.format(), SkinFormat::OpenTaiko05);
-        assert_eq!(config.character_directory(&dir), dir.join("Graphics/5_Game/1_Chara"));
-        std::fs::write(dir.join("Graphics/5_Game/1_Chara/CharaConfig.txt"),
-            "Game_Chara_Balloon_Timer=99\nChara_Resolution=320,180\n").unwrap();
+        assert_eq!(
+            config.character_directory(&dir),
+            dir.join("Graphics/5_Game/1_Chara")
+        );
+        std::fs::write(
+            dir.join("Graphics/5_Game/1_Chara/CharaConfig.txt"),
+            "Game_Chara_Balloon_Timer=99\nChara_Resolution=320,180\n",
+        )
+        .unwrap();
         let values = config.character_values(&dir);
         assert_eq!(values.get("Game_Chara_Balloon_Timer").map(String::as_str), Some("28"),
             "legacy stages share the source SkinConfig default rather than copied character overrides");
-        assert_eq!(values.get("Chara_Resolution").map(String::as_str), Some("320,180"));
+        assert_eq!(
+            values.get("Chara_Resolution").map(String::as_str),
+            Some("320,180")
+        );
         std::fs::write(dir.join("SkinConfig.ini"), "TjaPocket_SkinFormat=current\n").unwrap();
         let config = SkinConfig::load(&dir).unwrap();
         assert_eq!(config.format(), SkinFormat::Current);
-        assert_eq!(config.character_directory(&dir), dir.join("Graphics/11_Characters/0"));
+        assert_eq!(
+            config.character_directory(&dir),
+            dir.join("Graphics/11_Characters/0")
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

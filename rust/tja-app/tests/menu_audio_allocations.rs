@@ -40,7 +40,7 @@ fn repeated_preview_selection_and_active_pcm_fill_allocate_nothing() {
     }
     std::fs::write(&wave, wav).unwrap();
     let entry = SelectEntry {
-            metadata: Default::default(),
+        metadata: Default::default(),
         title: "Allocation fixture".into(),
         subtitle: String::new(),
         genre: String::new(),
@@ -52,9 +52,12 @@ fn repeated_preview_selection_and_active_pcm_fill_allocate_nothing() {
         preimage: None,
         levels: [-1, -1, -1, 1, -1],
         bpms: [120; 3],
-            rank_ceilings: [0; 5],
+        rank_ceilings: [0; 5],
         maker: String::new(),
         dan_songs: Vec::new(),
+        level_decimal: None,
+        dan_tick: 0,
+        dan_tick_color: Default::default(),
     };
     let mut select = SelectSession::new(Path::new("__missing_select_skin__"), vec![entry]);
     select.set_search_query("Allocation fixture");
@@ -96,7 +99,10 @@ fn repeated_preview_selection_and_active_pcm_fill_allocate_nothing() {
             std::hint::black_box((selected.chart.clone(), selected.audio.clone()));
         }
     });
-    assert!(control_allocations >= 200, "the counter must detect the two path-string copies");
+    assert!(
+        control_allocations >= 200,
+        "the counter must detect the two path-string copies"
+    );
     let mut same_instance = true;
     let mut correct_pcm = true;
     let allocated = allocations::count(|| {
@@ -105,7 +111,7 @@ fn repeated_preview_selection_and_active_pcm_fill_allocate_nothing() {
             same_instance &= Arc::ptr_eq(&current, &selected);
             audio.observe(Some(current), true);
             let pcm = audio.fill(480);
-            correct_pcm &= pcm.chunks_exact(2).all(|frame| {
+            correct_pcm &= pcm.as_chunks::<2>().0.iter().all(|frame| {
                 (frame[0] as i32 - 4096).abs() <= 1 && (frame[1] as i32 + 4096).abs() <= 1
             });
         }

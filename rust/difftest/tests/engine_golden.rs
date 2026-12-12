@@ -1,6 +1,6 @@
 //! Differential golden harness for the deterministic engine: replays the same
 //! shared input script over each engine fixture and compares against the
-//! Kotlin oracle goldens (`EngineDiffGoldenTest.kt`).
+//! Kotlin implementation goldens (`EngineDiffGoldenTest.kt`).
 
 #![allow(clippy::useless_vec)]
 
@@ -42,7 +42,7 @@ fn rust_engine_matches_kotlin_goldens() {
     let goldens_dir = root.join("rust/difftest/goldens-engine");
     let opentaiko_goldens_dir = root.join("rust/difftest/goldens-opentaiko-engine");
     // Source-audited overrides are kept separate from the historical Kotlin
-    // oracle so an intentional OpenTaiko correction never rewrites evidence.
+    // implementation so an intentional OpenTaiko correction never rewrites recorded goldens.
     let source_override = std::env::var("OPENTAIKO_ENGINE_GOLDEN_UPDATE").ok();
     let update_kotlin_golden = std::env::var("GOLDEN_UPDATE").ok().as_deref() == Some("1");
     let update = update_kotlin_golden || source_override.is_some();
@@ -166,7 +166,14 @@ fn rust_engine_matches_kotlin_goldens() {
             fs::write(&source_golden, out.join("\n") + "\n").unwrap();
             continue;
         }
-        let golden = if source_golden.exists() {
+        // Preserve the Kotlin recordings; Dan feature fixtures also cover
+        // header conditions, early failure and each song's score parameters.
+        let dan_golden = root
+            .join("rust/difftest/goldens-dan-engine")
+            .join(format!("{name}.golden"));
+        let golden = if dan_golden.exists() {
+            dan_golden
+        } else if source_golden.exists() {
             source_golden
         } else {
             goldens_dir.join(format!("{name}.golden"))
@@ -177,6 +184,11 @@ fn rust_engine_matches_kotlin_goldens() {
                 out.join("\n") + "\n",
             )
             .unwrap();
+            continue;
+        }
+        // Goldens derived from supplied real charts are not shipped with the
+        // source tree; skip those fixtures when the golden is absent.
+        if name.starts_with("real_") && !golden.is_file() {
             continue;
         }
         let expected = fs::read_to_string(&golden)

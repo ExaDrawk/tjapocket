@@ -129,12 +129,16 @@ pub fn decode_wav(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
 
     let samples: Vec<f32> = match format {
         1 => data
-            .chunks_exact(2)
-            .map(|c| i16::from_le_bytes(c.try_into().unwrap()) as f32 / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
             .collect(),
         3 => data
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect(),
         other => return Err(WavError(format!("unsupported format tag {other}"))),
     };

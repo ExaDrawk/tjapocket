@@ -17,7 +17,7 @@ fn previous_pixel(pixel:u32,premultiply:bool)->u32 {
     let p=if premultiply {premultiply_argb(pixel)} else {pixel};
     (p&0xFF00FF00)|((p&255)<<16)|((p>>16)&255)
 }
-fn oracle(pixel:u32,premultiply:bool)->u32 {
+fn reference_pixel(pixel:u32,premultiply:bool)->u32 {
     let a=pixel>>24;
     let channel=|shift:u32| {let v=(pixel>>shift)&255u32;if premultiply {(v*a+127)/255}else{v}};
     a<<24|channel(0)<<16|channel(8)<<8|channel(16)
@@ -50,7 +50,7 @@ fn previous(pixels:&mut[u32],premultiply:bool) {
 }
 fn verify(input:&[u32]) {
     for premultiply in [false,true] {
-        let expected=input.iter().map(|p|oracle(*p,premultiply)).collect::<Vec<_>>();
+        let expected=input.iter().map(|p|reference_pixel(*p,premultiply)).collect::<Vec<_>>();
         let mut actual=input.to_vec();android_pixels::convert_argb_slice(&mut actual,premultiply);assert_eq!(actual,expected);
         let mut old=input.to_vec();previous(&mut old,premultiply);assert_eq!(old,expected);
     }
@@ -90,7 +90,7 @@ fn main() {
     bench("partial-alpha",&(0..size).map(|i|(i as u32).wrapping_mul(0x1973A59B)).collect::<Vec<_>>());
     for path in std::env::args().skip(1) {
         let data=std::fs::read(&path).unwrap();assert_eq!(data.len()%4,0);
-        let input=data.chunks_exact(4).map(|p|u32::from_le_bytes(p.try_into().unwrap())).collect::<Vec<_>>();
+        let input=data.as_chunks::<4>().0.iter().map(|p|u32::from_le_bytes(*p)).collect::<Vec<_>>();
         bench("host-lane-gogo-frame",&input);
     }
 }

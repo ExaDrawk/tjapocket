@@ -105,6 +105,9 @@ pub fn apply_course(course: &mut TjaCourse, options: &PlayOptions, seed: u64) {
     for lyric in &mut course.lyrics {
         lyric.time_ms /= rate;
     }
+    for event in &mut course.video_events {
+        event.time_ms /= rate;
+    }
     for scroll in &mut course.jpos_scrolls {
         scroll.time_ms /= rate;
         scroll.move_duration_ms /= rate;
@@ -129,25 +132,29 @@ mod tests {
     #[test]
     fn branch_decision_and_split_follow_song_speed_together() {
         let song=tja_core::parse_with("BPM:120\nCOURSE:Oni\n#START\n1,\n0,\n#BRANCHSTART p,50,90\n#N\n1,\n#E\n2,\n#M\n3,\n#BRANCHEND\n#END\n",tja_core::ParseOptions::new("branch.tja")).unwrap();
-        let mut course=song.courses[0].clone();
-        let mut options=PlayOptions::new(false);
-        options.values[9]=15;
-        apply_course(&mut course,&options,1);
-        let point=&course.branch_points[0];
-        assert_eq!((point.judge_time_ms,point.time_ms),(1000.0,2000.0));
+        let mut course = song.courses[0].clone();
+        let mut options = PlayOptions::new(false);
+        options.values[9] = 15;
+        apply_course(&mut course, &options, 1);
+        let point = &course.branch_points[0];
+        assert_eq!((point.judge_time_ms, point.time_ms), (1000.0, 2000.0));
     }
     #[test]
     fn song_speed_transforms_tempo_event_time_and_effective_bpm_together() {
-        let song=tja_core::parse_with("BPM:120\nCOURSE:Oni\n#START\n0000,\n#BPMCHANGE 180\n#DELAY 1\n0000,\n#END\n", tja_core::ParseOptions::new("tempo.tja")).unwrap();
-        let mut course=song.courses[0].clone();
-        let mut options=PlayOptions::new(false);
-        options.values[9]=15;
-        apply_course(&mut course,&options,1);
-        assert_eq!(course.tempo_changes[0].time_ms,1000.0);
-        assert_eq!(course.tempo_changes[0].bpm,360.0);
-        let engine=tja_core::GameEngine::new(course,tja_core::GameSettings::default());
-        assert_eq!(engine.bpm_at(999.0),240.0);
-        assert_eq!(engine.bpm_at(1000.0),360.0);
+        let song = tja_core::parse_with(
+            "BPM:120\nCOURSE:Oni\n#START\n0000,\n#BPMCHANGE 180\n#DELAY 1\n0000,\n#END\n",
+            tja_core::ParseOptions::new("tempo.tja"),
+        )
+        .unwrap();
+        let mut course = song.courses[0].clone();
+        let mut options = PlayOptions::new(false);
+        options.values[9] = 15;
+        apply_course(&mut course, &options, 1);
+        assert_eq!(course.tempo_changes[0].time_ms, 1000.0);
+        assert_eq!(course.tempo_changes[0].bpm, 360.0);
+        let engine = tja_core::GameEngine::new(course, tja_core::GameSettings::default());
+        assert_eq!(engine.bpm_at(999.0), 240.0);
+        assert_eq!(engine.bpm_at(1000.0), 360.0);
     }
 
     #[test]

@@ -7,14 +7,29 @@ publish.workspace = true
 [lib]
 crate-type = ["lib", "cdylib"]
 
+[features]
+# On by default: enables H.264 MP4 gameplay/Lua video (Android MediaCodec; see tja-video).
+# Build without it with --no-default-features.
+default = ["video"]
+video = ["tja-video/media", "tja-lua/video"]
+
 [dependencies]
+# The Lua select host reads the activity's `update()` answer (tja-lua's own mlua build).
+mlua = { version = "0.12.1", default-features = false, features = ["lua54", "vendored", "send"] }
 serde_json = "1"
 tja-core = { path = "../tja-core" }
 tja-audio = { path = "../tja-audio" }
 tja-input = { path = "../tja-input" }
 tja-library = { path = "../tja-library" }
+tja-lua = { path = "../tja-lua" }
 tja-render = { path = "../tja-render" }
+tja-render-gpu = { path = "../tja-render-gpu" }
 tja-skin = { path = "../tja-skin" }
+tja-video = { path = "../tja-video" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+ndk-sys = "0.6"
+
+[dev-dependencies]
+png = "0.17"

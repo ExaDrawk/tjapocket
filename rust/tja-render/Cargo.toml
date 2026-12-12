@@ -7,6 +7,14 @@ publish.workspace = true
 [dependencies]
 tja-core = { path = "../tja-core" }
 fontdue = "0.9"
+# Already fontdue's own parser; used directly for the GPOS pair kerning the
+# skin's FontKerning=1 asks for (fontdue only reads the legacy `kern` table)
+# and for glyph outlines when an edge stroke is rasterized.
+ttf-parser = { version = "0.25", default-features = false, features = ["opentype-layout", "no-std-float"] }
+# Skia's path rasterizer ported to pure Rust (BSD-3-Clause, the same analytic
+# anti-aliasing PC OpenTaiko's SkiaSharp uses). Glyph fills and the round edge
+# stroke are rasterized as paths so the coverage matches the PC pixel for pixel.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 
 [[bench]]
 name = "raster_primitives"

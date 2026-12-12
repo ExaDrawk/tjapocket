@@ -4,15 +4,25 @@
 //! matching device output).
 
 use crate::wav::{decode_wav, DecodedAudio, WavError};
+use std::borrow::Cow;
 
 pub fn decode_audio(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
-    if let Ok(audio) = decode_wav(bytes) {
-        return Ok(audio);
-    }
-    decode_symphonia(bytes)
+    decode(Cow::Borrowed(bytes))
 }
 
-fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
+/// Decode bytes already owned by the caller without copying the compressed stream.
+pub fn decode_owned_audio(bytes: Vec<u8>) -> Result<DecodedAudio, WavError> {
+    decode(Cow::Owned(bytes))
+}
+
+fn decode(bytes: Cow<'_, [u8]>) -> Result<DecodedAudio, WavError> {
+    if let Ok(audio) = decode_wav(&bytes) {
+        return Ok(audio);
+    }
+    decode_symphonia(bytes.into_owned())
+}
+
+fn decode_symphonia(bytes: Vec<u8>) -> Result<DecodedAudio, WavError> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
     use symphonia::core::formats::FormatOptions;
@@ -21,7 +31,7 @@ fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
     use symphonia::core::probe::Hint;
 
     let mss = MediaSourceStream::new(
-        Box::new(std::io::Cursor::new(bytes.to_vec())),
+        Box::new(std::io::Cursor::new(bytes)),
         MediaSourceStreamOptions::default(),
     );
     let hint = Hint::new();
@@ -33,28 +43,42 @@ fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
     );
     let mut probed = probed.map_err(|e| WavError(format!("probe: {e}")))?;
 
-    let track = probed
-        .format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or_else(|| WavError("no audio track".into()))?;
-    let track_id = track.id;
-    let sample_rate = track
-        .codec_params
-        .sample_rate
-        .ok_or_else(|| WavError("unknown sample rate".into()))?;
-    let mut channels: u16 = track
-        .codec_params
-        .channels
-        .map(|c| c.count() as u16)
-        .unwrap_or(2);
+    // The first track a decoder exists for: an MP4 may carry a video track first, which
+    // symphonia (audio only) cannot decode, so `codec != CODEC_TYPE_NULL` alone would pick it
+    // and fail (the video's audio track is the one wanted, CVideoDecoder.OpenAudio).
+    let (track_id, sample_rate, mut channels, codec_params) = {
+        let mut chosen = None;
+        for track in probed.format.tracks() {
+            if track.codec_params.codec == CODEC_TYPE_NULL {
+                continue;
+            }
+            if symphonia::default::get_codecs()
+                .make(&track.codec_params, &DecoderOptions::default())
+                .is_ok()
+            {
+                chosen = Some((
+                    track.id,
+                    track.codec_params.sample_rate,
+                    track
+                        .codec_params
+                        .channels
+                        .map(|c| c.count() as u16)
+                        .unwrap_or(2),
+                    track.codec_params.clone(),
+                ));
+                break;
+            }
+        }
+        chosen.ok_or_else(|| WavError("no audio track".into()))?
+    };
+    let sample_rate = sample_rate.ok_or_else(|| WavError("unknown sample rate".into()))?;
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
+        .make(&codec_params, &DecoderOptions::default())
         .map_err(|e| WavError(format!("decoder: {e}")))?;
 
     let mut samples: Vec<f32> = Vec::new();
+    let mut packet_samples: Option<SampleBuffer<f32>> = None;
     loop {
         let packet = match probed.format.next_packet() {
             Ok(p) => p,
@@ -73,7 +97,14 @@ fn decode_symphonia(bytes: &[u8]) -> Result<DecodedAudio, WavError> {
             Ok(decoded) => {
                 let spec = *decoded.spec();
                 channels = spec.channels.count() as u16;
-                let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                let required = decoded.frames() * usize::from(channels);
+                if packet_samples
+                    .as_ref()
+                    .is_none_or(|buf| buf.capacity() < required)
+                {
+                    packet_samples = Some(SampleBuffer::new(decoded.capacity() as u64, spec));
+                }
+                let buf = packet_samples.as_mut().unwrap();
                 buf.copy_interleaved_ref(decoded);
                 samples.extend_from_slice(buf.samples());
             }

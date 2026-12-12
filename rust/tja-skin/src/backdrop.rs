@@ -8,6 +8,8 @@ pub const GENRE_BACKGROUND_SCROLL_INTERVAL_MS: f64 = 30.0;
 
 /// Draw one horizontally tiled backdrop in the skin's logical coordinates.
 /// `tint` is OpenTaiko's `CTexture.color4` equivalent.
+// Many parameters: the signature mirrors the existing host/skin call sites; grouping them would be a wider refactor.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_tiled(
     backgrounds: &[Option<Texture>],
     frame: &mut Frame,
@@ -39,7 +41,7 @@ pub(crate) fn draw_tiled(
     if opacity == 1.0
         && tint & 0x00FF_FFFF == 0x00FF_FFFF
         && tile_width * gs == frame.width as f32
-        && logical_height as f32 * gs == frame.height as f32
+        && logical_height * gs == frame.height as f32
         && texture.blit_tiled_three_to_two(
             frame,
             scroll * texture.width as f32 / tile_width,
@@ -94,6 +96,10 @@ fn backdrop_tile_width(
     }
     let width = texture_width as f32 * logical_height / texture_height as f32;
     (width.is_finite() && width > 0.0).then_some(width)
+}
+
+fn scroll_offset(elapsed_ms: f64, tile_width: f32) -> f32 {
+    ((elapsed_ms.max(0.0) / GENRE_BACKGROUND_SCROLL_INTERVAL_MS) % tile_width as f64) as f32
 }
 
 #[cfg(test)]
@@ -185,8 +191,4 @@ mod tests {
         );
         assert_eq!(without_underlay, with_underlay);
     }
-}
-
-fn scroll_offset(elapsed_ms: f64, tile_width: f32) -> f32 {
-    ((elapsed_ms.max(0.0) / GENRE_BACKGROUND_SCROLL_INTERVAL_MS) % tile_width as f64) as f32
 }

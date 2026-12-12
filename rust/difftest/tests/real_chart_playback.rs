@@ -1,6 +1,6 @@
 //! Full-song smoke playback for the four supplied charts.
 //!
-//! Parser goldens prove structure against the Kotlin oracle. This test drives
+//! Parser goldens prove structure against the Kotlin implementation. This test drives
 //! the Rust engine through every chart event with OpenTaiko-style autoplay so
 //! a real long chart cannot pass merely because its first measures parse.
 
@@ -27,8 +27,13 @@ fn supplied_charts_finish_with_autoplay() {
         "real_iosys_aki_2024.tja",
         "real_hypernova.tja",
     ];
+    let fixtures = root.join("rust/difftest/fixtures");
+    if !names.iter().all(|name| fixtures.join(name).is_file()) {
+        eprintln!("skip: the real chart fixtures are not present");
+        return;
+    }
     for name in names {
-        let path = root.join("rust/difftest/fixtures").join(name);
+        let path = fixtures.join(name);
         let song = parse_with(
             &decode(&fs::read(&path).expect(name)),
             tja_core::ParseOptions::new(name),

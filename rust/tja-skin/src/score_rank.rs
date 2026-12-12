@@ -11,6 +11,82 @@ pub(crate) struct ScoreRankPopup {
     position: (i32, i32),
 }
 
+impl ScoreRankPopup {
+    pub fn load(dir: &Path, config: &SkinConfig) -> Self {
+        let first = |key, default| {
+            parse_f32_list(config.get(key), &[default])
+                .first()
+                .copied()
+                .unwrap_or(default) as i32
+        };
+        Self {
+            texture: texture::from_file(&dir.join("Graphics/5_Game/ScoreRank.png")).ok(),
+            position: (
+                first("Game_ScoreRank_X", 87.0),
+                first("Game_ScoreRank_Y", 98.0),
+            ),
+        }
+    }
+
+    pub fn visit(
+        &self,
+        ages: &[Option<f32>; 7],
+        gs: f32,
+        course: i32,
+        judge_move: (f32, f32),
+        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
+    ) -> bool {
+        if !(0..5).contains(&course) || !gs.is_finite() || gs <= 0.0 {
+            return true;
+        }
+        let Some(texture) = &self.texture else {
+            return true;
+        };
+        let (width, height) = (texture.width, texture.height / 7);
+        if width == 0 || height == 0 {
+            return true;
+        }
+        for (rank, age) in ages.iter().enumerate() {
+            let Some(age) = age.filter(|age| age.is_finite() && *age >= 0.0 && *age < 3000.0)
+            else {
+                continue;
+            };
+            let counter = age.floor();
+            let (opacity, scale, move_value) = if counter <= 255.0 {
+                (counter / 255.0, 1.0, 1.0 - counter / 255.0)
+            } else if counter <= 435.0 {
+                (
+                    1.0,
+                    1.0 + ((counter - 255.0) as f64).to_radians().sin() as f32 * 0.2,
+                    0.0,
+                )
+            } else if counter < 2745.0 {
+                (1.0, 1.0, 0.0)
+            } else {
+                ((3000.0 - counter) / 255.0, 1.0, -(counter - 2745.0) / 255.0)
+            };
+            if opacity <= 0.0 {
+                continue;
+            }
+            // The source truncates only the translated offset before adding
+            // it to its integer configured position; no JPOS displacement.
+            let x = self.position.0 as f32 + (judge_move.0 * move_value).trunc();
+            let y = self.position.1 as f32 + (judge_move.1 * move_value).trunc();
+            let dw = width as f32 * scale * gs;
+            let dh = height as f32 * scale * gs;
+            if !emit(static_gameplay_sprite(
+                GameplaySpriteTexture::ScoreRankPopup,
+                (0, rank * height, width, height),
+                (x * gs - dw / 2.0, y * gs - dh / 2.0, dw, dh),
+                opacity,
+            )) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +172,10 @@ mod tests {
     fn actual_nijiiro_rank_popup_selects_the_source_rows_without_repacking() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../app/src/main/assets/skins/jpn-nijiiro");
+        if !root.is_dir() {
+            eprintln!("skip: the jpn-nijiiro asset is not present");
+            return;
+        }
         let config = SkinConfig::load(&root).unwrap();
         let popup = ScoreRankPopup::load(&root, &config);
         assert_eq!(popup.position, (87, 98));
@@ -125,81 +205,5 @@ mod tests {
         );
         assert_eq!(actual, expected);
         assert!(actual.iter().filter(|&&pixel| pixel != 0xFF182838).count() > 1000);
-    }
-}
-
-impl ScoreRankPopup {
-    pub fn load(dir: &Path, config: &SkinConfig) -> Self {
-        let first = |key, default| {
-            parse_f32_list(config.get(key), &[default])
-                .first()
-                .copied()
-                .unwrap_or(default) as i32
-        };
-        Self {
-            texture: texture::from_file(&dir.join("Graphics/5_Game/ScoreRank.png")).ok(),
-            position: (
-                first("Game_ScoreRank_X", 87.0),
-                first("Game_ScoreRank_Y", 98.0),
-            ),
-        }
-    }
-
-    pub fn visit(
-        &self,
-        ages: &[Option<f32>; 7],
-        gs: f32,
-        course: i32,
-        judge_move: (f32, f32),
-        mut emit: impl FnMut(GameplaySpriteDraw) -> bool,
-    ) -> bool {
-        if !(0..5).contains(&course) || !gs.is_finite() || gs <= 0.0 {
-            return true;
-        }
-        let Some(texture) = &self.texture else {
-            return true;
-        };
-        let (width, height) = (texture.width, texture.height / 7);
-        if width == 0 || height == 0 {
-            return true;
-        }
-        for (rank, age) in ages.iter().enumerate() {
-            let Some(age) = age.filter(|age| age.is_finite() && *age >= 0.0 && *age < 3000.0)
-            else {
-                continue;
-            };
-            let counter = age.floor();
-            let (opacity, scale, move_value) = if counter <= 255.0 {
-                (counter / 255.0, 1.0, 1.0 - counter / 255.0)
-            } else if counter <= 435.0 {
-                (
-                    1.0,
-                    1.0 + ((counter - 255.0) as f64).to_radians().sin() as f32 * 0.2,
-                    0.0,
-                )
-            } else if counter < 2745.0 {
-                (1.0, 1.0, 0.0)
-            } else {
-                ((3000.0 - counter) / 255.0, 1.0, -(counter - 2745.0) / 255.0)
-            };
-            if opacity <= 0.0 {
-                continue;
-            }
-            // The source truncates only the translated offset before adding
-            // it to its integer configured position; no JPOS displacement.
-            let x = self.position.0 as f32 + (judge_move.0 * move_value).trunc();
-            let y = self.position.1 as f32 + (judge_move.1 * move_value).trunc();
-            let dw = width as f32 * scale * gs;
-            let dh = height as f32 * scale * gs;
-            if !emit(static_gameplay_sprite(
-                GameplaySpriteTexture::ScoreRankPopup,
-                (0, rank * height, width, height),
-                (x * gs - dw / 2.0, y * gs - dh / 2.0, dw, dh),
-                opacity,
-            )) {
-                return false;
-            }
-        }
-        true
     }
 }

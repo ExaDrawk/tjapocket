@@ -1,0 +1,22 @@
+[package]
+name = "tja-lua"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Off by default: enables H.264 MP4 playback for VIDEO (see tja-video).
+default = []
+video = ["tja-video/media"]
+
+[dependencies]
+# Same feature set as tja-skin so the workspace unifies on one mlua build ("send" is part of it).
+mlua = { version = "0.12.1", default-features = false, features = ["lua54", "vendored", "send"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1.0"
+png = "0.17"
+tja-core = { path = "../tja-core" }
+tja-library = { path = "../tja-library" }
+tja-render = { path = "../tja-render" }
+tja-skin = { path = "../tja-skin" }
+tja-video = { path = "../tja-video" }

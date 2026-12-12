@@ -9,6 +9,10 @@ use tja_skin::GameplaySpriteTexture as T;
 fn rank_popup_cpu_separate_and_hardware_paths_share_the_topmost_rank_commands() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = workspace.join("app/src/main/assets/skins/jpn-nijiiro");
+    if !root.is_dir() {
+        eprintln!("skip: the jpn-nijiiro asset is not present");
+        return;
+    }
     let layout = fs::read_to_string(root.join("TjaPocketGameplay.ini")).unwrap();
     let mut game = Session::new_with_skin(
         "BPM:120\nCOURSE:Oni\n#START\n0000,\n0000,\n0000,\n#END",
@@ -79,7 +83,9 @@ fn rank_popup_cpu_separate_and_hardware_paths_share_the_topmost_rank_commands() 
             .unwrap();
             let commands = &buffer[..count * NOTE_SPRITE_STRIDE];
             let rank = commands
-                .chunks_exact(NOTE_SPRITE_STRIDE)
+                .as_chunks::<NOTE_SPRITE_STRIDE>()
+                .0
+                .iter()
                 .filter(|command| command[0] == T::ScoreRankPopup as u16 as f32)
                 .collect::<Vec<_>>();
             if age == 3000 {
@@ -92,7 +98,9 @@ fn rank_popup_cpu_separate_and_hardware_paths_share_the_topmost_rank_commands() 
                 (0.0, 720.0, 140.0, 120.0)
             );
             let last_actor = commands
-                .chunks_exact(NOTE_SPRITE_STRIDE)
+                .as_chunks::<NOTE_SPRITE_STRIDE>()
+                .0
+                .iter()
                 .rposition(|command| !(160.0..=164.0).contains(&command[0]))
                 .unwrap();
             assert_eq!(
@@ -101,7 +109,9 @@ fn rank_popup_cpu_separate_and_hardware_paths_share_the_topmost_rank_commands() 
             );
             if full {
                 let score = commands
-                    .chunks_exact(NOTE_SPRITE_STRIDE)
+                    .as_chunks::<NOTE_SPRITE_STRIDE>()
+                    .0
+                    .iter()
                     .position(|command| command[0] == T::Score as u16 as f32)
                     .unwrap();
                 assert!(score < last_actor);

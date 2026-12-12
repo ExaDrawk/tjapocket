@@ -45,9 +45,9 @@ fn main() {
     fs::create_dir_all(&output).unwrap();
     let mut select = SelectSkin::load(&root).unwrap();
     let songs = [SongBar {
-            favorite: false,
-            box_character: "0".into(),
-            metadata: Default::default(),
+        favorite: false,
+        box_character: "0".into(),
+        metadata: Default::default(),
         kind: SongBarKind::Song,
         title: "OpenTaiko Screen Port Check".into(),
         subtitle: String::new(),

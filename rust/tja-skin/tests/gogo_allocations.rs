@@ -7,6 +7,10 @@ mod allocations;
 fn gogo_sprite_sampling_allocates_nothing_after_loading_actual_skin_assets() {
     let root =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/skins/jpn-nijiiro");
+    if !root.is_dir() {
+        eprintln!("skip: the jpn-nijiiro asset is not present");
+        return;
+    }
     let skin = tja_skin::GameSkin::load(&root).unwrap();
     let mut count = 0;
     let mut fire_count = 0;

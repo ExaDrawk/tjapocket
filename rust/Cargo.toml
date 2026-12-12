@@ -4,10 +4,13 @@ members = [
     "tja-core",
     "tja-skin",
     "tja-render",
+    "tja-render-gpu",
     "tja-audio",
     "tja-input",
     "tja-library",
     "tja-app",
+    "tja-lua",
+    "tja-video",
     "difftest",
 ]
 

@@ -1,4 +1,4 @@
-//! Tiny INI reader for TjaPocket layout config (PLAN #6: coordinates
+//! Tiny INI reader for TjaPocket layout config (coordinates
 //! live in config files, never in code). Accepts `key=value` inside
 //! `[section]` blocks, `//` comments, and OpenTaiko-style absolute pixel
 //! values in the skin resolution space.

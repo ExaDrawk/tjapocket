@@ -24,6 +24,13 @@ fn fixture_root() -> PathBuf {
 #[test]
 fn supplied_chart_wave_names_resolve_in_the_same_song_folder() {
     let fixture = fixture_root();
+    let present = PAIRS.iter().all(|(chart, audio)| {
+        fixture.join(chart).is_file() && fixture.join("audio").join(audio).is_file()
+    });
+    if !present {
+        eprintln!("skip: the real chart/audio fixtures are not present");
+        return;
+    }
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time")

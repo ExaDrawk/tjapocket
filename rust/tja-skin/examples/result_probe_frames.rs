@@ -50,6 +50,8 @@ fn main() {
 
     let mut skin = ResultSkin::load(&root).unwrap();
     let mut result = PlayResultTja {
+        regular: Default::default(),
+        dan_notes_total: 0,
         rank_ceiling: 1_000_000,
         score: 1202820,
         perfect: 999,
@@ -60,6 +62,7 @@ fn main() {
         mine_avoid: 0,
         max_combo: 999,
         gauge: 100.0,
+        adlib: 0,
         cleared: true,
         total_notes: 1011,
         branch: 0,
@@ -69,6 +72,7 @@ fn main() {
         dan_exam_results: Vec::new(),
         dan_failed_segment: -1,
         dan_failure_song_title: None,
+        dan_song_reached: None,
         dan_overall_status: None,
         tower_failed: false,
         tower_lives_remaining: -1,
@@ -92,7 +96,11 @@ fn main() {
         1.0,
         &result,
         "まだせいったま2000",
-        1,
+        if std::env::args().any(|arg| arg == "--course5") {
+            5
+        } else {
+            1
+        },
         5,
         3000.0,
         false,
@@ -100,7 +108,10 @@ fn main() {
         0,
         0,
     );
-    println!("{{\"first_draw_ms\":{}}}", cold_start.elapsed().as_secs_f64() * 1000.0);
+    println!(
+        "{{\"first_draw_ms\":{}}}",
+        cold_start.elapsed().as_secs_f64() * 1000.0
+    );
     if std::env::args().any(|arg| arg == "--failed-variant-cost") {
         let mut failed = result.clone();
         failed.score = 0;
@@ -111,9 +122,23 @@ fn main() {
         failed.cleared = false;
         failed.full_combo = false;
         let failed_start = std::time::Instant::now();
-        skin.draw(&mut Frame::new(&mut pixels, width, height), 1.0, &failed,
-            "まだせいったま2000", 1, 5, 3000.0, false, None, 0, 0);
-        println!("{{\"failed_after_clear_ms:{}}}", failed_start.elapsed().as_secs_f64() * 1000.0);
+        skin.draw(
+            &mut Frame::new(&mut pixels, width, height),
+            1.0,
+            &failed,
+            "まだせいったま2000",
+            1,
+            5,
+            3000.0,
+            false,
+            None,
+            0,
+            0,
+        );
+        println!(
+            "{{\"failed_after_clear_ms:{}}}",
+            failed_start.elapsed().as_secs_f64() * 1000.0
+        );
     }
     for ms in [3000.0, 13700.0, 20000.0] {
         skin.draw(
@@ -141,15 +166,28 @@ fn main() {
             let mut times = Vec::with_capacity(128);
             for index in 0..128 {
                 let start = std::time::Instant::now();
-                skin.draw(&mut Frame::new(&mut pixels, width, height), 1.0, &result,
-                    "まだせいったま2000", 1, 5, ms + index as f64 * 1000.0 / 60.0,
-                    false, None, 0, 0);
+                skin.draw(
+                    &mut Frame::new(&mut pixels, width, height),
+                    1.0,
+                    &result,
+                    "まだせいったま2000",
+                    1,
+                    5,
+                    ms + index as f64 * 1000.0 / 60.0,
+                    false,
+                    None,
+                    0,
+                    0,
+                );
                 std::hint::black_box(&pixels);
                 times.push(start.elapsed().as_secs_f64() * 1000.0);
             }
             times.sort_by(f64::total_cmp);
-            println!("{{\"phase_ms\":{ms},\"mean_ms\":{},\"p95_ms\":{},\"frames\":128}}",
-                times.iter().sum::<f64>() / times.len() as f64, times[121]);
+            println!(
+                "{{\"phase_ms\":{ms},\"mean_ms\":{},\"p95_ms\":{},\"frames\":128}}",
+                times.iter().sum::<f64>() / times.len() as f64,
+                times[121]
+            );
         }
     }
     println!("Result probe frames: {}", output.display());

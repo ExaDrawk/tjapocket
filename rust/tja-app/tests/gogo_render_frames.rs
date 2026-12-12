@@ -5,6 +5,10 @@ use tja_app::{session::LaneRenderer, Session};
 fn gogo_cpu_and_separate_lane_keep_fire_and_splash_visible_in_the_same_order() {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let root = workspace.join("app/src/main/assets/skins/jpn-nijiiro");
+    if !root.is_dir() {
+        eprintln!("skip: the jpn-nijiiro asset is not present");
+        return;
+    }
     let layout = fs::read_to_string(root.join("TjaPocketGameplay.ini")).unwrap();
     let mut game = Session::new_with_skin(
         "BPM:120\nCOURSE:Oni\n#START\n#GOGOSTART\n\

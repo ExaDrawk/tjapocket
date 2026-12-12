@@ -39,17 +39,21 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
     use tja_app::select_session::SelectEntry;
     use tja_app::{DifficultySession, SelectSession};
     let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app");
-    let output = base.join("build/verification/v166-live-menu");
+    let output = base.join("build/verification/menu-frames");
     std::fs::create_dir_all(&output).unwrap();
     for (name, directory) in [
         ("simple", "src/main/assets/open-taiko"),
         ("nijiiro", "src/main/assets/skins/jpn-nijiiro"),
     ] {
         let root = base.join(directory);
+        if !root.is_dir() {
+            eprintln!("skip: {name} skin is not present");
+            continue;
+        }
         let select = Arc::new(Mutex::new(SelectSession::new(
             &root,
             vec![SelectEntry {
-            metadata: Default::default(),
+                metadata: Default::default(),
                 title: "OpenTaiko Screen Port Check".into(),
                 subtitle: String::new(),
                 genre: "Namco Original".into(),
@@ -61,9 +65,12 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
                 preimage: None,
                 levels: [-1, -1, -1, 3, -1],
                 bpms: [120; 3],
-            rank_ceilings: [0; 5],
+                rank_ceilings: [0; 5],
                 maker: String::new(),
                 dan_songs: Vec::new(),
+                level_decimal: None,
+                dan_tick: 0,
+                dan_tick_color: Default::default(),
             }],
         )));
         let (width, height) = select.lock().unwrap().resolution();
@@ -94,16 +101,23 @@ fn render_live_menu_transition_frames_without_using_outputs_as_goldens() {
         }
     }
     std::fs::write(output.join("metadata.json"),
-        "{\"role\":\"host-output-not-golden\",\"visual_pass\":false,\"source_commit\":\"56904e4000762a881034979562b8ebf58055acad\",\"select_epoch_ms\":8400,\"counter\":\"ctDifficultyIn\",\"reference_binary_equivalence_verified\":false}\n").unwrap();
+        "{\"role\":\"host-output-not-golden\",\"visual_pass\":false,\"select_epoch_ms\":8400,\"counter\":\"ctDifficultyIn\",\"reference_binary_equivalence_verified\":false}\n").unwrap();
 }
 
 #[test]
 fn render_fifostart_curtain_frames() {
     let skin_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/open-taiko");
+    if !skin_dir.is_dir() {
+        eprintln!("skip: the open-taiko asset is not present");
+        return;
+    }
     let out_dir = std::env::var_os("TJA_CURTAIN_OUTPUT")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/session-2026-10-01"));
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../app/build/verification/curtain-frames")
+        });
     let _ = std::fs::create_dir_all(&out_dir);
     let mut loading = SongLoadingSkin::load(&skin_dir).expect("bundled song-loading scene");
     let fifo = FifoStart::load(&skin_dir).expect("bundled curtain assets");

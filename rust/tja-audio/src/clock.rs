@@ -1,4 +1,4 @@
-//! Audio master clock: frames ÷ sample rate = song time (PLAN #11).
+//! Audio master clock: frames ÷ sample rate = song time.
 //! No wall-clock reads and no MediaPlayer chasing; the platform backend
 //! reports written/played frame counters and everything derives from them.
 
