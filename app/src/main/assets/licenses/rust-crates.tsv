@@ -1,41 +1,81 @@
 adler2	2.0.1	0bsd,apache-2.0,mit	0BSD OR MIT OR Apache-2.0	https://github.com/oyvindln/adler2	
 allocator-api2	0.2.21	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/zakarumych/allocator-api2	
+android_system_properties	0.1.7	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/nical/android_system_properties	Copyright 2016 Nicolas Silva | Copyright (c) 2013 Nicolas Silva
+arrayref	0.3.9	bsd-3-clause	BSD-2-Clause	https://github.com/droundy/arrayref	Copyright (c) 2015 David Roundy <roundyd@physics.oregonstate.edu>
 arrayvec	0.7.8	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/bluss/arrayvec	
+ash	0.38.0+1.3.281	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/ash-rs/ash	Copyright 2016 Maik Klein | Copyright (c) 2016 ASH
 autocfg	1.5.1	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/cuviper/autocfg	Copyright (c) 2018 Josh Stone
 bitflags	1.3.2	apache-2.0,mit	MIT/Apache-2.0	https://github.com/bitflags/bitflags	Copyright (c) 2014 The Rust Project Developers
 bitflags	2.13.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/bitflags/bitflags	Copyright (c) 2014 The Rust Project Developers
+bit-set	0.11.1	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-vec	Copyright (c) 2023 The Rust Project Developers
+bit-vec	0.10.2	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/contain-rs/bit-vec	Copyright (c) 2023 The Rust Project Developers
+block2	0.6.2	mit	MIT	https://github.com/madsmtm/objc2	
 bstr	1.13.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/BurntSushi/bstr	Copyright (c) 2018-2019 Andrew Gallant
+bumpalo	3.20.4	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/fitzgen/bumpalo	Copyright (c) 2019 Nick Fitzgerald
 bytemuck	1.25.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/Lokathor/bytemuck	Copyright (c) 2019 Daniel "Lokathor" Gee.
+bytemuck_derive	1.12.1	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/Lokathor/bytemuck	Copyright (c) 2019 Daniel "Lokathor" Gee.
 bytes	1.12.1	mit	MIT	https://github.com/tokio-rs/bytes	Copyright (c) 2018 Carl Lerche
 cc	1.4.7	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/cc-rs	Copyright (c) 2014 Alex Crichton
 cesu8	1.1.0	apache-2.0,mit	Apache-2.0/MIT	https://github.com/emk/cesu8-rs	
+cfg_aliases	0.2.2	mit	MIT	https://github.com/katharostech/cfg_aliases	Copyright (c) 2020 Katharos Technology
 cfg-if	1.0.5	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/cfg-if	Copyright (c) 2014 Alex Crichton
+codespan-reporting	0.13.1	apache-2.0	Apache-2.0	https://github.com/brendanzab/codespan	
 combine	4.6.8	mit	MIT	https://github.com/Marwes/combine	Copyright (c) 2015 Markus Westerlind
+concurrent-queue	2.5.0	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/smol-rs/concurrent-queue	
 core_detect	1.0.0	apache-2.0,mit	MIT/Apache-2.0	https://github.com/thomcc/core_detect	Copyright (c) 2017-2020 The Rust Project Developers
 core_maths	0.1.1	mit	MIT	https://github.com/robertbastian/core_maths	Copyright (c) 2024 Robert Bastian
 crc32fast	1.5.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/srijs/rust-crc32fast	Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
+crossbeam-utils	0.8.23	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/crossbeam-rs/crossbeam	Copyright (c) 2019 The Crossbeam Project Developers
+crunchy	0.2.4	mit	MIT	https://github.com/eira-fransham/crunchy	Copyright 2017-2023 Eira Fransham.
+dispatch2	0.3.1	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+dlib	0.5.3	mit	MIT	https://github.com/elinorbgr/dlib	Copyright (c) 2015 Victor Berger
+document-features	0.2.12	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/slint-ui/document-features	Copyright (c) 2020 Olivier Goffart <ogoffart@sixtyfps.io>
 either	1.18.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rayon-rs/either	Copyright (c) 2015
 encoding_rs	0.8.41	apache-2.0,bsd-3-clause,mit	(Apache-2.0 OR MIT) AND BSD-3-Clause	https://github.com/hsivonen/encoding_rs	
 equivalent	1.0.2	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/indexmap-rs/equivalent	Copyright (c) 2016--2023
 extended	0.1.0	mit	MIT	https://github.com/depp/extended-rs	Copyright 2022 Dietrich Epp
+fallible-iterator	0.3.0	apache-2.0,mit	MIT/Apache-2.0	https://github.com/sfackler/rust-fallible-iterator	Copyright (c) 2015 The rust-openssl-verify Developers
+fallible-streaming-iterator	0.1.9	apache-2.0,mit	MIT/Apache-2.0	https://github.com/sfackler/fallible-streaming-iterator	Copyright (c) 2016 The fallible-streaming-iterator Developers
 fdeflate	0.3.7	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/image-rs/fdeflate	
 find-msvc-tools	0.1.13	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/cc-rs	Copyright (c) 2014 Alex Crichton
 flate2	1.1.10	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/flate2-rs	Copyright (c) 2014-2026 Alex Crichton
 foldhash	0.1.5	zlib	Zlib	https://github.com/orlp/foldhash	Copyright (c) 2024 Orson Peters
+foldhash	0.2.0	zlib	Zlib	https://github.com/orlp/foldhash	Copyright (c) 2024 Orson Peters
 fontdue	0.9.4	apache-2.0,mit,zlib	MIT OR Apache-2.0 OR Zlib	https://github.com/mooman219/fontdue	Copyright (c) 2019 Joe C (mooman219)
+futures-core	0.3.34	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/futures-rs	Copyright (c) 2016 Alex Crichton | Copyright (c) 2017 The Tokio Authors
+futures-task	0.3.34	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/futures-rs	Copyright (c) 2016 Alex Crichton | Copyright (c) 2017 The Tokio Authors
+futures-util	0.3.34	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/futures-rs	Copyright (c) 2016 Alex Crichton | Copyright (c) 2017 The Tokio Authors
+gl_generator	0.14.0	apache-2.0	Apache-2.0	https://github.com/brendanzab/gl-rs/	
+glow	0.18.0	apache-2.0,mit,zlib	MIT OR Apache-2.0 OR Zlib	https://github.com/grovesNL/glow	
+glutin_wgl_sys	0.6.1	apache-2.0	Apache-2.0	https://github.com/rust-windowing/glutin	Copyright 2022 Kirill Chibisov
+gpu-allocator	0.28.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/Traverse-Research/gpu-allocator	Copyright 2021 Traverse Research B.V. | Copyright (c) 2021 Traverse Research B.V.
+half	2.7.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/VoidStarKat/half-rs	
 hashbrown	0.15.5	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	Copyright (c) 2016 Amanieu d'Antras
+hashbrown	0.16.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	Copyright (c) 2016 Amanieu d'Antras
+hashbrown	0.17.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/hashbrown	Copyright (c) 2016 Amanieu d'Antras
+hashlink	0.12.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/djc/hashlink	
+indexmap	2.14.2	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/indexmap-rs/indexmap	Copyright (c) 2016--2017
 itoa	1.0.18	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/itoa	
 jni	0.21.1	apache-2.0,mit	MIT/Apache-2.0	https://github.com/jni-rs/jni-rs	Copyright (c) 2016 Prevoty, Inc. and jni-rs contributors
 jni-sys	0.3.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/jni-rs/jni-sys	Copyright (c) 2015 The rust-jni-sys Developers
 jni-sys	0.4.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/jni-rs/jni-sys	Copyright (c) 2015 The rust-jni-sys Developers
 jni-sys-macros	0.4.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/jni-rs/jni-sys	
+jpeg-decoder	0.3.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/image-rs/jpeg-decoder	Copyright (c) 2016 The jpeg-decoder Developers
+js-sys	0.3.107	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys	Copyright (c) 2014 Alex Crichton
+khronos_api	3.1.0	apache-2.0	Apache-2.0	https://github.com/brendanzab/gl-rs/	
+khronos-egl	6.0.0	apache-2.0,mit	MIT/Apache-2.0	https://github.com/timothee-haudebourg/khronos-egl	
 lazy_static	1.5.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang-nursery/lazy-static.rs	Copyright (c) 2010 The Rust Project Developers
 libc	0.2.189	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/libc	
+libloading	0.8.9	isc	ISC	https://github.com/nagisa/rust_libloading/	Copyright © 2015, Simonas Kazlauskas
 libm	0.2.16	mit	MIT	https://github.com/rust-lang/compiler-builtins	Copyright (c) 2018 Jorge Aparicio | Copyright © 2005-2020 Rich Felker, et al. | Copyright © 1993,2004 Sun Microsystems or | Copyright © 2003-2011 David Schultz or | Copyright © 2003-2009 Steven G. Kargl or | Copyright © 2003-2009 Bruce D. Evans or | Copyright © 2008 Stephen L. Moshier or | Copyright © 2017-2018 Arm Limited
+libsqlite3-sys	0.40.0	mit	MIT	https://github.com/rusqlite/rusqlite	Copyright (c) 2014 The rusqlite developers
+litrs	1.1.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/LukasKalbertodt/litrs	Copyright (c) 2020 Project Developers
 lock_api	0.4.14	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	Copyright (c) 2016 The Rust Project Developers
 log	0.4.34	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/log	Copyright (c) 2014 The Rust Project Developers
-lua-src	551.0.2	mit	MIT	https://github.com/mlua-rs/lua-src-rs	Copyright (c) 2020 Aleksandr Orlenko | Copyright © 1994–2017 Lua.org, PUC-Rio.
 luajit-src	210.7.3+1ee778a	mit	MIT	https://github.com/mlua-rs/luajit-src-rs	Copyright (c) 2020-2025 Aleksandr Orlenko
+lua-src	551.0.2	mit	MIT	https://github.com/mlua-rs/lua-src-rs	Copyright (c) 2020 Aleksandr Orlenko | Copyright © 1994–2017 Lua.org, PUC-Rio.
+macro_rules_attribute	0.2.3	apache-2.0,mit,zlib	Apache-2.0 OR MIT OR Zlib	https://github.com/danielhenrymantilla/macro_rules_attribute-rs	Copyright 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com> | Copyright (c) 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>
+macro_rules_attribute-proc_macro	0.2.3	apache-2.0,mit,zlib	Apache-2.0 OR MIT OR Zlib	https://github.com/danielhenrymantilla/macro_rules_attribute-rs	Copyright 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com> | Copyright (c) 2019 Daniel Henry-Mantilla <daniel.henry.mantilla@gmail.com>
 memchr	2.8.3	mit,unlicense	Unlicense OR MIT	https://github.com/BurntSushi/memchr	Copyright (c) 2015 Andrew Gallant
 miniz_oxide	0.8.9	apache-2.0,mit,zlib	MIT OR Zlib OR Apache-2.0	https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide	Copyright 2013-2014 RAD Game Tools and Valve Software | Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC | Copyright (c) 2017 Frommi | Copyright (c) 2017-2024 oyvindln | Copyright (c) 2020 Frommi
 miniz_oxide	0.9.1	apache-2.0,mit,zlib	MIT OR Zlib OR Apache-2.0	https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide	Copyright 2013-2014 RAD Game Tools and Valve Software | Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC | Copyright (c) 2017 Frommi | Copyright (c) 2017-2024 oyvindln | Copyright (c) 2020 Frommi
@@ -44,14 +84,41 @@ mlua-sys	0.12.0	mit	MIT	https://github.com/mlua-rs/mlua
 multiversion	0.9.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/calebzulawski/multiversion	Copyright 2019 Caleb Zulawski
 multiversion_no_op	1.0.0	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/hsivonen/multiversion_no_op	
 multiversion-macros	0.9.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/calebzulawski/multiversion	Copyright 2019 Caleb Zulawski
+naga	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+naga-types	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+ndk-sys	0.6.0+11769913	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-mobile/ndk	
 num-traits	0.2.19	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-num/num-traits	Copyright (c) 2014 The Rust Project Developers
+objc2	0.6.5	mit	MIT	https://github.com/madsmtm/objc2	
+objc2-core-foundation	0.3.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+objc2-core-graphics	0.3.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+objc2-encode	4.1.0	mit	MIT	https://github.com/madsmtm/objc2	
+objc2-foundation	0.3.2	mit	MIT	https://github.com/madsmtm/objc2	
+objc2-io-surface	0.3.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+objc2-metal	0.3.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+objc2-quartz-core	0.3.2	apache-2.0,mit,zlib	Zlib OR Apache-2.0 OR MIT	https://github.com/madsmtm/objc2	
+once_cell	1.21.4	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/matklad/once_cell	
+ordered-float	5.5.1	mit	MIT	https://github.com/reem/rust-ordered-float	Copyright (c) 2015 Jonathan Reem
 parking_lot	0.12.5	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	Copyright (c) 2016 The Rust Project Developers
 parking_lot_core	0.9.12	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/Amanieu/parking_lot	Copyright (c) 2016 The Rust Project Developers
+pastey	0.2.3	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/as1100k/pastey	
+pin-project-lite	0.2.19	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/taiki-e/pin-project-lite	
 pkg-config	0.3.34	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-lang/pkg-config-rs	Copyright (c) 2014 Alex Crichton
 png	0.17.16	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/image-rs/image-png	Copyright (c) 2015 nwin
+pollster	0.3.0	apache-2.0,mit	Apache-2.0/MIT	https://github.com/zesterer/pollster	Copyright (c) 2020-2021 Joshua Barretto
+portable-atomic	1.15.0	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/taiki-e/portable-atomic	
+portable-atomic-util	0.2.8	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/taiki-e/portable-atomic-util	
+presser	0.3.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/EmbarkStudios/presser	Copyright (c) 2019 Embark Studios
 proc-macro2	1.0.107	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/proc-macro2	
+profiling	1.0.18	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/aclysma/profiling	
 quote	1.0.47	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/quote	
+range-alloc	0.1.5	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/range-alloc	Copyright (c) 2023 The gfx-rs developers
+raw-window-handle	0.6.2	apache-2.0,mit,zlib	MIT OR Apache-2.0 OR Zlib	https://github.com/rust-windowing/raw-window-handle	Copyright (c) 2019 Osspial | Copyright (c) 2020 Osspial
+raw-window-metal	1.1.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rust-windowing/raw-window-metal	
 redox_syscall	0.5.18	mit	MIT	https://gitlab.redox-os.org/redox-os/syscall	Copyright (c) 2017 Redox OS Developers
+renderdoc-sys	1.1.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/ebkalderon/renderdoc-rs	Copyright (c) 2022 Eyal Kalderon
+rsqlite-vfs	0.2.0	mit	MIT	https://github.com/Spxg/sqlite-wasm-rs	
+rusqlite	0.43.0	mit	MIT	https://github.com/rusqlite/rusqlite	Copyright (c) 2014 The rusqlite developers
+rustc-hash	1.1.0	apache-2.0,mit	Apache-2.0/MIT	https://github.com/rust-lang-nursery/rustc-hash	
 rustc-hash	2.1.3	apache-2.0,mit	Apache-2.0 OR MIT	https://github.com/rust-lang/rustc-hash	
 rustversion	1.0.23	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/rustversion	
 same-file	1.0.6	mit,unlicense	Unlicense/MIT	https://github.com/BurntSushi/same-file	Copyright (c) 2017 Andrew Gallant
@@ -63,7 +130,13 @@ serde_json	1.0.154	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/serde-rs/
 shlex	2.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/comex/rust-shlex	Copyright 2015 Nicholas Allegra (comex). | Copyright (c) 2015 Nicholas Allegra (comex).
 simd-adler32	0.3.10	mit	MIT	https://github.com/mcountryman/simd-adler32	
 simdutf8	0.1.5	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/rusticstuff/simdutf8	
+slab	0.4.12	mit	MIT	https://github.com/tokio-rs/slab	Copyright (c) 2019 Carl Lerche
+slotmap	1.1.1	zlib	Zlib	https://github.com/orlp/slotmap	Copyright (c) 2021 Orson Peters <orsonpeters@gmail.com>
 smallvec	1.16.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/servo/rust-smallvec	Copyright (c) 2018 The Servo Project Developers
+spirv	0.4.0+sdk-1.4.341.0	apache-2.0	Apache-2.0	https://github.com/gfx-rs/rspirv	
+sqlite-wasm-rs	0.6.3	mit	MIT	https://github.com/Spxg/sqlite-wasm-rs	Copyright (c) 2024 Spxg
+static_assertions	1.1.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/nvzqz/static-assertions-rs	Copyright (c) 2017 Nikolai Vazquez
+strict-num	0.1.1	mit	MIT	https://github.com/RazrFalcon/strict-num	Copyright (c) 2022 Yevhenii Reizner
 symphonia	0.5.5	mpl-2.0	MPL-2.0	https://github.com/pdeljanov/Symphonia	
 symphonia-bundle-flac	0.5.5	mpl-2.0	MPL-2.0	https://github.com/pdeljanov/Symphonia	
 symphonia-bundle-mp3	0.5.5	mpl-2.0	MPL-2.0	https://github.com/pdeljanov/Symphonia	
@@ -80,13 +153,40 @@ symphonia-metadata	0.5.5	mpl-2.0	MPL-2.0	https://github.com/pdeljanov/Symphonia
 symphonia-utils-xiph	0.5.5	mpl-2.0	MPL-2.0	https://github.com/pdeljanov/Symphonia	
 syn	2.0.119	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/syn	
 syn	3.0.6	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/syn	
+termcolor	1.4.1	mit,unlicense	Unlicense OR MIT	https://github.com/BurntSushi/termcolor	Copyright (c) 2015 Andrew Gallant
 thiserror	1.0.69	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	
+thiserror	2.0.21	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	
 thiserror-impl	1.0.69	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	
+thiserror-impl	2.0.21	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/dtolnay/thiserror	
+tiny-skia	0.12.0	bsd-3-clause	BSD-3-Clause	https://github.com/linebender/tiny-skia	Copyright (c) 2011 Google Inc. All rights reserved. | Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+tiny-skia-path	0.12.0	bsd-3-clause	BSD-3-Clause	https://github.com/linebender/tiny-skia/tree/master/path	Copyright (c) 2011 Google Inc. All rights reserved. | Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+tokio	1.54.1	mit	MIT	https://github.com/tokio-rs/tokio	
 ttf-parser	0.25.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/harfbuzz/ttf-parser	Copyright (c) 2018 Yevhenii Reizner
 unicode-ident	1.0.26	apache-2.0,mit,unicode-3.0	(MIT OR Apache-2.0) AND Unicode-3.0	https://github.com/dtolnay/unicode-ident	Copyright © 1991-2023 Unicode, Inc.
+unicode-width	0.1.14	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/unicode-rs/unicode-width	Copyright (c) 2015 The Rust Project Developers
+vcpkg	0.2.15	apache-2.0,mit	MIT/Apache-2.0	https://github.com/mcgoo/vcpkg-rs	Copyright (c) 2017 Jim McGrath
+version_check	0.9.5	apache-2.0,mit	MIT/Apache-2.0	https://github.com/SergioBenitez/version_check	Copyright (c) 2017-2018 Sergio Benitez
 walkdir	2.5.0	mit,unlicense	Unlicense/MIT	https://github.com/BurntSushi/walkdir	Copyright (c) 2015 Andrew Gallant
+wasm-bindgen	0.2.130	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen	Copyright (c) 2014 Alex Crichton
+wasm-bindgen-futures	0.4.80	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/futures	Copyright (c) 2014 Alex Crichton
+wasm-bindgen-macro	0.2.130	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/macro	Copyright (c) 2014 Alex Crichton
+wasm-bindgen-macro-support	0.2.130	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/main/crates/macro-support	Copyright (c) 2014 Alex Crichton
+wasm-bindgen-shared	0.2.130	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared	Copyright (c) 2014 Alex Crichton
+wayland-sys	0.31.11	mit	MIT	https://github.com/smithay/wayland-rs	Copyright (c) 2015 Elinor Berger
+web-sys	0.3.107	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys	Copyright (c) 2014 Alex Crichton
+wgpu	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-core	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-core-deps-apple	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-core-deps-emscripten	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-core-deps-linux-android-bsd	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-core-deps-windows	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-hal	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-naga-bridge	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-sync	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
+wgpu-types	31.0.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/gfx-rs/wgpu	Copyright (c) 2026 The gfx-rs developers
 which	8.0.6	mit	MIT	https://github.com/harryfei/which-rs.git	Copyright (c) 2015 fangyuanziti
 winapi-util	0.1.11	mit,unlicense	Unlicense OR MIT	https://github.com/BurntSushi/winapi-util	Copyright (c) 2017 Andrew Gallant
+windows	0.62.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows_aarch64_gnullvm	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows_aarch64_msvc	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows_i686_gnu	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
@@ -94,9 +194,21 @@ windows_i686_msvc	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/mic
 windows_x86_64_gnu	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows_x86_64_gnullvm	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows_x86_64_msvc	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-collections	0.3.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-core	0.62.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-future	0.3.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-implement	0.60.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-interface	0.59.3	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows-link	0.2.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-numerics	0.3.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-result	0.4.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-strings	0.5.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows-sys	0.45.0	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows-sys	0.61.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
 windows-targets	0.42.2	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+windows-threading	0.2.1	apache-2.0,mit	MIT OR Apache-2.0	https://github.com/microsoft/windows-rs	
+xml-rs	0.8.29	mit	MIT	https://github.com/kornelski/xml-rs	Copyright (c) 2014 Vladimir Matveev
+zerocopy	0.8.66	apache-2.0,bsd-3-clause,mit	BSD-2-Clause OR Apache-2.0 OR MIT	https://github.com/google/zerocopy	Copyright 2023 The Fuchsia Authors | Copyright 2019 The Fuchsia Authors.
+zerocopy-derive	0.8.66	apache-2.0,bsd-3-clause,mit	BSD-2-Clause OR Apache-2.0 OR MIT	https://github.com/google/zerocopy	Copyright 2023 The Fuchsia Authors | Copyright 2019 The Fuchsia Authors.
 zlib-rs	0.6.8	zlib	Zlib	https://github.com/trifectatechfoundation/zlib-rs	
 zmij	1.0.23	mit	MIT	https://github.com/dtolnay/zmij	

@@ -84,13 +84,13 @@ class TrainingInstrumentation : Instrumentation() {
             report.put("skinConfig",JSONObject(NativeBridge.nativeTrainingSkinConfig(skin)))
             val fixture=File(targetContext.filesDir,"training-qa/${java.util.UUID.randomUUID()}").also { check(it.mkdirs() || it.isDirectory) }
             val audio=File(fixture,"clock.wav")
-            val samples=48000*16
+            val samples=48000*90
             val pcm=ByteBuffer.allocate(44+samples*2).order(ByteOrder.LITTLE_ENDIAN)
             pcm.put("RIFF".toByteArray()).putInt(36+samples*2).put("WAVEfmt ".toByteArray()).putInt(16)
                 .putShort(1).putShort(1).putInt(48000).putInt(96000).putShort(2).putShort(16).put("data".toByteArray()).putInt(samples*2)
             repeat(samples) { i -> pcm.putShort((kotlin.math.sin(i*2*Math.PI*440/48000)*1500).toInt().toShort()) }
             audio.writeBytes(pcm.array())
-            val chart=File(fixture,"training.tja").apply { writeText("TITLE:Training QA\nBPM:120\nWAVE:clock.wav\nCOURSE:Oni\nLEVEL:1\n#START\n1000,\n#GOGOSTART\n2000,\n#GOGOEND\n#BPMCHANGE 150\n5008,\n#DELAY 0.25\n1000,\n2000,\n1000,\n#END\n") }
+            val chart=File(fixture,"training.tja").apply { writeText("TITLE:Training QA\nBPM:120\nWAVE:clock.wav\nCOURSE:Oni\nLEVEL:1\n#START\n1000,\n#GOGOSTART\n2000,\n#GOGOEND\n#BPMCHANGE 150\n5008,\n#DELAY 0.25\n1000,\n2000,\n1000,\n" + "1000,\n".repeat(40) + "#END\n") }
             if(arguments.getString("branch")=="true") chart.writeText(chart.readText().replace("#END","#BRANCHSTART p,50,80\n#N\n1000,\n#E\n2000,\n#M\n3000,\n#BRANCHEND\n#END"))
             activity=startActivitySync(Intent(targetContext,NativeGameActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -98,12 +98,16 @@ class TrainingInstrumentation : Instrumentation() {
                 putExtra(NativeGameActivity.EXTRA_SKIN,skin); putExtra(NativeGameActivity.EXTRA_COURSE,3)
                 putExtra(NativeGameActivity.EXTRA_LEAD_IN,1000.0); putExtra(NativeGameActivity.EXTRA_TRAINING,true)
             }) as NativeGameActivity
-            val game=activity!!
+            val game=activity
             val handleField=game.javaClass.getDeclaredField("handle").apply { isAccessible=true }
             fun handle()=handleField.getLong(game)
             val deadline=System.currentTimeMillis()+90000
             while(handle()==0L && System.currentTimeMillis()<deadline) Thread.sleep(100)
             check(handle()!=0L) { "Native session did not load" }
+            fun gameFocused(): Boolean { var focused=false; runOnMainSync { focused=game.hasWindowFocus() }; return focused }
+            val focusDeadline=System.currentTimeMillis()+30000
+            while(!gameFocused() && System.currentTimeMillis()<focusDeadline) Thread.sleep(500)
+            check(gameFocused()) { "Game window never gained focus; another activity is covering it" }
             check(NativeBridge.nativeSongBaseBpm(handle())==120.0)
             // A native handle is published before the loading curtain yields to gameplay.
             // Do not race that transition by pressing pause on its first frame.
@@ -129,7 +133,9 @@ class TrainingInstrumentation : Instrumentation() {
                         val advanced=label in listOf("最初","最後","前の目印","次の目印","譜面 ＋","譜面 −","分岐","オート","−1小節","＋1小節","見た目速度固定")
                         val route=available.firstOrNull { it.isClickable && it.text?.toString()?.equals(NativeLanguage.text(targetContext,if(advanced) "練習設定" else "閉じる"),ignoreCase=true)==true }
                         if(route!=null) route.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
-                        else available.firstOrNull { it.isScrollable }?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+                        else available.filter { it.isScrollable }.maxByOrNull { node ->
+                            val bounds=android.graphics.Rect(); node.getBoundsInScreen(bounds); bounds.height()
+                        }?.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
                     }
                     if(!done) Thread.sleep(100)
                 }
@@ -165,13 +171,18 @@ class TrainingInstrumentation : Instrumentation() {
             }
             val trainingField=game.javaClass.getDeclaredField("trainingView").apply {isAccessible=true}
             val training=trainingField.get(game) as NativeTrainingView
-            val barRect=android.graphics.RectF()
-            val bounds=training.javaClass.getDeclaredMethod("barBounds").apply {isAccessible=true}
-            runOnMainSync {barRect.set(bounds.invoke(training) as android.graphics.RectF)}
             val actualConfig=JSONObject(NativeBridge.nativeTrainingSkinConfig(skin))
             report.put("skinConfig",actualConfig)
             val gameRoot=game.javaClass.getDeclaredField("root").apply {isAccessible=true}.get(game) as View
-            if(arguments.getString("skin")=="nijiiro") {
+            if(arguments.getString("skin")=="nijiiro" && imported==null && arguments.getString("directory")==null) {
+                checks+="skipped Nijiiro-specific skin checks: required skin/chart not bundled"
+            }
+            if(arguments.getString("skin")=="nijiiro" && (imported!=null || arguments.getString("directory")!=null)) {
+                val barRect = android.graphics.Rect()
+                runOnMainSync {
+                    val progress = views(training).filterIsInstance<android.widget.SeekBar>().single()
+                    barRect.set(progress.left, progress.top, progress.right, progress.bottom)
+                }
                 val scale=minOf(gameRoot.width/1280f,gameRoot.height/720f)
                 val ox=gameRoot.left+(gameRoot.width-1280*scale)/2
                 val progressX=actualConfig.getString("Game_Training_ProgressBar_XY").substringBefore(',').trim().toFloat()
@@ -188,12 +199,22 @@ class TrainingInstrumentation : Instrumentation() {
                 val expectedScale=minOf(training.width/1280f,training.height/720f)
                 check(kotlin.math.abs(gameRoot.width-1280*expectedScale)<=1f)
                 check(kotlin.math.abs(gameRoot.height-720*expectedScale)<=1f)
-                check(controls[0].left==NativeChrome.dp(targetContext,40) && controls[0].top==0)
-                val scoreTop=gameRoot.top+192*scale
+                // Controls scale with the skin; 720p design sizes ×1.4 inset from
+                // the stage origin, with a density-min for the touch target.
+                val scaleF=minOf(gameRoot.width/1280f,gameRoot.height/720f)
+                val minSide=NativeChrome.dp(targetContext,44)
+                val side=maxOf((50.4f*scaleF).toInt(),minSide)
+                val controlX=(16.8f*scaleF).toInt(); val controlY=(8.4f*scaleF).toInt()
+                check(kotlin.math.abs(controls[0].left-controlX)<=2 && kotlin.math.abs(controls[0].top-controlY)<=2) {
+                    "Controls must sit at the skin-scaled origin (${controls[0].left},${controls[0].top})" }
+                check(kotlin.math.abs(controls[0].width-side)<=1 && kotlin.math.abs(controls[3].width-side*2)<=1) {
+                    "Skin-scaled button sizes mismatch: settings=${controls[0].width}/$side transport=${controls[3].width}/${side*2}" }
+                val scoreTop=gameRoot.top+192*scaleF
                 check(controls.drop(2).all {it.bottom<=scoreTop}) {"Transport buttons overlap the score panel"}
                 val close=training.javaClass.getDeclaredField("close").apply {isAccessible=true}.get(training) as View
-                check(close.width==controls[0].width && close.height==controls[0].height)
-                check(close.right<training.width && close.top==0)
+                val closeSide=maxOf((67.2f*scaleF).toInt(),minSide)
+                check(close.width==closeSide && close.height==closeSide) { "Close button must grow with the skin: ${close.width}x${close.height}" }
+                check(close.right<training.width && close.top<=controlY+2)
                 val fps=game.findViewById<View>(android.R.id.content).findViewWithTag<View>("tja-fps")
                 if(fps!=null && fps.visibility==View.VISIBLE) {
                     val at=IntArray(2);runOnMainSync {fps.getLocationOnScreen(at)}
@@ -239,10 +260,24 @@ class TrainingInstrumentation : Instrumentation() {
                 click("一時停止"); check(state().getBoolean("paused"))
                 val pausedAt=state().getDouble("time")
                 Thread.sleep(120);check(kotlin.math.abs(state().getDouble("time")-pausedAt)<1.0)
+                val pausedScene=game.javaClass.getDeclaredField("pausedSceneView").apply {isAccessible=true}.get(game) as? android.view.View
+                check(pausedScene!=null){"Training pause did not create the paused scene"}
                 runOnMainSync { NativeBridge.nativeTrainingCommand(handle(),15,2000.0);game.refreshTrainingDisplay() }
-                click("再生");Thread.sleep(370);click("一時停止")
-                val heldAt=state().getDouble("time")
-                check(heldAt>2200.0 && heldAt<3900.0) { "Pause snapped to measure: $heldAt" }
+                click("再生")
+                Thread.sleep(370)
+                var timeBeforePause = 0.0
+                runOnMainSync {
+                    val pauseLabel = NativeLanguage.text(game, "一時停止")
+                    val pauseControl = views(training).single {
+                        it.isShown && it.isClickable && it.contentDescription == pauseLabel
+                    }
+                    timeBeforePause = state().getDouble("time")
+                    check(pauseControl.performClick())
+                }
+                val heldAt = state().getDouble("time")
+                check(timeBeforePause > 2200.0 && kotlin.math.abs(heldAt - timeBeforePause) < 100.0) {
+                    "Pause changed the playback position: $timeBeforePause -> $heldAt"
+                }
                 capture("transport-paused")
                 click("再生");Thread.sleep(320)
                 check(!state().getBoolean("paused"))
@@ -485,6 +520,13 @@ class TrainingInstrumentation : Instrumentation() {
                 }
                 // The last seek lands inside the 4s roll. Let the next regular
                 // note actually pass its miss window before testing miss digits.
+                runOnMainSync {
+                    if (state().getBoolean("auto")) {
+                        NativeBridge.nativeTrainingCommand(handle(), 8, 0.0)
+                        game.refreshTrainingDisplay()
+                    }
+                }
+                check(!state().getBoolean("auto"))
                 val countDeadline=System.currentTimeMillis()+10000
                 val resultCounts=LongArray(21)
                 do {
@@ -510,6 +552,11 @@ class TrainingInstrumentation : Instrumentation() {
                 val finishDeadline=System.currentTimeMillis()+15000
                 while(!game.isDestroyed && System.currentTimeMillis()<finishDeadline) Thread.sleep(50)
                 check(game.isDestroyed) { "First session did not close" }
+                val savedResume=NativeTrainingMarkers.loadResume(chart,3)
+                    ?: error("Closing training did not save the last position")
+                check(savedResume>3000.0) { "Saved training position is implausible: $savedResume" }
+                report.put("savedResumeMs",savedResume)
+                checks+="closing training saves the last position beside the chart"
                 val reopened=startActivitySync(Intent(targetContext,NativeGameActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     putExtra(NativeGameActivity.EXTRA_CHART,chart.path); putExtra(NativeGameActivity.EXTRA_AUDIO,audio.path)
@@ -521,12 +568,38 @@ class TrainingInstrumentation : Instrumentation() {
                 val reopenDeadline=System.currentTimeMillis()+90000
                 while(reopenedHandle.getLong(reopened)==0L && System.currentTimeMillis()<reopenDeadline) Thread.sleep(100)
                 check(reopenedHandle.getLong(reopened)!=0L) { "Reopened session did not load" }
-                val restored=JSONObject(NativeBridge.nativeTrainingState(reopenedHandle.getLong(reopened))).getJSONArray("bookmarks")
+                val reopenedCurtain=reopened.javaClass.getDeclaredField("loadingTransitionView").apply { isAccessible=true }
+                val resumeDeadline=System.currentTimeMillis()+30000
+                var resumedState=JSONObject(NativeBridge.nativeTrainingState(reopenedHandle.getLong(reopened)))
+                while((reopenedCurtain.get(reopened)!=null || !resumedState.getBoolean("paused") ||
+                        kotlin.math.abs(resumedState.getDouble("time")-savedResume)>50.0) &&
+                    System.currentTimeMillis()<resumeDeadline) {
+                    Thread.sleep(100)
+                    resumedState=JSONObject(NativeBridge.nativeTrainingState(reopenedHandle.getLong(reopened)))
+                }
+                check(reopenedCurtain.get(reopened)==null && resumedState.getBoolean("paused") &&
+                    kotlin.math.abs(resumedState.getDouble("time")-savedResume)<=50.0) {
+                    "Training did not resume at $savedResume ms: time=${resumedState.getDouble("time")} paused=${resumedState.getBoolean("paused")}"
+                }
+                report.put("resumedState",resumedState)
+                checks+="reopening training resumes paused at the saved position"
+                val restored=resumedState.getJSONArray("bookmarks")
                 val restoredMarkers=(0 until restored.length()).map { restored.getJSONArray(it).getInt(0) }
                 check(restoredMarkers==savedMarkers) { "Saved markers $savedMarkers restored as $restoredMarkers" }
                 report.put("savedMarkers",org.json.JSONArray(savedMarkers)).put("markerFile",markerFile.path)
                 checks+="reopening the same chart restores the saved course markers"
+                runOnMainSync {
+                    NativeBridge.nativeTrainingCommand(reopenedHandle.getLong(reopened),15,0.0)
+                    reopened.refreshTrainingDisplay()
+                }
+                Thread.sleep(200)
+                check(JSONObject(NativeBridge.nativeTrainingState(reopenedHandle.getLong(reopened))).getDouble("time")<1.0)
                 runOnMainSync { reopened.finish() }
+                val clearDeadline=System.currentTimeMillis()+15000
+                while(!reopened.isDestroyed && System.currentTimeMillis()<clearDeadline) Thread.sleep(50)
+                check(reopened.isDestroyed) { "Resumed session did not close" }
+                check(NativeTrainingMarkers.loadResume(chart,3)==null) { "Top position did not clear the saved resume" }
+                checks+="returning to the top clears the saved resume position"
                 val settings=startActivitySync(Intent(targetContext,NativeSettingsActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as NativeSettingsActivity
                 waitForIdleSync()
                 click("音とタイミング")
@@ -589,7 +662,7 @@ class TrainingInstrumentation : Instrumentation() {
         }.commit()
         languagePrefs.edit().also { if(previousLanguage==null) it.remove("language") else it.putString("language",previousLanguage) }.commit()
         report.put("language",language)
-        report.put("package",targetContext.packageName).put("serial",android.os.Build.SERIAL).put("api",android.os.Build.VERSION.SDK_INT)
+        report.put("package",targetContext.packageName).put("model",android.os.Build.MODEL).put("api",android.os.Build.VERSION.SDK_INT)
         val metrics=targetContext.resources.displayMetrics
         report.put("resolution",org.json.JSONArray(listOf(metrics.widthPixels,metrics.heightPixels)))
         File(output,"manifest.json").writeText(report.toString(2))

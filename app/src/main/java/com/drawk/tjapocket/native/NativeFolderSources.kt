@@ -4,46 +4,50 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract as Documents
-import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import androidx.core.net.toUri
+import androidx.core.content.edit
 
 /** SAF folders are mirrored for the native engine; only explicit management actions change originals. */
 internal object NativeFolderSources {
     val kinds = linkedMapOf("Songs" to "曲", "System" to "スキン", "Characters" to "キャラクター",
         "PuchiChara" to "プチキャラ", "HitSounds" to "音色", "Fonts" to "フォント")
     private const val PREFIX = "_tjapocket_source_"
+    private const val POLICY_ADVICE = "フォルダの設定を保存できず、一覧に反映されない場合があります。空き容量を確認してから、アプリを再起動してください"
     private var refreshedInProcess = false
     data class Source(val id: String, val kind: String, val uri: String, val name: String)
     private fun registry(root: File) = File(root, ".tjapocket-folders.json")
     private fun read(root: File): JSONObject = registry(root).let { if (it.isFile) JSONObject(it.readText()) else JSONObject() }
     private fun save(root: File, value: JSONObject) {
-        val file = AtomicFile(registry(root))
-        val stream = file.startWrite()
-        try { stream.write(value.toString().toByteArray(Charsets.UTF_8)); file.finishWrite(stream) }
-        catch (e: Exception) { file.failWrite(stream); throw e }
-        updatePolicies(root)
+        NativeAtomicWrite.write(registry(root), value.toString().toByteArray(Charsets.UTF_8))
+        updatePolicies(root, value)
     }
     fun directory(root: File, kind: String): File {
         require(kind in kinds)
         return File(root, if (kind in listOf("Songs", "System")) kind else "Global/$kind")
     }
-    fun sources(root: File, kind: String): List<Source> {
-        val array = read(root).optJSONArray("sources") ?: JSONArray()
+    fun sources(root: File, kind: String): List<Source> = sources(read(root), kind)
+
+    private fun sources(registry: JSONObject, kind: String): List<Source> {
+        val array = registry.optJSONArray("sources") ?: JSONArray()
         return (0 until array.length()).map { array.getJSONObject(it) }.filter { it.getString("kind") == kind }
             .map {
                 val id = it.getString("id")
                 require(UUID.fromString(id).toString() == id) { "Invalid folder registration" }
                 val uri = it.getString("uri")
-                require(Uri.parse(uri).scheme == "content") { "Invalid folder URI" }
+                require(uri.toUri().scheme == "content") { "Invalid folder URI" }
                 Source(id, kind, uri, it.getString("name"))
             }
     }
-    fun defaultEnabled(root: File, kind: String) = read(root).optJSONObject("defaults")?.optBoolean(kind, true) ?: true
-    fun setDefault(root: File, kind: String, enabled: Boolean) {
+    fun defaultEnabled(root: File, kind: String) = defaultEnabled(read(root), kind)
+
+    private fun defaultEnabled(registry: JSONObject, kind: String) =
+        registry.optJSONObject("defaults")?.optBoolean(kind, true) ?: true
+    @Synchronized fun setDefault(root: File, kind: String, enabled: Boolean) {
         val json = read(root)
         val defaults = json.optJSONObject("defaults") ?: JSONObject()
         defaults.put(kind, enabled); json.put("defaults", defaults); save(root, json)
@@ -65,26 +69,41 @@ internal object NativeFolderSources {
     fun isMirror(name: String) = name.startsWith(PREFIX)
     fun songDirectory(root: File, source: Source): File = directory(root,"Songs").listFiles().orEmpty()
         .single { it.isDirectory && it.name.startsWith(prefix(source.id)) }
-    fun enabled(parent: File, name: String): Boolean {
-        val policy = File(parent, ".tjapocket-folders").takeIf { it.isFile }?.readLines() ?: return true
+    private fun policyFile(parent: File) = File(parent, ".tjapocket-folders")
+
+    private fun readPolicy(parent: File) = policyFile(parent).takeIf { it.isFile }?.readLines()
+
+    fun enabled(parent: File, name: String): Boolean = enabled(readPolicy(parent), name)
+
+    private fun enabled(policy: List<String>?, name: String): Boolean {
+        if (policy == null) return true
         return if (name.startsWith(PREFIX)) policy.any { it.startsWith("+") && name.startsWith(it.drop(1)) }
         else "default=1" in policy
     }
-    fun children(parent: File) = parent.listFiles().orEmpty().filter { enabled(parent, it.name) }
+    fun children(parent: File): List<File> {
+        val policy = readPolicy(parent)
+        return parent.listFiles().orEmpty().filter { enabled(policy, it.name) }
+    }
     fun displayName(file: File) = if (file.name.startsWith(PREFIX)) file.name.substringAfter("__") else file.name
-    fun updatePolicies(root: File) {
+    @Synchronized fun updatePolicies(root: File) = updatePolicies(root, read(root))
+
+    /**
+     * ポリシーは登録簿から毎回作り直せる派生ファイル。書けなくても登録簿は残り、起動と登録は止めない。
+     * 失敗は原因つきで記録し、次の選曲画面で案内する。フォルダごとに独立して書くため、1 つの失敗が他を止めない。
+     */
+    private fun updatePolicies(root: File, registry: JSONObject) {
         for (kind in kinds.keys) {
-            val parent = directory(root, kind)
-            check(parent.isDirectory || parent.mkdirs())
-            val policy = "default=${if (defaultEnabled(root, kind)) 1 else 0}\n" +
-                sources(root, kind).joinToString("") { "+${prefix(it.id)}\n" }
-            val atomic = AtomicFile(File(parent, ".tjapocket-folders"))
-            val stream = atomic.startWrite()
-            try { stream.write(policy.toByteArray()); atomic.finishWrite(stream) }
-            catch (e: Exception) { atomic.failWrite(stream); throw e }
+            NativeStorage.notice.attempt("folder policy ($kind)", POLICY_ADVICE) {
+                val parent = directory(root, kind)
+                check(parent.isDirectory || parent.mkdirs())
+                val policy = "default=${if (defaultEnabled(registry, kind)) 1 else 0}\n" +
+                    sources(registry, kind).joinToString("") { "+${prefix(it.id)}\n" }
+                val file = policyFile(parent)
+                if (!(file.isFile && file.readText() == policy)) NativeAtomicWrite.write(file, policy.toByteArray())
+            }
         }
     }
-    fun add(context: Context, kind: String, uri: Uri) {
+    @Synchronized fun add(context: Context, kind: String, uri: Uri) {
         require(kind in kinds)
         val root = NativeContent.root(context)
         if (sources(root, kind).any { it.uri == uri.toString() }) throw IOException("このフォルダは登録済みです")
@@ -101,14 +120,14 @@ internal object NativeFolderSources {
         array.put(JSONObject().put("id", source.id).put("kind", kind).put("uri", source.uri).put("name", name))
         json.put("sources", array); save(root, json)
     }
-    fun remove(context: Context, source: Source) {
+    @Synchronized fun remove(context: Context, source: Source) {
         val root = NativeContent.root(context)
         val json = read(root)
         val array = json.optJSONArray("sources") ?: JSONArray()
         json.put("sources", JSONArray((0 until array.length()).map { array.getJSONObject(it) }.filter { it.getString("id") != source.id }))
         save(root, json)
         if (kinds.keys.flatMap { sources(root, it) }.none { it.uri == source.uri }) {
-            try { context.contentResolver.releasePersistableUriPermission(Uri.parse(source.uri), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
+            try { context.contentResolver.releasePersistableUriPermission(source.uri.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) }
             catch (_: SecurityException) { /* A revoked grant is already released. */ }
         }
     }
@@ -128,7 +147,7 @@ internal object NativeFolderSources {
     }
 
     @Synchronized private fun sync(context: Context, root: File, source: Source) {
-        val uri = Uri.parse(source.uri)
+        val uri = source.uri.toUri()
         val stage = File(root, ".folder-cache/${source.id}-${UUID.randomUUID()}")
         check(stage.mkdirs())
         val parent = directory(root, source.kind)
@@ -156,12 +175,9 @@ internal object NativeFolderSources {
                 val target = File(parent, prefix(source.id) + item.name)
                 check(!target.exists() && item.renameTo(target)); installed += target
             }
-            val layout=AtomicFile(layoutFile(root,source).also {check(it.parentFile.isDirectory || it.parentFile.mkdirs())})
-            val stream=layout.startWrite()
-            try {stream.write((if(direct)"wrapped" else "flat").toByteArray());layout.finishWrite(stream)}
-            catch(error:Exception){layout.failWrite(stream);throw error}
+            NativeAtomicWrite.write(layoutFile(root,source).also {check(it.parentFile!!.isDirectory || it.parentFile!!.mkdirs())}, (if(direct)"wrapped" else "flat").toByteArray())
             safeToClean = true
-            context.getSharedPreferences("folder-sync",Context.MODE_PRIVATE).edit().putLong(source.id,System.currentTimeMillis()).apply()
+            context.getSharedPreferences("folder-sync",Context.MODE_PRIVATE).edit { putLong(source.id,System.currentTimeMillis()) }
         } catch (e: Exception) {
             installed.forEach { check(it.deleteRecursively()) }
             previous.forEach { (saved, old) -> check(saved.renameTo(old)) }

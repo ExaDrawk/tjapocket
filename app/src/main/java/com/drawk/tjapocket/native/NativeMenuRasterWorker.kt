@@ -1,3 +1,5 @@
+@file:Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+
 package com.drawk.tjapocket.native
 
 import android.graphics.Bitmap
@@ -5,6 +7,7 @@ import android.os.Process
 import com.drawk.tjapocket.BuildConfig
 import java.util.Locale
 import kotlin.concurrent.thread
+import androidx.core.graphics.createBitmap
 
 internal data class MenuTransitionFrame(
     val bitmap: Bitmap,
@@ -82,7 +85,6 @@ internal class NativeMenuRasterWorker(
     private val renderBitmap: ((bitmap: Bitmap, frameTimeNanos: Long) -> Boolean)? = null,
 ) {
     private data class Buffer(
-        val pixels: IntArray,
         val bitmap: Bitmap,
         var generation: Long = 0L,
         var frameTimeNanos: Long = 0L,
@@ -91,8 +93,7 @@ internal class NativeMenuRasterWorker(
     private val lock = Object()
     private val buffers = Array(BUFFER_COUNT) {
         Buffer(
-            IntArray(width * height),
-            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888),
+            createBitmap(width, height, Bitmap.Config.ARGB_8888),
         )
     }
     private val mailbox = MenuFrameMailbox(BUFFER_COUNT)
@@ -142,7 +143,7 @@ internal class NativeMenuRasterWorker(
     }
 
     fun latestBitmap(): Bitmap? {
-        return latestFrame()?.bitmap
+        return buffers.getOrNull(mailbox.acquireLatest())?.bitmap
     }
 
     fun latestFrame(): MenuRasterFrame? {
@@ -174,6 +175,7 @@ internal class NativeMenuRasterWorker(
         var metricsGeneration = -1L
         val workSamplesNanos = LongArray(RASTER_WINDOW_SIZE)
         var previousAcquisitionCounts = Triple(0L, 0L, 0L)
+        var fallbackPixels: IntArray? = null
         while (true) {
             var index = -1
             var requestedFrameTimeNanos = 0L
@@ -218,8 +220,9 @@ internal class NativeMenuRasterWorker(
             val buffer = buffers[index]
             val renderedDirectly = renderBitmap?.invoke(buffer.bitmap, requestedFrameTimeNanos) == true
             if (!renderedDirectly) {
-                render(buffer.pixels, requestedFrameTimeNanos)
-                buffer.bitmap.setPixels(buffer.pixels, 0, width, 0, 0, width, height)
+                val pixels = fallbackPixels ?: IntArray(width * height).also { fallbackPixels = it }
+                render(pixels, requestedFrameTimeNanos)
+                buffer.bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
             }
             buffer.generation = requestedGeneration
             buffer.frameTimeNanos = requestedFrameTimeNanos

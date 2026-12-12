@@ -3,6 +3,7 @@ package com.drawk.tjapocket.native
 import android.content.Context
 import com.drawk.tjapocket.R
 import org.json.JSONObject
+import androidx.core.content.edit
 
 internal fun supportedUiLanguage(tag: String): String = tag.substringBefore('-').substringBefore('_')
     .lowercase(java.util.Locale.ROOT).takeIf { it in listOf("ja", "en", "ko", "zh", "ru") } ?: "en"
@@ -23,10 +24,11 @@ internal object NativeLanguage {
     fun currentLabel(context: Context) = names(context)[index(context)]
     fun save(context: Context, index: Int) {
         require(index in tags.indices)
-        context.getSharedPreferences("game-settings",Context.MODE_PRIVATE).edit().putString("language",tags[index]).apply()
+        context.getSharedPreferences("game-settings",Context.MODE_PRIVATE).edit { putString("language",tags[index]) }
         sync(context)
     }
-    fun sync(context: Context) = NativeBridge.nativeSetSkinLocale(tag(context))
+    fun sync(context: Context, language: String? = null) =
+        NativeBridge.nativeSetSkinLocale(language ?: tag(context))
     fun wrap(context: Context): Context {
         val configuration=android.content.res.Configuration(context.resources.configuration)
         configuration.setLocale(java.util.Locale.forLanguageTag(tag(context)))

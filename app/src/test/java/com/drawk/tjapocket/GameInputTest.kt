@@ -1,12 +1,14 @@
 package com.drawk.tjapocket
 
 import com.drawk.tjapocket.native.nativeTouchKind
+import com.drawk.tjapocket.native.NativeSelectPreferences
 import com.drawk.tjapocket.native.gameplayAudioTimeMs
 import com.drawk.tjapocket.native.playerDrumGeometry
+import com.drawk.tjapocket.native.touchDrumAlpha
 import com.drawk.tjapocket.native.menuSceneTimeMillis
 import com.drawk.tjapocket.native.gameplaySpriteBlendCode
 import com.drawk.tjapocket.native.gameplaySpriteFlipX
-import com.drawk.tjapocket.native.keyboardInputKind
+import com.drawk.tjapocket.native.DEFAULT_PAD_KEY_CODES
 import com.drawk.tjapocket.native.canSubmitGameplayInput
 import com.drawk.tjapocket.native.accumulateSpriteTextureCounts
 import com.drawk.tjapocket.native.accumulateSpriteNoteSourceRects
@@ -22,6 +24,7 @@ import com.drawk.tjapocket.native.migrateTouchDrumPresentation
 import com.drawk.tjapocket.native.FittedRasterViewport
 import com.drawk.tjapocket.native.RetiredFrameIndices
 import com.drawk.tjapocket.native.firstAvailableRenderBuffer
+import com.drawk.tjapocket.native.RenderBufferState
 import com.drawk.tjapocket.native.RefreshRateGate
 import com.drawk.tjapocket.native.HardwareSpriteFramePool
 import com.drawk.tjapocket.native.AudioHeadClock
@@ -46,6 +49,7 @@ import com.drawk.tjapocket.native.selectTouchNavigation
 import com.drawk.tjapocket.native.MenuFrameMailbox
 import com.drawk.tjapocket.native.menuRasterFrameMatchesGeneration
 import com.drawk.tjapocket.native.validStoredSkinId
+import com.drawk.tjapocket.native.NativeContent
 import com.drawk.tjapocket.native.installedSkinForPath
 import com.drawk.tjapocket.native.discoverInstalledSkins
 import com.drawk.tjapocket.native.SkinPackage
@@ -71,6 +75,15 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class GameInputTest {
+    @Test fun legacyDanFilterReturnsToTheNormalSongList() {
+        assertEquals(NativeSelectPreferences.FILTER_ALL,
+            NativeSelectPreferences.currentFilterValue(NativeSelectPreferences.FILTER_DAN))
+        assertEquals(NativeSelectPreferences.FILTER_TOWER,
+            NativeSelectPreferences.currentFilterValue(NativeSelectPreferences.FILTER_TOWER))
+        assertEquals(listOf(0, 2, 4), NativeSelectPreferences.FILTER_LABELS.indices.map {
+            NativeSelectPreferences.filterValueAt(it)
+        })
+    }
     @Test
     fun characterPassUsesTheMarkerAfterJudgementText() {
         assertTrue(isGameplayCharacterBoundary(1613))
@@ -117,16 +130,67 @@ class GameInputTest {
     @Test fun menuUnderlayDoesNotMixNanosecondsWithMilliseconds() {
         assertEquals(1010.0, menuSceneTimeMillis(1_000_000_000L,10.0),0.000001)
     }
-    @Test fun playerDrumUsesPhysicalWindowBottomAndExpandsDonHitArea() {
+    @Test fun playerDrumSitsOnTheBottomEdgeAndExpandsDonHitArea() {
         val normal = playerDrumGeometry(FloatArray(7), 1000, 1000, 100, 0)
-        val raised = playerDrumGeometry(FloatArray(7), 1000, 1000, 200, 60)
+        // The drum rests on the bottom edge as the skin places it: the centre
+        // is one margin above it, so the visible part is the upper half circle.
+        assertEquals(500f, normal[0], .01f)
         assertEquals(973.9583f, normal[1], .01f)
-        assertEquals(normal[2] * 2, raised[2], .01f)
-        assertEquals(normal[1] - 600, raised[1], .01f)
-        assertEquals(2, nativeTouchKind(0f, 999f, normal[0], normal[1], normal[2], normal[4]))
-        val x = normal[0] + normal[2]*1.2f
-        assertEquals(3, nativeTouchKind(x, normal[1], normal[0], normal[1], normal[2], normal[4]))
-        assertEquals(1, nativeTouchKind(x, raised[1], raised[0], raised[1], raised[2], raised[4]))
+        assertEquals(226.302f, normal[2], .01f)
+        // The drawn circle is the hit area: left/right halves are Don, and one
+        // pixel outside the rim is Ka.
+        assertEquals(0, nativeTouchKind(normal[0] - normal[2] + 1f, normal[1], normal[0], normal[1], normal[2], normal[4]))
+        assertEquals(1, nativeTouchKind(normal[0] + normal[2] - 1f, normal[1], normal[0], normal[1], normal[2], normal[4]))
+        assertEquals(2, nativeTouchKind(normal[0] - normal[2] - 1f, normal[1], normal[0], normal[1], normal[2], normal[4]))
+        assertEquals(3, nativeTouchKind(normal[0] + normal[2] + 1f, normal[1], normal[0], normal[1], normal[2], normal[4]))
+        // The height setting lifts the drum over the game by that share of the
+        // window base (200px here), and the size setting scales the radius.
+        val lifted = playerDrumGeometry(FloatArray(7), 1000, 1000, 100, 20)
+        assertEquals(normal[1] - 200f, lifted[1], .01f)
+        val bigger = playerDrumGeometry(FloatArray(7), 1000, 1000, 200, 0)
+        assertEquals(normal[2] * 2, bigger[2], .01f)
+        assertEquals(1, nativeTouchKind(bigger[0], bigger[1], bigger[0], bigger[1], bigger[2], bigger[4]))
+    }
+
+    @Test fun playerDrumKeepsTheFaceAndTheRimReachableForEveryWindowShape() {
+        val windows = listOf(
+            1080 to 2400, 2400 to 1080, 1000 to 1000, 720 to 1280, 1280 to 720,
+            1440 to 3120, 320 to 480, 2560 to 1440, 640 to 360,
+        )
+        for ((w, h) in windows) {
+            for (size in listOf(25, 100, 300)) {
+                for (lift in listOf(-100, 0, 60, 200)) {
+                    val g = playerDrumGeometry(FloatArray(7), w, h, size, lift)
+                    val cx = g[0]
+                    val cy = g[1]
+                    val radius = g[2]
+                    val where = "${w}x$h size=$size lift=$lift -> ($cx, $cy, $radius)"
+                    assertTrue(where, radius > 0f)
+                    // The centre stays on screen, so the face is touchable.
+                    assertTrue(where, cy >= 0f && cy <= h)
+                    assertEquals(where, 1, nativeTouchKind(cx, cy, cx, cy, radius, g[4]))
+                    // A corner stays outside the circle, so the rim is touchable too.
+                    val corners = listOf(0f to 0f, w.toFloat() to 0f, 0f to h.toFloat(), w.toFloat() to h.toFloat())
+                    assertTrue(where, corners.any { (x, y) ->
+                        val kind = nativeTouchKind(x, y, cx, cy, radius, g[4])
+                        kind == 2 || kind == 3
+                    })
+                    // With no lift the drum rests on the bottom edge.
+                    if (lift == 0) {
+                        val base = minOf(w.toFloat(), h * 16f / 9f)
+                        assertEquals(where, h - base * 0.0260417f, cy, .01f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun touchDrumOpacityCoversTheWholeDrum() {
+        assertEquals(0, touchDrumAlpha(0f))
+        assertEquals((255 shl 24), touchDrumAlpha(1f))
+        assertEquals(((0.22f * 255f).toInt() shl 24), touchDrumAlpha(0.22f))
+        assertEquals((255 shl 24), touchDrumAlpha(2f))
+        assertEquals(0, touchDrumAlpha(-1f))
     }
     @Test fun returningMenuCanScheduleRevealAfterAnInterruptedFrameCommit() {
         val gate = com.drawk.tjapocket.native.MenuFrameCommitGate()
@@ -259,7 +323,7 @@ class GameInputTest {
             val content = com.drawk.tjapocket.native.NativeContent
             val choices = content.choices(root, "Characters", skin)
             assertEquals(listOf("Nijiiro Style / 標準キャラクター", "Nijiiro Style / キャラクター 2", "A"), choices.map { it.label })
-            assertEquals("A", content.selected(root, "Characters", skin))
+            assertEquals(choices[0].id, content.selected(root, "Characters", skin))
             content.select(root, "Characters", choices[0].id, skin)
             assertEquals(choices[0].id, content.selected(root, "Characters", skin))
             content.select(root, "Characters", choices[1].id, skin)
@@ -396,29 +460,19 @@ class GameInputTest {
     }
 
     @Test fun dfjkKeyboardMatchesOpenTaikoPadsAndTouchRegions() {
-        assertEquals(0, keyboardInputKind(android.view.KeyEvent.KEYCODE_D))
-        assertEquals(2, keyboardInputKind(android.view.KeyEvent.KEYCODE_F))
-        assertEquals(3, keyboardInputKind(android.view.KeyEvent.KEYCODE_J))
-        assertEquals(1, keyboardInputKind(android.view.KeyEvent.KEYCODE_K))
-        val drumKeys = setOf(android.view.KeyEvent.KEYCODE_D, android.view.KeyEvent.KEYCODE_F,
-            android.view.KeyEvent.KEYCODE_J, android.view.KeyEvent.KEYCODE_K)
-        for (key in drumKeys) {
-            for (repeat in listOf(-1, 1, 2, 100)) {
-                assertEquals("held key $key repeat $repeat must not create another hit", null, keyboardInputKind(key, repeat))
-            }
-            assertEquals("a new press remains available", keyboardInputKind(key), keyboardInputKind(key, 0))
-        }
-        for (key in android.view.KeyEvent.KEYCODE_A..android.view.KeyEvent.KEYCODE_Z) {
-            if (key !in drumKeys) assertEquals("non-drum key $key", null, keyboardInputKind(key))
-        }
-
+        // OpenTaiko 1P defaults: F = LRed (Don left), J = RRed (Don right), D = LBlue (Ka left), K = RBlue (Ka right).
+        // The drum areas use the same index as the keys (keyKind): 0 left face, 1 right face, 2 left rim, 3 right rim.
+        assertEquals(listOf(android.view.KeyEvent.KEYCODE_F, android.view.KeyEvent.KEYCODE_J,
+            android.view.KeyEvent.KEYCODE_D, android.view.KeyEvent.KEYCODE_K), DEFAULT_PAD_KEY_CODES.toList())
         val cx = 500f
         val cy = 700f
         val radius = 100f
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_D), nativeTouchKind(cx - 50f, cy, cx, cy, radius))
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_K), nativeTouchKind(cx + 50f, cy, cx, cy, radius))
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_D), nativeTouchKind(cx - 97f, cy, cx, cy, radius))
-        assertEquals(keyboardInputKind(android.view.KeyEvent.KEYCODE_K), nativeTouchKind(cx + 97f, cy, cx, cy, radius))
+        assertEquals(0, nativeTouchKind(cx - 50f, cy, cx, cy, radius))
+        assertEquals(1, nativeTouchKind(cx + 50f, cy, cx, cy, radius))
+        assertEquals(2, nativeTouchKind(cx - 150f, cy, cx, cy, radius))
+        assertEquals(3, nativeTouchKind(cx + 150f, cy, cx, cy, radius))
+        assertEquals(0, nativeTouchKind(cx - 97f, cy, cx, cy, radius))
+        assertEquals(1, nativeTouchKind(cx + 97f, cy, cx, cy, radius))
     }
 
     @Test fun gameplayDrumInputIsBlockedBeforePlayDuringPauseLoadingAndResult() {
@@ -452,7 +506,7 @@ class GameInputTest {
         assertEquals("Custom Skin", installedSkinForPath(root, installed.path)?.label)
         assertNull(installedSkinForPath(root, java.io.File(root, "skins/invalid").path))
         assertNull(installedSkinForPath(root, java.io.File(root, "../outside").path))
-        root.parentFile.deleteRecursively()
+        root.parentFile!!.deleteRecursively()
     }
     @Test fun installedManagedSkinsKeepSelectionWhenRemovedFromTheBundledCatalog() {
         val root = java.nio.file.Files.createTempDirectory("tja-small-catalog").toFile()
@@ -479,10 +533,16 @@ class GameInputTest {
                 "jpn-nijiiro\tNijiiro\tskins/jpn-nijiiro\tskins/jpn-nijiiro\tfalse\n" +
                 "simple-style\tSimpleStyle\topen-taiko\tskins/SimpleStyle\tfalse\n")
             val all = bundled + discoverInstalledSkins(root, bundled, known)
-            assertEquals(listOf("pocket-simple", "simple-style", "skins/custom", "jpn-nijiiro"), all.map { it.id })
+            assertEquals(listOf("pocket-simple", "simple-style", "skins/custom", "jpn-nijiiro", "skin"), all.map { it.id })
             assertEquals("jpn-nijiiro", validStoredSkinId("jpn-nijiiro", all))
+            val installedNijiiro = all.single { it.id == "jpn-nijiiro" }
+            val systemId = "System/jpn-nijiiro"
+            val migrated = bundled + installedNijiiro.copy(id = systemId)
+            assertEquals(systemId, validStoredSkinId("jpn-nijiiro", migrated))
+            assertEquals(systemId, validStoredSkinId(systemId, migrated))
             assertEquals("simple-style", validStoredSkinId("simple-style", all))
             assertEquals("skins/custom", validStoredSkinId("skins/custom", all))
+            assertEquals("skin", validStoredSkinId("skin", all))
             assertEquals("skins/jpn-nijiiro", all.single { it.id == "jpn-nijiiro" }.catalog.installDirectory)
             assertEquals(false, all.single { it.id == "jpn-nijiiro" }.bundled)
             assertTrue(java.io.File(root, "skins/jpn-nijiiro/SkinConfig.ini").isFile)
@@ -491,7 +551,7 @@ class GameInputTest {
     @Test fun legacySkinRemainsSelectableAndImportedMetadataCannotClaimBundledIds() {
         val root = java.nio.file.Files.createTempDirectory("tja-skin-id-collision").toFile()
         try {
-            for ((path, managed) in listOf("skin" to false, "skins/a" to true, "skins/b" to true)) {
+            for ((path, managed) in listOf("skin" to false, "skins/a" to true, "skins/b" to true, "skins/SimpleStyle" to true)) {
                 val dir = java.io.File(root, path).apply { mkdirs() }
                 java.io.File(dir, "SkinConfig.ini").writeText("Name=$path\n")
                 java.io.File(dir, "TjaPocketSkin.ini").writeText("id=simple-style\n")
@@ -501,7 +561,63 @@ class GameInputTest {
                 } else java.io.File(dir, ".tja-pocket-skin-version").writeText("old")
             }
             val known = parseSkinCatalog("simple-style\tSimpleStyle\topen-taiko\tskins/SimpleStyle\ttrue\n")
-            assertEquals(listOf("skins/a", "skins/b", "simple-style"), discoverInstalledSkins(root, emptyList(), known).map { it.id })
+            // Only the registered install path may carry a catalog ID; a
+            // legacy folder or an imported TjaPocketSkin.ini cannot claim it.
+            assertEquals(listOf("simple-style", "skins/a", "skins/b", "skin"),
+                discoverInstalledSkins(root, emptyList(), known).map { it.id })
+        } finally { root.deleteRecursively() }
+    }
+    @Test fun skinOwnershipDropsCharacterAndFontChoicesFromAnotherSkin() {
+        val root = java.nio.file.Files.createTempDirectory("tja-content-owner").toFile()
+        try {
+            for (name in listOf("A", "B")) {
+                val skin = java.io.File(root, "System/$name")
+                java.io.File(skin, "Graphics/5_Game/1_Chara/Normal").mkdirs()
+                java.io.File(skin, "Graphics/5_Game/1_Chara/Normal/0.png").writeBytes(byteArrayOf(1))
+                java.io.File(skin, "Graphics/5_Game/1_Chara/CharaConfig.txt").writeText("Name=$name\n")
+                java.io.File(skin, "Graphics/5_Game/18_PuchiChara").mkdirs()
+                java.io.File(skin, "Graphics/5_Game/18_PuchiChara/0.png").writeBytes(byteArrayOf(1))
+                java.io.File(skin, "SkinConfig.ini").writeText("Name=$name\n")
+            }
+            for (kind in listOf("Characters", "PuchiChara")) {
+                val none = java.io.File(root, "Global/$kind/00 - None")
+                none.mkdirs()
+                java.io.File(none, "Metadata.json").writeText("{}\n")
+            }
+            val content = java.io.File(root, ".tjapocket-content.ini")
+            content.writeText("Characters=@content/System/B/Graphics/5_Game/1_Chara\n" +
+                "PuchiChara=@content/System/B/Graphics/5_Game/18_PuchiChara/0.png\n" +
+                "Font=System/B/Fonts/font.ttf\n")
+            NativeContent.reconcileSkinOwnership(root, java.io.File(root, "System/A"))
+            val values = content.readLines().mapNotNull {
+                it.split('=', limit = 2).takeIf { parts -> parts.size == 2 }?.let { parts -> parts[0] to parts[1] }
+            }.toMap()
+            assertTrue(values.getValue("Characters").contains("System/A/"))
+            assertTrue(!values.getValue("PuchiChara").contains("System/B/"))
+            assertNull(values["Font"])
+        } finally { root.deleteRecursively() }
+    }
+    @Test fun skinSwitchDropsCharacterAndFontChoicesFromAnotherSkin() {
+        val root = java.nio.file.Files.createTempDirectory("tja-content-switch").toFile()
+        try {
+            for (name in listOf("A", "B")) {
+                val skin = java.io.File(root, "System/$name")
+                java.io.File(skin, "Graphics/5_Game/1_Chara/Normal").mkdirs()
+                java.io.File(skin, "Graphics/5_Game/1_Chara/Normal/0.png").writeBytes(byteArrayOf(1))
+                java.io.File(skin, "Graphics/5_Game/1_Chara/CharaConfig.txt").writeText("Name=$name\n")
+                java.io.File(skin, "Graphics/5_Game/18_PuchiChara").mkdirs()
+                java.io.File(skin, "Graphics/5_Game/18_PuchiChara/0.png").writeBytes(byteArrayOf(1))
+                java.io.File(skin, "SkinConfig.ini").writeText("Name=$name\n")
+            }
+            val content = java.io.File(root, ".tjapocket-content.ini")
+            content.writeText("Characters=@content/System/B/Graphics/5_Game/1_Chara\n" +
+                "PuchiChara=@content/System/B/Graphics/5_Game/18_PuchiChara/0.png\n")
+            NativeContent.activateSkin(root, java.io.File(root, "System/A"))
+            val values = content.readLines().mapNotNull {
+                it.split('=', limit = 2).takeIf { parts -> parts.size == 2 }?.let { parts -> parts[0] to parts[1] }
+            }.toMap()
+            assertTrue(values.getValue("Characters").contains("System/A/"))
+            assertTrue(values.getValue("PuchiChara").contains("System/A/"))
         } finally { root.deleteRecursively() }
     }
     @Test fun endingFramesAreNotMistakenForAnAlreadyPublishedStaticScene() {
@@ -655,11 +771,11 @@ class GameInputTest {
             }
             assertNotNull("$rate Hz cadence window", window)
             assertEquals(rate, window!!.requestedHz, 0f)
-            assertEquals(rate, window!!.measuredHz, 0.01f)
-            assertEquals(0.5f, window!!.averageWorkMs, 0f)
-            assertEquals(0.5f, window!!.maximumWorkMs, 0f)
-            assertEquals(0, window!!.jankFrames)
-            assertEquals(0, window!!.missedVsyncs)
+            assertEquals(rate, window.measuredHz, 0.01f)
+            assertEquals(0.5f, window.averageWorkMs, 0f)
+            assertEquals(0.5f, window.maximumWorkMs, 0f)
+            assertEquals(0, window.jankFrames)
+            assertEquals(0, window.missedVsyncs)
         }
     }
 
@@ -675,7 +791,7 @@ class GameInputTest {
         }
         assertNotNull(window)
         assertEquals(120f, window!!.measuredHz, 0.01f)
-        assertEquals(0, window!!.missedVsyncs)
+        assertEquals(0, window.missedVsyncs)
     }
 
     @Test fun fittedTouchCoordinatesInvertTheGameplayCanvasScale() {
@@ -725,9 +841,9 @@ class GameInputTest {
     @Test fun renderBufferScanSkipsDisplayedReadyInFlightAndRetiredSlots() {
         val retired = RetiredFrameIndices(3)
         retired.retire(2)
-        assertEquals(1, firstAvailableRenderBuffer(3, 0, -1, -1, retired))
-        assertEquals(-1, firstAvailableRenderBuffer(3, 0, 1, 2, retired))
-        assertEquals(-1, firstAvailableRenderBuffer(-1, -1, -1, -1))
+        assertEquals(1, firstAvailableRenderBuffer(RenderBufferState(3, 0, -1, -1, retired)))
+        assertEquals(-1, firstAvailableRenderBuffer(RenderBufferState(3, 0, 1, 2, retired)))
+        assertEquals(-1, firstAvailableRenderBuffer(RenderBufferState(-1, -1, -1, -1)))
     }
 
     @Test fun trainingResumeCannotReusePublishedSpritesFromBeforeSeek() {

@@ -17,13 +17,13 @@ internal object NativeDocumentTree {
     fun safeName(name: String): Boolean = name.isNotBlank() && name !in listOf(".", "..") &&
         name.none { it in "/\\:" || it.code < 32 } && !name.startsWith(".tjapocket")
     class Budget {
+        private val buffer by lazy(LazyThreadSafetyMode.NONE) { ByteArray(65536) }
         var bytes = 0L
         var entries = 0
         fun entry(depth: Int) {
             if (depth > MAX_DEPTH || ++entries > MAX_ENTRIES) throw IOException("フォルダ内のファイルが多すぎます")
         }
         fun copy(input: InputStream, output: OutputStream) {
-            val buffer = ByteArray(65536)
             while (true) {
                 val count = input.read(buffer); if (count < 0) break
                 bytes += count

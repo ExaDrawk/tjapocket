@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.Process
 import com.drawk.tjapocket.BuildConfig
 import java.util.concurrent.atomic.AtomicBoolean
+import android.annotation.SuppressLint
 
 /** Platform PCM sink. All menu/preview timing and mixing are owned by Rust. */
 internal class NativeMenuAudioPlayer private constructor(context: Context) {
@@ -142,6 +143,8 @@ internal class NativeMenuAudioPlayer private constructor(context: Context) {
     }
 
     companion object {
+        // The shared instance keeps only the application context, never an Activity.
+        @SuppressLint("StaticFieldLeak")
         @Volatile private var shared: NativeMenuAudioPlayer? = null
 
         fun shared(context: Context): NativeMenuAudioPlayer = shared ?: synchronized(this) {

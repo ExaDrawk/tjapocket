@@ -13,6 +13,9 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.drawk.tjapocket.BuildConfig
 import kotlin.math.roundToInt
+import androidx.core.content.edit
+import androidx.core.graphics.drawable.toDrawable
+import android.annotation.SuppressLint
 
 internal data class WindowRefreshHint(val displayModeId: Int, val refreshRateHz: Float)
 internal enum class StageAspectMode { FIT, STRETCH }
@@ -46,6 +49,8 @@ internal object ResultReturnFade {
     fun take(): Boolean = pending.also { pending = false }
 }
 
+@SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
 internal class OpenTaikoBlackFadeView(
     context: android.content.Context,
     skinDir: String?,
@@ -60,6 +65,7 @@ internal class OpenTaikoBlackFadeView(
         }
         color = android.graphics.Color.BLACK
     }
+    private val shaderMatrix = android.graphics.Matrix()
     private var startedAtMs: Long? = null
     private var fadeIn = true
     private var completed = false
@@ -86,10 +92,8 @@ internal class OpenTaikoBlackFadeView(
     override fun onDraw(canvas: android.graphics.Canvas) {
         val elapsed = startedAtMs?.let { android.os.SystemClock.uptimeMillis() - it }
         paint.alpha = elapsed?.let { openTaikoBlackFadeOpacity(it, fadeIn) } ?: 255
-        paint.shader?.setLocalMatrix(android.graphics.Matrix().apply {
-            val scale = width / logicalWidth.coerceAtLeast(1f)
-            setScale(scale, scale)
-        })
+        val scale = width / logicalWidth.coerceAtLeast(1f)
+        paint.shader?.setLocalMatrix(shaderMatrix.apply { setScale(scale, scale) })
         // Match the source's optional Tile_Black texture, including its alpha.
         if (tile != null) canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
         if (elapsed != null && !completed) {
@@ -230,9 +234,7 @@ internal object NativeWindow {
         currentAspectMode = mode
         aspectModeLoaded = true
         context.getSharedPreferences("display", android.content.Context.MODE_PRIVATE)
-            .edit()
-            .putString("aspect_mode", if (mode == StageAspectMode.STRETCH) "stretch" else "fit")
-            .apply()
+            .edit { putString("aspect_mode", if (mode == StageAspectMode.STRETCH) "stretch" else "fit") }
     }
 
     fun currentAspectMode(): StageAspectMode = currentAspectMode
@@ -256,7 +258,7 @@ internal object NativeWindow {
     }
 
     fun enterFullscreen(window: Window) {
-        window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+        window.setBackgroundDrawable(android.graphics.Color.BLACK.toDrawable())
         // These screens are one game stage split across Android Activities;
         // WindowManager animations must not substitute for OpenTaiko's own.
         window.setWindowAnimations(0)
@@ -312,15 +314,11 @@ internal object NativeWindow {
             window.windowManager.defaultDisplay
         } ?: return null
         val current = display.refreshRate.takeIf { it.isFinite() && it > 0f } ?: 60f
-        val supported = if (Build.VERSION.SDK_INT >= 23) {
-            display.supportedModes
-                .map { it.refreshRate }
-                .filter { it.isFinite() && it > 0f }
-                .distinctBy { (it * 100).roundToInt() }
-                .sorted()
-        } else {
-            listOf(current)
-        }
+        val supported = display.supportedModes
+            .map { it.refreshRate }
+            .filter { it.isFinite() && it > 0f }
+            .distinctBy { (it * 100).roundToInt() }
+            .sorted()
         val peak = runCatching {
             Settings.System.getFloat(context.contentResolver, "peak_refresh_rate")
         }.getOrNull()

@@ -2,18 +2,19 @@ package com.drawk.tjapocket.native
 
 import android.app.Activity
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 
 internal object NativeFolderDialogs {
     private fun folderActions(activity: Activity, title: String) = NativeDialogBuilder(activity).setCustomTitle(
         NativeChrome.label(activity, NativeLanguage.text(activity,title)+"\n"+NativeLanguage.text(activity,"登録解除しても元のファイルは残ります"),14f,NativeChrome.INK)
             .apply { setPadding(NativeChrome.dp(activity,24),NativeChrome.dp(activity,16),NativeChrome.dp(activity,24),NativeChrome.dp(activity,12)) })
-    fun show(activity: Activity, kind: String, pick: (Intent) -> Unit, work: ((android.content.Context) -> Unit) -> Unit) = with(activity) {
-        val root = NativeContent.ensure(this)
+    fun show(activity: Activity, kind: String, pick: (Intent) -> Unit, work: ((android.content.Context) -> Unit) -> Unit) {
+        val root = NativeStorageGate.screen(activity, NativeStorageGate.Policy.CONTINUE) { it } ?: return
+        with(activity) {
         val defaultEnabled = NativeFolderSources.defaultEnabled(root, kind)
         val sources = NativeFolderSources.sources(root, kind)
         val rows = (if (defaultEnabled) listOf(NativeLanguage.text(this,"標準")+"\n${NativeFolderSources.directory(root, kind).path}") else emptyList()) +
-            sources.map { "${it.name}\n${Uri.parse(it.uri).let { uri -> runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri) }.getOrDefault(uri.toString()) }}" }
+            sources.map { "${it.name}\n${it.uri.toUri().let { uri -> runCatching { android.provider.DocumentsContract.getTreeDocumentId(uri) }.getOrDefault(uri.toString()) }}" }
         val dialog = NativeDialogBuilder(this).setTitle(NativeFolderSources.kinds.getValue(kind))
             .setItems(rows.toTypedArray()) { _, index ->
                 if (defaultEnabled && index == 0) {
@@ -37,7 +38,8 @@ internal object NativeFolderDialogs {
         if (!defaultEnabled) dialog.setNeutralButton("標準フォルダを追加") { _, _ ->
             work { NativeFolderSources.setDefault(NativeContent.root(it), kind, true) }
         }
-        dialog.show()
+            dialog.show()
+        }
     }
 
 }

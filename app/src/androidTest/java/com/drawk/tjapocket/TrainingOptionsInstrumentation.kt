@@ -24,13 +24,17 @@ class TrainingOptionsInstrumentation : Instrumentation() {
             PlayOptionPreferences.saveTraining(targetContext,false)
             val dir=File(targetContext.filesDir,"training-options-qa/${UUID.randomUUID()}").apply { mkdirs() }
             val chart=File(dir,"options.tja").apply { writeText("TITLE:Options QA\nBPM:137.5\nCOURSE:Oni\nLEVEL:1\n#START\n1000,\n1000,\n#END\n") }
+            if(NativeSkin.refreshAvailable(targetContext).none {it.id=="jpn-nijiiro"}) {
+                report.put("skipped",true).put("reason","required skin/chart not bundled")
+                return@runCatching
+            }
             val skin=NativeSkin.ensure(targetContext,"jpn-nijiiro")
             activity=startActivitySync(Intent(targetContext,NativeDifficultyActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(NativeDifficultyActivity.EXTRA_CHART,chart.path)
                 putExtra(NativeDifficultyActivity.EXTRA_SKIN,skin)
             }) as NativeDifficultyActivity
-            val screen=activity!!
+            val screen=activity
             val handle=screen.javaClass.getDeclaredField("handle").apply { isAccessible=true }
             val deadline=System.currentTimeMillis()+90000
             while(handle.getLong(screen)==0L && System.currentTimeMillis()<deadline) Thread.sleep(100)

@@ -9,6 +9,7 @@ internal data class ContentChoice(val id: String, val directory: File, val label
 internal object NativeContent {
     fun root(context: Context): File = usableChartRoot(context.getExternalFilesDir(null), context.filesDir)
 
+    /** 保存先を用意する書き込み。画面や処理は直接呼ばず [NativeStorageGate] を通す（失敗の扱いを一箇所にまとめるため）。 */
     @Synchronized
     fun ensure(context: Context): File = root(context).also { root ->
         listOf("System", "Songs", "Global/Characters", "Global/PuchiChara", "Global/HitSounds", "Global/Fonts").forEach {
@@ -46,6 +47,42 @@ internal object NativeContent {
             writeSelection(root, emptyMap())
         }
         NativeFolderSources.updatePolicies(root)
+        installBundledOpenTaiko(context, root)
+    }
+
+    /**
+     * The OpenTaiko Lua modules (`Global/Modules`, Lua and JSON only) and the `Lang` folder ship in the APK
+     * under `opentaiko-global/` and `opentaiko-lang/` (licences: licenses/manifest.tsv, asset-rights.tsv).
+     * They are copied once per install: the stamp is the app's last update time, so an update recopies them.
+     */
+    private fun installBundledOpenTaiko(context: Context, root: File) {
+        val stamp = File(root, ".tjapocket-opentaiko-bundled")
+        val key = "${context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime}"
+        if (stamp.isFile && stamp.readText() == key) return
+        copyAssetTree(context, "opentaiko-global", File(root, "Global"))
+        copyAssetTree(context, "opentaiko-lang", File(root, "Lang"))
+        stamp.writeText(key)
+    }
+
+    private fun copyAssetTree(context: Context, assetPath: String, target: File) {
+        for (name in context.assets.list(assetPath).orEmpty()) {
+            val child = "$assetPath/$name"
+            val destination = File(target, name)
+            if (context.assets.list(child).orEmpty().isNotEmpty()) {
+                copyAssetTree(context, child, destination)
+                continue
+            }
+            check(destination.parentFile?.let { it.isDirectory || it.mkdirs() } == true) { "Cannot create $destination" }
+            val temporary = File.createTempFile(".bundled-", ".tmp", destination.parentFile)
+            try {
+                context.assets.open(child).use { input -> temporary.outputStream().use { output -> input.copyTo(output) } }
+                check(temporary.renameTo(destination) || (destination.delete() && temporary.renameTo(destination))) {
+                    "Cannot install $destination"
+                }
+            } finally {
+                temporary.delete()
+            }
+        }
     }
 
     fun choices(root: File, kind: String, skin: File? = null): List<ContentChoice> {
@@ -78,7 +115,7 @@ internal object NativeContent {
             val assets = if (kind == "Characters") {
                 val current = File(skin, "Graphics/11_Characters").listFiles().orEmpty().filter {
                     it.isDirectory && it.name.isNotEmpty() && it.name.all { c -> c in '0'..'9' } &&
-                        !(it.name == "0" && legacy.isDirectory && File(skin, "TjaPocketCompatibility.ini").isFile)
+                        !(it.name == "0" && legacy.isDirectory)
                 }.sortedBy { it.name }
                 (listOf(legacy) + current).filter { File(it, "Normal/0.png").isFile || File(it, "CharaConfig.txt").isFile }
             } else {
@@ -98,10 +135,50 @@ internal object NativeContent {
     }
 
     fun activateSkin(root: File, skin: File) {
-        val defaults = listOf("Characters", "PuchiChara").mapNotNull { kind ->
-            skinChoices(root, kind, skin).firstOrNull()?.let { kind to it.id }
-        }.toMap()
+        val defaults = mutableMapOf<String, String>()
+        for (kind in listOf("Characters", "PuchiChara")) {
+            defaults[kind] = skinChoices(root, kind, skin).firstOrNull()?.id ?: "00 - None"
+        }
+        ownHitSoundId(root, skin)?.let { defaults["HitSounds"] = it }
         writeSelection(root, readSelection(root) + defaults)
+    }
+
+    /** The skin's own standard hit-sound bank, without consulting other skins. */
+    private fun ownHitSoundId(root: File, skin: File): String? {
+        val bank = File(skin, "Sounds/Taiko")
+        val hasAudio = bank.listFiles().orEmpty().any { file ->
+            file.isFile && file.nameWithoutExtension.lowercase() in setOf("dong", "ka") &&
+                file.extension.lowercase() in setOf("wav", "ogg", "mp3", "flac", "m4a", "aac")
+        }
+        if (!hasAudio) return null
+        return "@content/" + bank.canonicalFile.relativeTo(root.canonicalFile).invariantSeparatorsPath
+    }
+
+    /** Drop character, puchi and font choices owned by another System skin. */
+    fun reconcileSkinOwnership(root: File, skin: File) {
+        val saved = readSelection(root)
+        if (saved.isEmpty()) return
+        val canonicalRoot = root.canonicalFile
+        val canonicalSkin = skin.canonicalFile
+        val ownPrefix = "@content/" + canonicalSkin.relativeTo(canonicalRoot).invariantSeparatorsPath + "/"
+        val skinPrefix = canonicalSkin.relativeTo(canonicalRoot).invariantSeparatorsPath + "/"
+        val next = java.util.HashMap(saved)
+        for (kind in listOf("Characters", "PuchiChara")) {
+            val stored = saved[kind] ?: continue
+            if (stored.startsWith("@content/System/") && !stored.startsWith(ownPrefix)) {
+                next[kind] = skinChoices(root, kind, canonicalSkin).firstOrNull()?.id ?: "00 - None"
+            }
+        }
+        val hits = saved["HitSounds"]
+        if (hits != null && hits.startsWith("@content/System/") && !hits.startsWith(ownPrefix)) {
+            val own = ownHitSoundId(root, canonicalSkin)
+            if (own != null) next["HitSounds"] = own else next.remove("HitSounds")
+        }
+        val font = saved["Font"].orEmpty()
+        if (font.startsWith("System/") && !font.startsWith("System/_defaults/") && !font.startsWith(skinPrefix)) {
+            next.remove("Font")
+        }
+        if (next != saved) writeSelection(root, next)
     }
 
     fun initializeSkinDefaults(root: File, skin: File) {
@@ -118,13 +195,18 @@ internal object NativeContent {
             if (parts.size == 2) parts[0] to parts[1] else null
         }?.toMap().orEmpty()
 
-    fun selected(root: File, kind: String, skin: File? = null): String? {
-        val choices = choices(root, kind, skin)
+    fun selected(root: File, kind: String, skin: File? = null, choices: List<ContentChoice> = choices(root, kind, skin)): String? {
         val stored = readSelection(root)[kind]
         val saved = if (stored?.startsWith("@skin/") == true && skin != null) {
             "@content/" + File(skin, stored.removePrefix("@skin/")).relativeTo(root).invariantSeparatorsPath
         } else stored
         return choices.firstOrNull { it.id == saved }?.id
+            ?: skin?.let { active ->
+                val rootPath = active.canonicalFile.path + File.separator
+                choices.firstOrNull {
+                    it.directory.canonicalFile.path.startsWith(rootPath)
+                }?.id
+            }
             ?: choices.firstOrNull {
                 !it.id.startsWith("@content/") && File(it.directory, when (kind) { "Characters" -> "Normal/0.png"; "HitSounds" -> "dong.wav"; else -> "Chara.png" }).isFile
             }?.id ?: choices.firstOrNull { !it.id.startsWith("@content/") }?.id ?: choices.firstOrNull()?.id

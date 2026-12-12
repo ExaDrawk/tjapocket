@@ -83,6 +83,6 @@ internal fun trimEndingTexture(original: Bitmap): EndingTexture {
         (right + 1).coerceAtMost(width), (bottom + 1).coerceAtMost(height),
     ) else Rect(0, 0, 1, 1)
     val bitmap = Bitmap.createBitmap(original, bounds.left, bounds.top, bounds.width(), bounds.height())
-    if (bitmap !== original) original.recycle()
+    if (bitmap !== original) SkinBitmapCache.recycleIfNotOwned(original)
     return EndingTexture(bitmap, bounds, width, height)
 }

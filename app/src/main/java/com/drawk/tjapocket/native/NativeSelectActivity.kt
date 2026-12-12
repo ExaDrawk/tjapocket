@@ -28,6 +28,9 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.Executors
+import androidx.core.content.edit
+import androidx.core.graphics.withTranslation
+import android.annotation.SuppressLint
 
 /**
  * Rust-native song select screen (vertical slice). Lists the .tja files in
@@ -45,7 +48,6 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     private lateinit var stageHost: NativeStageHost
     private val rasterViewport = FittedRasterViewport()
     private var settingsButton: android.view.View? = null
-    private var adBanner: NativeAdBannerView? = null
     private var touchDrumView: TouchDrumView? = null
     private var importing = false
     private var loading = true
@@ -58,6 +60,45 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     private var selectionReturnCoverBitmap: Bitmap? = null
     private val selectionReturnReveal = MenuFrameCommitGate()
     private var difficultyPending = false
+    private var danSelection = false
+    /** A debug start asked for dan mode and the Lua list opens when the session is ready. */
+    private var pendingLuaDan = false
+    /** The Lua song select was opened over this activity (once per instance). */
+    private var luaSelectLaunched = false
+    private val debugCleanCapture by lazy {
+        BuildConfig.DEBUG && intent.getBooleanExtra(NativeGameActivity.EXTRA_DEBUG_CLEAN_CAPTURE, false)
+    }
+    /// Debug builds: force the game language for this launch (`debugLanguage=ja`).
+    private val debugLanguage by lazy {
+        if (!BuildConfig.DEBUG) null
+        else intent.getStringExtra(NativeGameActivity.EXTRA_DEBUG_LANGUAGE)?.trim()
+            ?.lowercase()?.substringBefore('-')?.substringBefore('_')
+            ?.takeIf { it in setOf("ja", "en", "ko", "zh", "ru") }
+    }
+    /**
+     * Debug builds: hold the dan stage clock at this many ms since the stage was entered
+     * (`NativeGameActivity.EXTRA_DEBUG_FREEZE_SCENE_MS`), so a capture matches the PC frame
+     * (48 857ms). Negative keeps the live clock.
+     */
+    private val debugFreezeSceneMs by lazy {
+        if (BuildConfig.DEBUG) intent.getDoubleExtra(NativeGameActivity.EXTRA_DEBUG_FREEZE_SCENE_MS, -1.0) else -1.0
+    }
+    /** Debug builds: hold the dan challenge confirm at this age in ms (PC = 987ms). */
+    private val debugFreezeConfirmMs by lazy {
+        if (BuildConfig.DEBUG) intent.getDoubleExtra(NativeGameActivity.EXTRA_DEBUG_FREEZE_CONFIRM_MS, -1.0) else -1.0
+    }
+    private var danChallenge: android.widget.FrameLayout? = null
+    private var danChallengeChoice = 0
+    /// The confirm's chart, kept so a recreated Activity reopens the same scroll.
+    private var danChallengeTitle = ""
+    private var danChallengePath = ""
+    private var danChallengeAudio: String? = null
+    // The confirm dialog of a skin without the confirm art (see showDanChallenge); the drum drives it too.
+    private var danFallbackDialog: AlertDialog? = null
+    /// The result handed a dan play back to this Activity; the list replays its entrance once the
+    /// session is ready (Script.lua `activate` -> standard_dan.enter(CB, true)).
+    private var pendingDanReturn = false
+    private lateinit var danModeButton: android.widget.TextView
     private var activityResumed = false
     private var sceneClockOffsetNanos = 0L
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -84,6 +125,9 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     private var renderedLanguage = ""
 
+    // Touch listeners forward to handleTouch, which calls performClick on ACTION_UP;
+    // both touched views override performClick.
+    @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (android.os.Build.VERSION.SDK_INT >= 33) {
@@ -92,9 +136,18 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBackCallback!!)
         }
         renderedLanguage = NativeLanguage.tag(this)
-        NativeLanguage.sync(this)
+        NativeLanguage.sync(this, debugLanguage)
         NativeWindow.configureNoActivityTransitions(this)
         sharedImportHandled = savedInstanceState?.getBoolean("sharedImportHandled") ?: false
+        danSelection = savedInstanceState?.getBoolean("danSelection")
+            ?: (debugCleanCapture && intent.getBooleanExtra(EXTRA_DEBUG_DAN_SELECTION, false))
+        // A debug start into dan mode opens the Lua dan list through the same switch as the button,
+        // once the select session is ready (startRender -> tryPendingLuaDan).
+        if (danSelection && savedInstanceState == null && DanSelectBackend.requested(this, intent) == DanSelectBackend.LUA) {
+            danSelection = false
+            pendingLuaDan = true
+            window.decorView.post { tryPendingLuaDan() }
+        }
         requestWindowFeature(Window.FEATURE_NO_TITLE)
         NativeWindow.enterFullscreen(window)
         window.setFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON, WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -116,10 +169,17 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             )
         )
         root.addView(
-            android.view.View(this).apply {
-                isClickable = true
-                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                setOnTouchListener { view, event -> handleTouch(event, view) }
+            // A full-screen gesture fallback, not a control: the drum keeps the face and the rim over it.
+            object : android.view.View(this), DrumPassThrough {
+                init {
+                    isClickable = true
+                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    setOnTouchListener { view, event -> handleTouch(event, view) }
+                }
+                override fun performClick(): Boolean {
+                    super.performClick()
+                    return true
+                }
             },
             android.widget.FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -129,7 +189,10 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         val drumView = TouchDrumView(
                 this,
                 ::handleDrumTouch,
+                illustrationAllowed = { !debugCleanCapture },
             )
+        drumView.outlineOnly = true
+        drumView.describeOperation(NativeLanguage.text(this, "選曲。縁で曲を選び、面で決定"))
         touchDrumView = drumView
         root.addView(
             drumView,
@@ -140,19 +203,22 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         )
         val density = resources.displayMetrics.density
         val settingsButtonSize = (48 * density).toInt()
-        val settingsGear = NativeChrome.iconButton(this, NativeChrome.Icon.GEAR, "設定", action = ::openSettings)
-        settingsButton = settingsGear
-        root.addView(
-            settingsGear,
-            android.widget.FrameLayout.LayoutParams(
-                settingsButtonSize,
-                settingsButtonSize,
-                Gravity.BOTTOM or Gravity.END,
-            ).apply {
-                marginEnd = (16 * density).toInt()
-                bottomMargin = (16 * density).toInt()
-            },
-        )
+        danModeButton = NativeChrome.label(this, danModeLabel(), 14f, NativeChrome.INK).apply {
+            gravity = Gravity.CENTER
+            // Two lines ("段位" / "認定") keep the button narrower than the letterbox bar, so it stays in it
+            // instead of crossing into the skin (cornerPosition decides the corner).
+            maxWidth = NativeChrome.dp(this@NativeSelectActivity, NativeChrome.LABEL_MAX_WIDTH_DP)
+            maxLines = 2
+            val padding = NativeChrome.dp(this@NativeSelectActivity, 16)
+            setPadding(padding, 0, padding, 0)
+            background = NativeChrome.interactive(this@NativeSelectActivity, NativeChrome.BACKGROUND, 24)
+            visibility = android.view.View.GONE
+            setOnClickListener { setDanSelection(!danSelection) }
+        }
+        val danModeLayer = NativeChrome.ChromeSlot(this, NativeChrome.Corner.BOTTOM_START, (16 * density).toInt())
+        danModeLayer.addView(danModeButton, android.widget.FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, settingsButtonSize,
+        ))
         loadingOverlay = NativeLoadingOverlay(this, showBrand = savedInstanceState == null).also { overlay ->
             overlay.elevation = 4f * density
             root.addView(
@@ -164,26 +230,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             )
             overlay.bringToFront()
         }
+        // The drum draws over the screen; its touches yield to the buttons under the finger (TouchDrumView).
+        drumView.bringToFront()
         stageHost = NativeWindow.setStageContent(this, root)
         stageHost.addWindowOverlay(drumView)
-        settingsButton?.visibility = android.view.View.GONE
-        NativeChrome.settings(this, stageHost, ::openSettings)
-        val banner = NativeAdBannerView(this).also { adBanner = it }
-        val adOverlay = android.widget.FrameLayout(this).apply {
-            addView(banner, android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
-            ))
-        }
-        stageHost.addWindowOverlay(adOverlay)
-        if (BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
-            android.util.Log.i("TjaSelectAd", "bounds=$l,$t,$r,$b window=${adOverlay.width}x${adOverlay.height} dp=320x50")
-        }
-        NativeAds.initialize(this) { if (!isFinishing && !isDestroyed) banner.refresh() }
+        stageHost.addWindowOverlay(danModeLayer)
+        if (!debugCleanCapture) settingsButton = NativeChrome.settings(this, stageHost) { openSettings() }.getChildAt(0)
         root.requestFocus()
 
-        val contentRoot = NativeContent.ensure(this)
+        // 保存先が使えなければ、この画面は曲一覧を開けない。案内と再試行・閉じるは共通の入口が出す。
+        val contentRoot = NativeStorageGate.screen(this, NativeStorageGate.Policy.CLOSE) { it } ?: return
         val defaultChartRoot = contentRoot
         val chartRoot = if (BuildConfig.DEBUG) {
             intent.getStringExtra(EXTRA_DEBUG_CHART_ROOT)?.let { requested ->
@@ -194,7 +250,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             File(contentRoot, "Songs")
         }
         chartRootDirectory = chartRoot
-        settingsGear.isEnabled = false
+        settingsButton?.isEnabled = false
         SELECT_EXECUTOR.execute {
             val startedNs = System.nanoTime()
             fun <T> loadPhase(name: String, block: () -> T): T {
@@ -213,6 +269,19 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                         NativeLanguage.format(this,"一部のフォルダを再読み込みできません: %s",unavailable.joinToString()), Toast.LENGTH_LONG).show()
                 }
                 val skinDir = loadPhase("skin-resolve") { skinDirOrDefault() }
+                // The skin's Lua modules load here, behind the startup loading overlay, as OpenTaiko's
+                // boot stage drives LoadModulesIncrementally (CStageStartup.cs:80). The first Lua
+                // screen then just activates its stage.
+                if (SongSelectBackend.requested(this, intent) == SongSelectBackend.LUA && SongSelectBackend.luaReady(skinDir)) {
+                    loadPhase("lua-warm-up") {
+                        NativeBridge.nativeLuaWarmUp(
+                            skinDir,
+                            chartRoot.absolutePath,
+                            NativeLanguage.tag(this),
+                            java.io.File(filesDir, "save/scores.dat").absolutePath,
+                        )
+                    }
+                }
                 if (BuildConfig.DEBUG) loadPhase("font-diagnostics") { android.util.Log.i("TjaFont", "skin=${java.io.File(skinDir).name} fonts=${NativeBridge.nativeFontNames(skinDir).joinToString(" / ")}") }
                 val createdHandle = loadPhase("native-select") { synchronized(selectSessionLifecycleLock) {
                     NativeBridge.nativeCreateSelectFromRoot(skinDir, chartRoot.absolutePath)
@@ -229,14 +298,22 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                     return@post
                 }
                 result.onSuccess { (skinDir, created) ->
+                    NativeStorage.notice.take()?.let { advice ->
+                        Toast.makeText(this, NativeLanguage.text(this, advice), Toast.LENGTH_LONG).show()
+                    }
                     resolvedSkinDir = skinDir
+                    GameplaySkinPrefetch.startAtSelect(this, skinDir)
                     resolvedContentSelection = NativeContent.selectionKey(this)
                     handle = created
-                    settingsGear.isEnabled = true
+                    applyDebugSceneClock(created)
+                    settingsButton?.isEnabled = true
                     restoreSelectionState(created)
+                    restoreDanState(created, savedInstanceState)
+                    applyPendingDanReturn()
                     if (BuildConfig.DEBUG) android.util.Log.i("TjaSkin", "screen=select id=${NativeSkin.idForPath(this, skinDir) ?: NativeSkin.selectedId(this)} path=$skinDir")
                     showScanIssues()
                     startRender()
+                    maybeOpenLuaSelect(skinDir)
                     importSharedIntent(intent)
                 }.onFailure { error ->
                     finishInitialLoading()
@@ -258,7 +335,6 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 }
             }
         }
-        NativeAds.initialize(this)
     }
 
     private fun attachSave() {
@@ -281,12 +357,17 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     private fun skinDirOrDefault(): String {
+        if (debugCleanCapture) {
+            return NativeSkin.resolve(this, intent.getStringExtra(NativeGameActivity.EXTRA_SKIN))
+        }
         return NativeSkin.ensure(this)
     }
 
     private fun startRender() {
+        tryPendingLuaDan()
         if (handle != 0L && activityResumed) {
             NativeBridge.nativeSelectSetPlayOptions(handle, PlayOptionPreferences.options(this))
+            NativeBridge.nativeSelectSetPlayLayout(handle, NativePlayerPreferences.layoutSettings(this))
             menuAudio.resume(handle)
         }
         if (handle == 0L || !activityResumed || rendering || !surface.isAvailable) return
@@ -336,17 +417,46 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     override fun doFrame(frameTimeNanos: Long) {
         if (!rendering) return
+        // The dan list queues its bar ticks while it renders; play them on the UI frame.
+        if (danSelection) flushDanSound()
         val workStartNanos = if (BuildConfig.DEBUG) System.nanoTime() else 0L
         if (surface.isAvailable) {
             rasterWorker?.request(frameTimeNanos - sceneClockOffsetNanos)
             surface.invalidate()
         }
         if (BuildConfig.DEBUG) {
+            logSceneClock((frameTimeNanos - sceneClockOffsetNanos) / 1_000_000.0)
             frameRateMeter.record(frameTimeNanos, requestedRefreshRateHz, System.nanoTime() - workStartNanos)?.let {
                 logScreenFrameWindow("select", it)
             }
         }
         Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    /** One line per presented frame: which scene and which clock it draws with. */
+    private fun logSceneClock(liveSceneMs: Double) {
+        val scene = when {
+            danChallenge != null -> "challenge"
+            danSelection -> "dan-select"
+            else -> "select"
+        }
+        val sceneMs = if (debugFreezeSceneMs >= 0.0) debugFreezeSceneMs else liveSceneMs
+        android.util.Log.i(
+            "TjaScene",
+            "scene=$scene sceneMs=${"%.3f".format(java.util.Locale.US, sceneMs)} " +
+                "confirmMs=${"%.3f".format(java.util.Locale.US, debugFreezeConfirmMs)} " +
+                "frozen=${debugFreezeSceneMs >= 0.0}",
+        )
+    }
+
+    /** Debug builds: pin the dan stage and confirm clocks for deterministic captures. */
+    private fun applyDebugSceneClock(selectHandle: Long) {
+        if (!BuildConfig.DEBUG || (debugFreezeSceneMs < 0.0 && debugFreezeConfirmMs < 0.0)) return
+        NativeBridge.nativeSelectSetDebugClock(selectHandle, debugFreezeSceneMs, debugFreezeConfirmMs)
+        android.util.Log.i(
+            "TjaScene",
+            "clock=dan-select sceneMs=${debugFreezeSceneMs} confirmMs=${debugFreezeConfirmMs}",
+        )
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -396,10 +506,24 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         return true
     }
 
+    /** The drum and the keys on the fallback confirm: the rims move the focus, the faces press the focused button. */
+    private fun handleDanFallbackPad(dialog: AlertDialog, area: Int) {
+        val back = dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+        val start = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        when (confirmPadStep(area, start.hasFocus())) {
+            ConfirmPadStep.PRESS_START -> start.performClick()
+            ConfirmPadStep.PRESS_BACK -> back.performClick()
+            ConfirmPadStep.FOCUS_BACK -> back.requestFocus()
+            ConfirmPadStep.FOCUS_START -> start.requestFocus()
+            ConfirmPadStep.NONE -> Unit
+        }
+    }
+
     private fun handlePad(kind: Int) {
         if (importing || loading || difficultyPending || resultReturnFade != null || handle == 0L) {
             return
         }
+        danFallbackDialog?.let { handleDanFallbackPad(it, kind); return }
         when (kind) {
             0, 1 -> decide()
             2 -> moveCursor(-1)
@@ -417,20 +541,84 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         }
     }
 
+    /// The dan stages' SHARED Move/Decide/Cancel sounds and the list's bar ticks, played at the
+    /// Lua's own moments. Drains the queue so a burst of ticks does not lag a frame behind.
+    private fun flushDanSound() {
+        if (handle == 0L) return
+        repeat(4) {
+            val code = NativeBridge.nativeSelectDanTakeSound(handle)
+            if (code < 0) return
+            NativeBridge.nativeMenuAudioEvent(handle, code)
+        }
+    }
+
     private fun moveCursor(delta: Int) {
+        danChallenge?.let { overlay ->
+            // standard_dan.lua:587-594 takes no input until the scroll has unrolled.
+            if (handle == 0L || !NativeBridge.nativeSelectDanConfirmReady(handle)) return
+            danChallengeChoice = danConfirmChoice(danChallengeChoice, delta, overlay.childCount)
+            NativeBridge.nativeSelectSetDanChallenge(handle, danChallengeChoice)
+            flushDanSound()
+            return
+        }
         val selectHandle = handle
         if (selectHandle == 0L) return
         val previous = NativeBridge.nativeSelectCursor(selectHandle)
         NativeBridge.nativeSelectMove(selectHandle, delta)
+        flushDanSound()
         if (NativeBridge.nativeSelectCursor(selectHandle) != previous) {
             menuAudio.flushPendingAudio()
         }
     }
 
+    // standard_dan.lua's list hold: the next move comes after hold_delay_s, then every
+    // hold_repeat_s (animation.json). Only the dan list repeats.
+    private val padHoldHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var padHoldStep: Runnable? = null
+    private var padHoldKind = 0
+    /** Hardware keys forwarded to the shared Lua keyboard state (the same path as Lua screens). */
+    private val luaKeys = LuaKeyForwarder()
+
+    private fun startPadHold(pad: Int) {
+        if (pad != 2 && pad != 3) return
+        stopPadHold()
+        padHoldKind = pad
+        val step = object : Runnable {
+            override fun run() {
+                if (!danHoldRepeats()) {
+                    stopPadHold()
+                    return
+                }
+                moveCursor(if (padHoldKind == 2) -1 else 1)
+                padHoldHandler.postDelayed(this, 80L)
+            }
+        }
+        padHoldStep = step
+        padHoldHandler.postDelayed(step, 250L)
+    }
+
+    private fun stopPadHold() {
+        padHoldStep?.let { padHoldHandler.removeCallbacks(it) }
+        padHoldStep = null
+        padHoldKind = 0
+    }
+
+    /// The dan list is the only PC list whose source repeats on hold (standard_dan.lua
+    /// hold_delay/hold_repeat); the boards and the confirm walk once per press.
+    private fun danHoldRepeats(): Boolean =
+        handle != 0L && danSelection && danChallenge == null && !loading && !importing &&
+            !difficultyPending && !NativeBridge.nativeSelectDanMenuActive(handle)
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val pad = NativePlayerPreferences.keyKind(this, event.keyCode)
         if (pad != null && handle != 0L) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) handlePad(pad)
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    handlePad(pad)
+                    startPadHold(pad)
+                }
+                KeyEvent.ACTION_UP -> stopPadHold()
+            }
             return true
         }
         // Native song navigation owns these keys before Android's focus
@@ -438,8 +626,14 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         // retain their own dispatch path.
         if (isNativeMenuNavigationKey(event.keyCode) && handle != 0L) {
             if (event.action == KeyEvent.ACTION_DOWN) return onKeyDown(event.keyCode, event)
-            if (event.action == KeyEvent.ACTION_UP) return true
+            if (event.action == KeyEvent.ACTION_UP) {
+                stopPadHold()
+                return true
+            }
         }
+        // Hardware keys reach the Lua input by name (LeftControl, F2, ...) through the same shared
+        // path as every Lua screen. MENU stays the settings key (onKeyDown).
+        if (event.keyCode != KeyEvent.KEYCODE_MENU && luaKeys.forward(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
@@ -448,12 +642,20 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         if (handle == 0L) return super.onKeyDown(keyCode, event)
         when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_LEFT -> {
-                moveCursor(-1)
+                // The hold timer drives the repeats (hold_delay_s / hold_repeat_s), not the
+                // platform's key repeat.
+                if (event?.repeatCount ?: 0 == 0) {
+                    moveCursor(-1)
+                    startPadHold(2)
+                }
                 if (BuildConfig.DEBUG) android.util.Log.i("TjaSelectKey", "key=$keyCode cursor=${NativeBridge.nativeSelectCursor(handle)}")
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                moveCursor(1)
+                if (event?.repeatCount ?: 0 == 0) {
+                    moveCursor(1)
+                    startPadHold(3)
+                }
                 if (BuildConfig.DEBUG) android.util.Log.i("TjaSelectKey", "key=$keyCode cursor=${NativeBridge.nativeSelectCursor(handle)}")
                 return true
             }
@@ -470,17 +672,124 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     // API 33+ uses OnBackInvokedCallback; this is the pre-33 fallback.
     @android.annotation.SuppressLint("GestureBackNavigation")
     @Suppress("DEPRECATION")
+    @Deprecated("Legacy back fallback; the API 33+ callback is registered separately")
     override fun onBackPressed() {
         handleBack()
     }
 
     private fun handleBack() {
+        if (danChallenge != null) {
+            // standard_dan.lua's confirm cancel: SHARED "Cancel".
+            if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 5)
+            closeDanChallenge()
+            return
+        }
+        // standard_dan.lua `_handle_cancel`: the list returns to the boards; the boards leave the
+        // dan mode (Pocket's title equivalent is the song select).
+        if (danSelection && handle != 0L) {
+            val leave = NativeBridge.nativeSelectDanCancel(handle) == 1
+            flushDanSound()
+            if (leave) setDanSelection(false)
+            return
+        }
         if (handle != 0L && NativeBridge.nativeSelectCancelSearch(handle)) return
         NativeWindow.finishWithoutTransition(this)
     }
 
+    private fun setDanSelection(enabled: Boolean, allowLua: Boolean = true): Boolean {        if (handle == 0L || loading || importing || difficultyPending || resultReturnFade != null) return false
+        // The dan list is the skin's Lua stage unless the backend flag selects the hand-written list, or the
+        // OpenTaiko folders it needs are not installed (then the hand-written list is shown).
+        if (enabled && !danSelection && allowLua && DanSelectBackend.requested(this, intent) == DanSelectBackend.LUA) {
+            if (DanSelectBackend.luaReady(resolvedSkinDir)) {
+                openLuaDanList()
+                return false
+            }
+            android.widget.Toast.makeText(
+                this,
+                NativeLanguage.text(this, "OpenTaikoのGlobalとLangフォルダを読み込むと、段位画面の演出で開けます"),
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+        }
+        val filter = if (enabled) NativeSelectPreferences.FILTER_DAN else selectedFilter()
+        NativeBridge.nativeSelectSetFilter(handle, filter)
+        danSelection = enabled
+        touchDrumView?.invalidate()
+        danModeButton.text = NativeLanguage.text(this, danModeLabel())
+        menuAudio.flushPendingAudio()
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "mode=${if (enabled) "dan" else "song"}")
+        return true
+    }
+
+    private fun danModeLabel(): String = if (danSelection) "戻る" else "段位認定"
+
+    /** Opens the Lua dan list for a debug start once the select session can take the mode switch. */
+    private fun tryPendingLuaDan() {
+        if (!pendingLuaDan || isDestroyed) return
+        if (handle == 0L || loading || importing || difficultyPending || resultReturnFade != null) {
+            // The session is still loading: retry shortly, for at most about 30 s.
+            if (pendingLuaDanRetries++ < 150) surface.postDelayed({ tryPendingLuaDan() }, 200)
+            else pendingLuaDan = false
+            return
+        }
+        pendingLuaDan = false
+        setDanSelection(true)
+    }
+    private var pendingLuaDanRetries = 0
+
+    /**
+     * Opens the skin's Lua song select over this activity when it can run (the hand-written list stays
+     * underneath, and a cancel or a failed open returns to it). The Lua select runs the whole select
+     * including the difficulty choice, so it is opened once per activity instance.
+     */
+    private fun maybeOpenLuaSelect(skinDir: String) {
+        if (luaSelectLaunched || activityDestroyed) return
+        if (SongSelectBackend.requested(this, intent) != SongSelectBackend.LUA) return
+        if (!SongSelectBackend.luaReady(skinDir)) {
+            if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "song select backend=hand (the skin has no song_select_core Lua)")
+            return
+        }
+        luaSelectLaunched = true
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "song select backend=lua")
+        val next = Intent(this, NativeLuaSelectActivity::class.java).apply {
+            putExtra(NativeLuaSelectActivity.EXTRA_SKIN, skinDir)
+            putExtra(NativeLuaSelectActivity.EXTRA_SONG_ROOT, chartRootDirectory.absolutePath)
+            putExtra(NativeLuaSelectActivity.EXTRA_LANGUAGE, NativeLanguage.tag(this@NativeSelectActivity))
+            putExtra(NativeLuaSelectActivity.EXTRA_AUTO_PLAY, PlayOptionPreferences.autoPlay(this@NativeSelectActivity))
+            putExtra(NativeLuaSelectActivity.EXTRA_IGNORE_UNLOCKABLES, SongSelectBackend.ignoreUnlockables(this@NativeSelectActivity))
+            putExtra(NativeLuaSelectActivity.EXTRA_SAVE_PATH, java.io.File(filesDir, "save/scores.dat").absolutePath)
+        }
+        NativeWindow.suppressActivityTransition(this)
+        startActivityForResult(next, REQUEST_LUA_SELECT)
+    }
+
+    /** Opens the dan list hosted by the Lua runtime; the song list stays underneath. */
+    private fun openLuaDanList() {
+        if (BuildConfig.DEBUG) android.util.Log.i("TjaSelect", "mode=dan backend=lua")
+        val next = Intent(this, NativeLuaDanActivity::class.java).apply {
+            putExtra(NativeLuaDanActivity.EXTRA_SKIN, resolvedSkinDir)
+            putExtra(NativeLuaDanActivity.EXTRA_SONG_ROOT, chartRootDirectory.absolutePath)
+            putExtra(NativeLuaDanActivity.EXTRA_LANGUAGE, "ja")
+            putExtra(NativeLuaDanActivity.EXTRA_AUTO_PLAY, PlayOptionPreferences.autoPlay(this@NativeSelectActivity))
+        }
+        NativeWindow.suppressActivityTransition(this)
+        startActivityForResult(next, REQUEST_LUA_DAN)
+    }
+
     private fun decide() {
         if (difficultyPending) return
+        danChallenge?.let { overlay ->
+            // The scroll takes no decide until it has unrolled.
+            if (handle == 0L || !NativeBridge.nativeSelectDanConfirmReady(handle)) return
+            overlay.getChildAt(danChallengeChoice).performClick()
+            return
+        }
+        // Script.lua's board menu takes the decide before the list exists.
+        if (danSelection && handle != 0L && NativeBridge.nativeSelectDanMenuActive(handle)) {
+            val exit = NativeBridge.nativeSelectDanMenuDecide(handle) == 1
+            flushDanSound()
+            if (exit) setDanSelection(false)
+            return
+        }
         if (handle != 0L && NativeBridge.nativeSelectTextSearchFolder(handle)) {
             val content = android.widget.LinearLayout(this).apply {
                 orientation = android.widget.LinearLayout.VERTICAL
@@ -508,19 +817,160 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             return
         }
         val courseIndex = NativeBridge.nativeSelectDecideCourse(handle)
+        if (courseIndex == 5 && !danSelection) {
+            setDanSelection(true)
+            return
+        }
         val path = NativeBridge.nativeSelectDecide(handle)
+        flushDanSound()
         if (!path.isNullOrEmpty()) {
-            difficultyPending = true
             val audio = NativeBridge.nativeSelectAudio(handle)
-            if (BuildConfig.DEBUG) {
-                val audioFile = audio?.takeIf { it.isNotEmpty() }?.let(::File)
-                android.util.Log.i(
-                    "TjaSelect",
-                    "selected chart=${File(path).name} audio=${audioFile?.name ?: "none"} " +
-                        "audioBytes=${audioFile?.let { runCatching { it.length() }.getOrDefault(0L) } ?: 0L}",
-                )
+            if (courseIndex == 5) {
+                val title = NativeBridge.nativeSelectDetail(handle)?.substringBefore('\n')?.takeIf { it.isNotBlank() }
+                    ?: File(path).nameWithoutExtension
+                showDanChallenge(title, path, audio) { openChosenChart(courseIndex, path, audio) }
+            } else {
+                openChosenChart(courseIndex, path, audio)
             }
-            val next = Intent(this, NativeDifficultyActivity::class.java).apply {
+        }
+    }
+
+    private fun showDanChallenge(
+        title: String,
+        path: String,
+        audio: String?,
+        initialChoice: Int = 0,
+        confirm: () -> Unit,
+    ) {
+        val bounds = FloatArray(16)
+        val buttonCount = NativeBridge.nativeSelectDanChallengeButtons(handle, bounds)
+        danChallengeTitle = title
+        danChallengePath = path
+        danChallengeAudio = audio
+        if (buttonCount == 0) {
+            // A skin without the confirm art: this dialog is the only prompt. Its window lets touches outside the
+            // panel reach the drum, and the drum drives it with the same pads as the keys (handleDanFallbackPad).
+            val dialog = NativeDialogBuilder(this).setTitle(title)
+                .setNegativeButton("戻る", null)
+                .setPositiveButton("挑戦する") { _, _ -> confirm() }
+                .create()
+            dialog.setCanceledOnTouchOutside(false)
+            dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                val pad = NativePlayerPreferences.keyKind(this, keyCode) ?: return@setOnKeyListener false
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) handleDanFallbackPad(dialog, pad)
+                true
+            }
+            dialog.setOnDismissListener { if (danFallbackDialog === dialog) danFallbackDialog = null }
+            danFallbackDialog = dialog
+            dialog.show()
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
+            return
+        }
+
+        // Only the choice buttons take touches; the rest of the confirm is the drum (NativeControlLayer).
+        val overlay = object : NativeControlLayer(this) {
+            override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+                for (choice in 0 until childCount) {
+                    val i = choice * 4
+                    getChildAt(choice).layout(
+                        (width * bounds[i]).toInt(), (height * bounds[i + 1]).toInt(),
+                        (width * bounds[i + 2]).toInt(), (height * bounds[i + 3]).toInt(),
+                    )
+                }
+            }
+        }
+        val labels = if (buttonCount == 4) {
+            listOf("挑戦しない", "外観", "演奏オプション", "挑戦する")
+        } else {
+            listOf("挑戦しない", "挑戦する", "設定")
+        }
+        for (label in labels) {
+            val button = android.widget.Button(this).apply {
+                text = NativeLanguage.text(this@NativeSelectActivity, label)
+                setAllCaps(false)
+                setTextColor(Color.TRANSPARENT)
+                background = null
+                isFocusable = false
+                setOnClickListener {
+                    // standard_dan.lua:604-631: back cancels, customize/mods decide (and keep the
+                    // scroll open), the challenge starts the play (SongDecide stops the dojo BGM).
+                    when (label) {
+                        "挑戦する" -> {
+                            if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 2)
+                            closeDanChallenge()
+                            confirm()
+                        }
+                        "挑戦しない" -> {
+                            if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 5)
+                            closeDanChallenge()
+                        }
+                        "外観" -> {
+                            if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 6)
+                            openSettings("外観", keepDanConfirm = true)
+                        }
+                        else -> {
+                            if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 6)
+                            openSettings(keepDanConfirm = true)
+                        }
+                    }
+                }
+            }
+            overlay.addView(button)
+        }
+        danChallenge = overlay
+        danChallengeChoice = initialChoice.coerceIn(0, labels.lastIndex)
+        stageHost.addView(overlay, android.widget.FrameLayout.LayoutParams(-1, -1))
+        NativeBridge.nativeSelectSetDanChallenge(handle, danChallengeChoice)
+    }
+
+    private fun closeDanChallenge() {
+        val overlay = danChallenge ?: return
+        danChallenge = null
+        danChallengeTitle = ""
+        danChallengePath = ""
+        danChallengeAudio = null
+        NativeBridge.nativeSelectSetDanChallenge(handle, -1)
+        stageHost.removeView(overlay)
+        contentRoot?.requestFocus()
+    }
+
+    private fun openChosenChart(courseIndex: Int, path: String, audio: String?) {
+        if (difficultyPending || !activityResumed) return
+        difficultyPending = true
+        if (BuildConfig.DEBUG) {
+            val audioFile = audio?.takeIf { it.isNotEmpty() }?.let(::File)
+            android.util.Log.i(
+                "TjaSelect",
+                "selected chart=${File(path).name} audio=${audioFile?.name ?: "none"} " +
+                    "audioBytes=${audioFile?.let { runCatching { it.length() }.getOrDefault(0L) } ?: 0L}",
+            )
+        }
+        if (BuildConfig.DEBUG) {
+            android.util.Log.i("TjaStageBoundary", "selectDecided uptimeMs=${android.os.SystemClock.uptimeMillis()} course=$courseIndex")
+        }
+        if (courseIndex == 5) {
+            // Dan goes straight to the game stage: warm its skin during the handoff.
+            NativeBridge.nativePrefetchGameSkin(
+                resolvedSkinDir ?: NativeSkin.resolve(this, intent.getStringExtra(NativeGameActivity.EXTRA_SKIN)),
+                path,
+                audio.orEmpty(),
+                NativePlayerPreferences.notesPack(this),
+                NativePlayerPreferences.judgesPack(this),
+            )
+        }
+        val next = if (courseIndex == 5) {
+            Intent(this, NativeGameActivity::class.java).apply {
+                putExtra(NativeGameActivity.EXTRA_SKIN, resolvedSkinDir)
+                putExtra(NativeGameActivity.EXTRA_CHART, path)
+                putExtra(NativeGameActivity.EXTRA_COURSE, courseIndex)
+                if (debugCleanCapture) putExtra(NativeGameActivity.EXTRA_DEBUG_CLEAN_CAPTURE, true)
+                putExtra("songRoot", chartRootDirectory.absolutePath)
+                putExtra(NativeGameActivity.EXTRA_AUTO_PLAY, PlayOptionPreferences.autoPlay(this@NativeSelectActivity))
+                if (!audio.isNullOrEmpty()) putExtra(NativeGameActivity.EXTRA_AUDIO, audio)
+            }
+        } else {
+            Intent(this, NativeDifficultyActivity::class.java).apply {
                 putExtra(NativeDifficultyActivity.EXTRA_SKIN, resolvedSkinDir)
                 putExtra(NativeDifficultyActivity.EXTRA_CHART, path)
                 putExtra(NativeDifficultyActivity.EXTRA_SELECTED_COURSE, courseIndex)
@@ -530,33 +980,33 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                     intent.getBooleanExtra(NativeDifficultyActivity.EXTRA_AUTO_PLAY, false)
                 )
             }
-            val selectionFrame = rasterWorker?.latestFrame()
-            val selectionFrameTimeNanos = selectionFrame?.frameTimeNanos
-                ?: (System.nanoTime() - sceneClockOffsetNanos)
-            if (BuildConfig.DEBUG) {
-                android.util.Log.i(
-                    "TjaSceneClock",
-                    "event=select-open systemNs=${System.nanoTime()} sceneEpochNs=$selectionFrameTimeNanos " +
-                        "offsetNs=$sceneClockOffsetNanos renderedFrameNs=${selectionFrame?.frameTimeNanos}",
-                )
-            }
-            next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_HANDLE, handle)
-            next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_EPOCH, selectionFrameTimeNanos)
-            installSelectionReturnCover(selectionFrame?.bitmap)
-            // Keep rendering until onPause so the scene stays alive for the
-            // window swap; the handoff frame is a copy because the worker
-            // keeps owning and overwriting its own buffers.
-            MenuTransitionFrameStore.publish(
-                selectionFrame?.bitmap,
-                selectionFrameTimeNanos,
-                renderWidth,
-                renderHeight,
-                selectUnderlay = true,
-                copyBitmap = true,
-            )
-            startActivity(next)
-            NativeWindow.suppressActivityTransition(this)
         }
+        val selectionFrame = rasterWorker?.latestFrame()
+        val selectionFrameTimeNanos = selectionFrame?.frameTimeNanos
+            ?: (System.nanoTime() - sceneClockOffsetNanos)
+        if (BuildConfig.DEBUG) {
+            android.util.Log.i(
+                "TjaSceneClock",
+                "event=select-open systemNs=${System.nanoTime()} sceneEpochNs=$selectionFrameTimeNanos " +
+                    "offsetNs=$sceneClockOffsetNanos renderedFrameNs=${selectionFrame?.frameTimeNanos}",
+            )
+        }
+        next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_HANDLE, handle)
+        next.putExtra(NativeDifficultyActivity.EXTRA_SELECT_EPOCH, selectionFrameTimeNanos)
+        installSelectionReturnCover(selectionFrame?.bitmap)
+        // Keep rendering until onPause so the scene stays alive for the
+        // window swap; the handoff frame is a copy because the worker
+        // keeps owning and overwriting its own buffers.
+        MenuTransitionFrameStore.publish(
+            selectionFrame?.bitmap,
+            selectionFrameTimeNanos,
+            renderWidth,
+            renderHeight,
+            selectUnderlay = true,
+            copyBitmap = true,
+        )
+        startActivity(next)
+        NativeWindow.suppressActivityTransition(this)
     }
 
     private fun selectionPreferences() = getSharedPreferences(SELECT_PREFERENCES, MODE_PRIVATE)
@@ -565,6 +1015,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         loading = false
         removeLoadingOverlay()
         loadingOverlay = null
+        if (handle != 0L && !debugCleanCapture) danModeButton.visibility = android.view.View.VISIBLE
         contentRoot?.requestFocus()
     }
 
@@ -641,21 +1092,64 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         val preferences = selectionPreferences()
         val storedFilter = preferences.getInt(PREF_FILTER, NativeSelectPreferences.FILTER_ALL)
         val filter = NativeSelectPreferences.currentFilterValue(storedFilter)
-        if (filter != storedFilter) preferences.edit().putInt(PREF_FILTER, filter).apply()
+        if (filter != storedFilter) preferences.edit { putInt(PREF_FILTER, filter) }
         val sort = if (filter == 2 && !preferences.contains(PREF_SORT)) {
             SORT_LABELS.lastIndex
         } else {
             preferences.getInt(PREF_SORT, 0).coerceIn(0, SORT_LABELS.lastIndex)
         }
-        NativeBridge.nativeSelectSetFilter(selectHandle, filter)
+        NativeBridge.nativeSelectSetFilter(selectHandle, if (danSelection) NativeSelectPreferences.FILTER_DAN else filter)
         NativeBridge.nativeSelectSetSort(selectHandle, sort)
         NativeBridge.nativeSelectSetSearch(selectHandle, preferences.getString(PREF_QUERY, "").orEmpty())
     }
 
-    private fun openSettings() {
+    /// Put the cursor and the dan stage back when the Activity is recreated (a skin change in
+    /// Settings, a process restore): Script.lua's standard_dan keeps the list while the stage is
+    /// inactive, so the list returns at the same dan with its bar entrance.
+    private fun restoreDanState(selectHandle: Long, state: Bundle?) {
+        state ?: return
+        val key = state.getString("selectedKey")
+        val cursorRestored = key.isNullOrEmpty() || NativeBridge.nativeSelectSelectKey(selectHandle, key)
+        if (danSelection && state.getBoolean("danList") && cursorRestored) {
+            NativeBridge.nativeSelectDanEnterList(selectHandle)
+        }
+        if (danSelection && state.getBoolean("danConfirm")) {
+            val path = state.getString("danConfirmPath").orEmpty()
+            if (path.isNotEmpty()) {
+                val audio = state.getString("danConfirmAudio")
+                val title = NativeBridge.nativeSelectDetail(selectHandle)
+                    ?.substringBefore('\n')?.takeIf { it.isNotBlank() }
+                    ?: state.getString("danConfirmTitle").orEmpty()
+                showDanChallenge(
+                    title,
+                    path,
+                    audio,
+                    state.getInt("danConfirmChoice", 0),
+                ) { openChosenChart(5, path, audio) }
+            }
+        }
+    }
+
+    /// The result handed back a dan play: standard_dan.enter(CB, true) replays the list entrance
+    /// now that the session (restored or live) is ready.
+    private fun applyPendingDanReturn() {
+        if (!pendingDanReturn || handle == 0L) return
+        pendingDanReturn = false
+        if (danSelection) NativeBridge.nativeSelectDanReturnFromPlay(handle)
+    }
+
+    private fun selectedFilter(): Int = NativeSelectPreferences.currentFilterValue(
+        selectionPreferences().getInt(PREF_FILTER, NativeSelectPreferences.FILTER_ALL),
+    )
+
+    private fun openSettings(category: String = "演奏", keepDanConfirm: Boolean = false) {
         if (loading || importing || difficultyPending || handle == 0L) return
+        // The dan confirm's Customize / Song Options open the settings on top of the scroll
+        // (standard_dan.lua:615-620); the scroll stays open so it is there again on return.
+        if (!keepDanConfirm) closeDanChallenge()
         val settings = Intent(this, NativeSettingsActivity::class.java)
             .putExtra(NativeDifficultyActivity.EXTRA_SELECT_HANDLE, handle)
+            .putExtra(NativeSettingsActivity.EXTRA_INITIAL_CATEGORY, category)
         startActivityForResult(settings, REQUEST_SETTINGS)
         NativeWindow.suppressActivityTransition(this)
     }
@@ -678,6 +1172,11 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     @Deprecated("Uses the platform Storage Access Framework result contract for minSdk 24")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_LUA_DAN) {
+            // The Lua list could not run: the hand-written dan list takes its place.
+            if (resultCode == NativeLuaDanActivity.RESULT_FALLBACK) setDanSelection(true, allowLua = false)
+            return
+        }
         if (requestCode == REQUEST_SETTINGS) {
             if (resultCode == RESULT_OK &&
                 data?.getStringExtra(NativeSettingsActivity.EXTRA_ACTION) == NativeSettingsActivity.ACTION_IMPORT
@@ -698,6 +1197,19 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     override fun onSaveInstanceState(outState: Bundle) {
         // An unfinished copy is cancelled on destruction; recreation retries it.
         outState.putBoolean("sharedImportHandled", sharedImportHandled && !importing)
+        outState.putBoolean("danSelection", danSelection)
+        if (handle != 0L) {
+            outState.putBoolean("danList", danSelection && NativeBridge.nativeSelectDanListActive(handle))
+            val key = NativeBridge.nativeSelectSelectedKey(handle)
+            if (!key.isNullOrEmpty()) outState.putString("selectedKey", key)
+        }
+        danChallenge?.let {
+            outState.putBoolean("danConfirm", true)
+            outState.putInt("danConfirmChoice", danChallengeChoice)
+            outState.putString("danConfirmTitle", danChallengeTitle)
+            outState.putString("danConfirmPath", danChallengePath)
+            outState.putString("danConfirmAudio", danChallengeAudio)
+        }
         super.onSaveInstanceState(outState)
     }
 
@@ -917,8 +1429,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
     }
 
     override fun onPause() {
-        adBanner?.pauseAd()
         if (!difficultyPending) menuAudio.pause()
+        luaKeys.releaseAll()
         super.onPause()
         activityResumed = false
         selectionReturnReveal.reset()
@@ -945,15 +1457,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         }
         super.onResume()
         stageHost.setAspectMode(NativeWindow.aspectMode(this))
-        adBanner?.resumeAd()
         touchDrumView?.refreshIllustrationSettings()
-        if (!loading && handle != 0L && resolvedContentSelection != NativeContent.selectionKey(this)) {
-            returnedFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
-            recreate()
-            return
-        }
-        val previousSkin = resolvedSkinDir?.let { NativeSkin.idForPath(this, it) }
-        if (!loading && handle != 0L && previousSkin != null && previousSkin != NativeSkin.selectedId(this)) {
+        val contentChanged = !loading && handle != 0L &&
+            resolvedContentSelection != NativeContent.selectionKey(this)
+        // Compare the skin a new session would use with the one this session was built with:
+        // the debug capture's intent override is that same skin, and must not look like a change.
+        val sessionSkin = resolvedSkinDir
+        val currentSkin = if (!loading && handle != 0L && sessionSkin != null) {
+            runCatching { skinDirOrDefault() }.getOrNull()
+        } else null
+        if (selectSessionNeedsReload(handle != 0L, loading, contentChanged, sessionSkin, currentSkin)) {
             returnedFrame?.takeIf { it.ownsBitmap }?.bitmap?.recycle()
             recreate()
             return
@@ -975,13 +1488,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
                 android.util.Log.i("TjaSelect", "return cover refreshed from current selection frame")
             }
         }
-        if (ResultReturnFade.take()) {
+        val returnedFromResult = ResultReturnFade.take()
+        if (returnedFromResult) pendingDanReturn = true
+        if (returnedFromResult) {
             resultReturnFade = OpenTaikoBlackFadeView(this, resolvedSkinDir, renderWidth.toFloat()).also {
                 stageHost.addWindowOverlay(it, below = touchDrumView)
             }
         }
         if (handle != 0L) NativeBridge.nativeMenuAudioEvent(handle, 0)
         activityResumed = true
+        applyPendingDanReturn()
         requestHighRefresh(null)
         startRender()
     }
@@ -991,8 +1507,6 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             systemBackCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             systemBackCallback = null
         }
-        adBanner?.destroyAd()
-        adBanner = null
         // onPause releases audio; this Activity may be destroyed after the next screen has resumed it.
         activityDestroyed = true
         importCancelled.set(true)
@@ -1012,10 +1526,16 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     /** Draw into the window itself: a TextureView adds a second producer/consumer
      *  cadence and its software lockCanvas scales the full image on the UI CPU. */
-    private inner class SelectRasterView(context: android.content.Context) : android.view.View(context) {
+    // The raster surface is a gesture layer too: its touch listener handles taps and swipes, but it is not a control.
+    private inner class SelectRasterView(context: android.content.Context) : android.view.View(context), DrumPassThrough {
         val isAvailable: Boolean get() = isAttachedToWindow && width > 0 && height > 0
 
         init { setWillNotDraw(false) }
+
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
@@ -1039,12 +1559,11 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
             val bmp = rasterFrame?.bitmap
             canvas.drawColor(android.graphics.Color.BLACK)
             if (bmp != null) {
-                rasterViewport.update(canvas.width, canvas.height, renderWidth, renderHeight)
-                canvas.save()
-                canvas.translate(rasterViewport.offsetX, rasterViewport.offsetY)
-                canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
-                canvas.drawBitmap(bmp, 0f, 0f, bitmapPaint)
-                canvas.restore()
+                rasterViewport.update(width, height, renderWidth, renderHeight)
+                canvas.withTranslation(rasterViewport.offsetX, rasterViewport.offsetY) {
+                    canvas.scale(rasterViewport.scaleX, rasterViewport.scaleY)
+                    canvas.drawBitmap(bmp, 0f, 0f, bitmapPaint)
+                }
             }
             if (bmp != null && loadingOverlay != null && !importing) {
                 loadingFrameCount++
@@ -1100,6 +1619,7 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 
     companion object {
         const val EXTRA_DEBUG_CHART_ROOT = "debugChartRoot"
+        private const val EXTRA_DEBUG_DAN_SELECTION = "debugDanSelection"
         private val SELECT_PREFERENCES = NativeSelectPreferences.FILE
         private val PREF_FILTER = NativeSelectPreferences.FILTER
         private val PREF_SORT = NativeSelectPreferences.SORT
@@ -1109,6 +1629,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
         private const val EXTERNAL_STORAGE_DOCUMENTS_AUTHORITY = "com.android.externalstorage.documents"
         private const val REQUEST_IMPORT_FOLDER = 0x544A
         private const val REQUEST_SETTINGS = 0x544C
+        private const val REQUEST_LUA_DAN = 0x544E
+        private const val REQUEST_LUA_SELECT = 0x5450
         private const val MAX_IMPORT_DEPTH = 64
         private const val MAX_IMPORT_ENTRIES = 50_000
         private const val MAX_IMPORT_BYTES = 8L * 1024L * 1024L * 1024L
@@ -1120,6 +1642,8 @@ class NativeSelectActivity : Activity(), Choreographer.FrameCallback {
 }
 
 /** Opaque first-load screen; selection is revealed only after complete frames are posted. */
+@SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
 private class NativeLoadingOverlay(context: android.content.Context, private val showBrand: Boolean) : android.view.View(context) {
     private val density = resources.displayMetrics.density
     private val ring = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {

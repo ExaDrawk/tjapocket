@@ -9,6 +9,11 @@ internal object SongFiles {
     const val MAX_CHART_BYTES=8L*1024*1024
     data class Song(val chart: File, val title: String, val references: Map<String, File>, val missing: List<String>)
     private val assetKeys=setOf("WAVE","PREIMAGE","BGIMAGE","BGMOVIE","LYRICS","LYRICSFILE")
+    /** A chart line whose value is a companion file: the fixed keys and OpenTaiko's `#BGAxy` videos. */
+    private fun isAssetKey(raw: String): Boolean {
+        val key=raw.trim().trimStart('#').uppercase(java.util.Locale.ROOT)
+        return key in assetKeys || (key.length==5 && key.startsWith("BGA") && key.drop(3).all { it.isDigit() })
+    }
     private val nextSong=Regex("^(\\s*#NEXTSONG\\s+)(.*)$",RegexOption.IGNORE_CASE)
     private fun mapReferences(line: String, transform: (String)->String): String {
         nextSong.matchEntire(line)?.let { match ->
@@ -17,7 +22,7 @@ internal object SongFiles {
             return match.groupValues[1]+fields.joinToString(",")
         }
         val parts=line.split(':',limit=2)
-        if(parts.size!=2 || parts[0].trim().uppercase(java.util.Locale.ROOT) !in assetKeys) return line
+        if(parts.size!=2 || !isAssetKey(parts[0])) return line
         val value=parts[1].substringBefore("//").trim().trim('"')
         return if(value.isEmpty()) line else parts[0]+":"+transform(value)
     }
@@ -99,7 +104,7 @@ internal object SongFiles {
             val relative=asset.relativeTo(song.chart.parentFile!!.canonicalFile).invariantSeparatorsPath
             val portable=if(relative.startsWith("../")) "assets/"+MessageDigest.getInstance("SHA-256")
                 .digest(asset.relativeTo(root.canonicalFile).invariantSeparatorsPath.toByteArray()).take(6).joinToString("") { "%02x".format(it) }+"-"+asset.name else relative
-            val output=inside(target,File(target,portable));check(output.parentFile.isDirectory || output.parentFile.mkdirs())
+            val output=inside(target,File(target,portable));check(output.parentFile!!.isDirectory || output.parentFile!!.mkdirs())
             if(!output.exists()) asset.copyTo(output)
             replacements[reference]=portable
         }

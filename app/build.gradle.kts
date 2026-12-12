@@ -22,11 +22,9 @@ android {
         minSdk = 24
         targetSdk = 36
         testInstrumentationRunner = providers.gradleProperty("tjaTestRunner").orElse("com.drawk.tjapocket.SongManagementInstrumentation").get()
-        versionCode = 11
-        versionName = "0.1.9"
+        versionCode = 18
+        versionName = "0.3.0"
         resValue("string", "app_name", "TJA Pocket")
-        resValue("color", "launcher_body", "#D8213C")
-        resValue("color", "launcher_face", "#F5E9D8")
     }
 
     signingConfigs {
@@ -44,8 +42,6 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             resValue("string", "app_name", "TJA Pocket DEBUG")
-            resValue("color", "launcher_body", "#1565C0")
-            resValue("color", "launcher_face", "#E3F2FD")
         }
         release {
             isMinifyEnabled = false
@@ -53,11 +49,6 @@ android {
                 signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
-        }
-        create("galaxyDebug") {
-            initWith(getByName("debug"))
-            applicationIdSuffix = ".galaxydev"
-            resValue("string", "app_name", "TJA Pocket GALAXY DEV")
         }
     }
     // The in-app language selector must work without downloading another split.
@@ -75,7 +66,6 @@ android {
     // All variants use the same staged Rust runtime. Retained, ignored debug
     // emulator libraries must not override freshly built main JNI binaries.
     sourceSets.getByName("debug").jniLibs.setSrcDirs(emptyList<String>())
-    sourceSets.getByName("galaxyDebug").jniLibs.setSrcDirs(emptyList<String>())
 }
 
 kotlin {
@@ -86,15 +76,6 @@ kotlin {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
-    // Unity LevelPlay (ironSource) mediation SDK. Test ads are controlled by
-    // the dashboard's testing mode, so the production identifiers in
-    // LevelPlayAdsConfig are safe to use in every build.
-    implementation("com.unity3d.ads-mediation:mediation-sdk:9.5.0")
-    // Unity Ads adapter 5.15.0+ bundles the Unity Ads SDK itself.
-    implementation("com.unity3d.ads-mediation:unityads-adapter:5.16.0")
-    implementation("com.google.android.gms:play-services-appset:16.0.0")
-    implementation("com.google.android.gms:play-services-ads-identifier:18.1.0")
-    implementation("com.google.android.gms:play-services-basement:18.1.0")
     testImplementation("junit:junit:4.13.2")
 }
 
@@ -160,7 +141,7 @@ val generateSkinManifests = tasks.register("generateSkinManifests") {
                 listOf(id, name.replace('\t', ' ').replace('\r', ' ').replace('\n', ' '),
                     root.relativeTo(assetRoot).invariantSeparatorsPath, installDirectory, isDefault.toString()) to root
             }
-        val skins = allSkins.filter { bundledSkinSet.get() == "all" || it.first[0] == "pocket-simple" }
+        val skins = allSkins.filter { bundledSkinSet.get() == "all" || it.first[4] == "true" }
         val catalogs = listOf("catalog.tsv" to skins, "installed-catalog.tsv" to allSkins)
         catalogs.forEach { (_, entries) ->
             require(entries.isNotEmpty()) { "No bundled skin with SkinConfig.ini was found" }
@@ -178,16 +159,17 @@ val generateSkinManifests = tasks.register("generateSkinManifests") {
         if (bundledSkinSet.get() == "all") {
             project.copy { from(assetRoot); into(outputRoot) }
         } else {
-            // The release ships its own skin and nothing else from the local
-            // skin catalog. Pocket Simple carries every asset it needs,
-            // including its font and that font's licence text.
+            // The release ships its default skin and nothing else from the
+            // local skin catalog. The default skin carries every asset it
+            // needs, including its font and that font's licence text.
             assetRoot.listFiles().orEmpty().filter { it.name !in setOf("skins", "open-taiko") }.forEach { source ->
                 project.copy { from(source); into(if (source.isDirectory) outputRoot.resolve(source.name) else outputRoot) }
             }
             skins.forEach { (fields, root) -> project.copy { from(root); into(outputRoot.resolve(fields[2])) } }
         }
         // Retain the local artwork for development, but never distribute it.
-        val excludedCharacters = outputRoot.resolve("skins/pocket-simple/Graphics/11_Characters")
+        val defaultEntry = allSkins.first { it.first[4] == "true" }
+        val excludedCharacters = outputRoot.resolve("${defaultEntry.first[2]}/Graphics/11_Characters")
         require(excludedCharacters.canonicalFile.toPath().startsWith(outputRoot.canonicalFile.toPath()))
         excludedCharacters.deleteRecursively()
         catalogs.forEach { (name, entries) ->
@@ -195,7 +177,15 @@ val generateSkinManifests = tasks.register("generateSkinManifests") {
             catalog.parentFile.mkdirs()
             catalog.writeText(entries.map { it.first.joinToString("\t") }.sorted().joinToString("\n", postfix = "\n"), Charsets.UTF_8)
         }
-        skins.forEach { (fields, root) ->
+        // The app's shared UI/default font comes from whichever skin the
+        // catalog marks as default. No runtime code names that skin.
+        val defaultFont = listOf("Fonts/NotoSansJP-Medium.ttf", "fonts/NotoSansJP-Medium.ttf")
+            .map { defaultEntry.second.resolve(it) }.firstOrNull { it.isFile }
+            ?: error("Default skin has no NotoSansJP-Medium.ttf")
+        val defaultFontPath = defaultEntry.first[2] + "/" +
+            defaultFont.relativeTo(defaultEntry.second).invariantSeparatorsPath
+        outputRoot.resolve("skin-manifests/default-font.tsv").writeText(defaultFontPath + "\n", Charsets.UTF_8)
+        skins.forEach { (fields, _) ->
             val id = fields[0]
             // Bundle updates preserve edited revisions as separate skins, so
             // include editable metadata in their baseline as well. Excluding
@@ -288,8 +278,8 @@ val verifyLicenseAssets = tasks.register("verifyLicenseAssets") {
             require(relative in referenced) { "License document is not listed in manifest.tsv: $relative" }
         }
 
-        val workspaceMembers = setOf("tja-core", "tja-skin", "tja-render", "tja-audio",
-            "tja-input", "tja-library", "tja-app", "difftest")
+        val workspaceMembers = setOf("tja-core", "tja-skin", "tja-render", "tja-render-gpu",
+            "tja-audio", "tja-input", "tja-library", "tja-app", "tja-lua", "tja-video", "difftest")
         if (cargoLock.isFile) {
             // A crate name can appear more than once, so record name and version.
             val recorded = rustInventory.asFile.readLines(Charsets.UTF_8)
@@ -334,7 +324,7 @@ val verifyLicenseAssets = tasks.register("verifyLicenseAssets") {
 }
 
 // A release may only ship assets whose rights are recorded as cleared.
-class AssetRightRule(val prefix: String, val exact: Boolean, val status: String, val evidence: String)
+class AssetRightRule(val prefix: String, val exact: Boolean, val status: String, val source: String)
 
 val verifyDistributionAssets = tasks.register("verifyDistributionAssets") {
     dependsOn(generateSkinManifests)
@@ -355,8 +345,10 @@ val verifyDistributionAssets = tasks.register("verifyDistributionAssets") {
         require(parsed.isNotEmpty()) { "asset-rights.tsv has no rules" }
 
         val packaged = managedSkinAssets.get().asFile
-        require(!packaged.resolve("skins/pocket-simple/Graphics/11_Characters").exists()) {
-            "Pocket Simple character artwork must not be distributed"
+        val defaultInstall = packaged.resolve("skin-manifests/catalog.tsv").readLines()
+            .first { it.endsWith("\ttrue") }.split('\t')[3]
+        require(!packaged.resolve("$defaultInstall/Graphics/11_Characters").exists()) {
+            "Default skin character artwork must not be distributed"
         }
         val violations = mutableListOf<String>()
         packaged.walkTopDown().filter { it.isFile }.forEach { file ->
@@ -366,7 +358,7 @@ val verifyDistributionAssets = tasks.register("verifyDistributionAssets") {
                 .maxByOrNull { it.prefix.length }
             when {
                 matched == null -> violations += "$relative has no rights record in licenses/asset-rights.tsv"
-                matched.status != "cleared" -> violations += "$relative is '${matched.status}': ${matched.evidence}"
+                matched.status != "cleared" -> violations += "$relative is '${matched.status}': ${matched.source}"
             }
         }
         if (violations.isNotEmpty()) {
@@ -380,7 +372,7 @@ val verifyDistributionAssets = tasks.register("verifyDistributionAssets") {
 
 // The packaged APK and AAB are checked as well, so a packaging change cannot
 // silently drop the documents the settings screen reads.
-fun verifyPackagedAssets(packageFile: File, prefix: String, expected: File) {
+fun verifyPackagedAssets(packageFile: File, prefix: String, expected: File, allowedExtra: Set<String> = emptySet()) {
     require(packageFile.isFile) { "Missing ${packageFile.path}" }
     ZipFile(packageFile).use { zip ->
         val expectedPaths = expected.walkTopDown().filter { it.isFile }
@@ -389,12 +381,7 @@ fun verifyPackagedAssets(packageFile: File, prefix: String, expected: File) {
             .map { it.name }.toSet()
         // AGP generates these two compiler profiles for APKs, outside source assets.
         val compilerProfiles = if (prefix == "assets") setOf("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm") else emptySet()
-        // LevelPlay ships its own WebView assets for the OM SDK and the ad
-        // controller. They come from the mediation AARs, not from app sources,
-        // so they are allowed in addition to the managed skin assets.
-        val sdkAssetPrefixes = setOf("$prefix/ad-viewer/", "$prefix/iads/")
-        val unexpected = (actualPaths - expectedPaths - compilerProfiles)
-            .filterNot { path -> sdkAssetPrefixes.any(path::startsWith) }
+        val unexpected = actualPaths - expectedPaths - compilerProfiles - allowedExtra
         val missing = expectedPaths - actualPaths
         require(unexpected.isEmpty() && missing.isEmpty()) {
             "${packageFile.name} contains missing or unexpected assets: ${(unexpected + missing).sorted()}"
@@ -407,8 +394,10 @@ fun verifyPackagedAssets(packageFile: File, prefix: String, expected: File) {
                 "${packageFile.name} has a stale/changed asset $relative"
             }
         }
-        require(zip.entries().asSequence().none { it.name.startsWith("$prefix/skins/pocket-simple/Graphics/11_Characters/") }) {
-            "${packageFile.name} contains excluded Pocket Simple characters"
+        val defaultInstall = managedSkinAssets.get().asFile.resolve("skin-manifests/catalog.tsv").readLines()
+            .first { it.endsWith("\ttrue") }.split('\t')[3]
+        require(zip.entries().asSequence().none { it.name.startsWith("$prefix/$defaultInstall/Graphics/11_Characters/") }) {
+            "${packageFile.name} contains excluded default-skin characters"
         }
     }
 }
@@ -421,10 +410,19 @@ val verifyReleasePackage = tasks.register("verifyReleasePackage") {
             verifyPackagedAssets(packageFile, prefix, managedSkinAssets.get().asFile)
         }
         val apkRoot = layout.buildDirectory.dir("outputs/apk").get().asFile
+        // The debug variant also merges the debug source set's own assets
+        // (local compatibility fixtures); those are allowed extras there only.
+        val debugAssets = layout.projectDirectory.dir("src/debug/assets").asFile
+        val debugExtras = if (debugAssets.isDirectory) debugAssets.walkTopDown().filter { it.isFile }
+            .map { "assets/${it.relativeTo(debugAssets).invariantSeparatorsPath}" }.toSet() else emptySet()
         listOf("debug/app-debug.apk", "release/app-release.apk").forEach { relative ->
             val packageFile = File(apkRoot, relative)
             require(packageFile.isFile) { "missing ${packageFile.path}; run assembleDebug and assembleRelease first" }
-            inspect(packageFile, "assets")
+            if (relative.startsWith("debug/")) {
+                verifyPackagedAssets(packageFile, "assets", managedSkinAssets.get().asFile, debugExtras)
+            } else {
+                inspect(packageFile, "assets")
+            }
         }
         val bundle = layout.buildDirectory.file("outputs/bundle/release/app-release.aab").get().asFile
         require(bundle.isFile) { "missing ${bundle.path}; run bundleRelease first" }
@@ -446,6 +444,16 @@ tasks.matching { task -> android.buildTypes.any { type ->
     task.name == "package" + type.name.replaceFirstChar { it.uppercase() }
 } }.configureEach { inputs.property("bundledSkinSet", bundledSkinSet) }
 tasks.named("preBuild").configure { dependsOn(generateSkinManifests) }
+
+// The shared UI translations live in one place, inside the Rust skin crate.
+// The app generates its raw resource from that copy instead of keeping its own.
+val uiTranslationsRes = layout.buildDirectory.dir("generated/res/uiTranslations")
+val generateUiTranslations = tasks.register<Copy>("generateUiTranslations") {
+    from(rootProject.file("rust/tja-skin/ui_translations.json"))
+    into(uiTranslationsRes.map { it.file("raw") })
+}
+android.sourceSets.getByName("main").res.srcDirs("src/main/res", uiTranslationsRes.get().asFile.absolutePath)
+tasks.named("preBuild").configure { dependsOn(generateUiTranslations) }
 
 // Publishing gate. Debug and local QA builds stay free of it; a release must
 // account for every dependency and every bundled asset before it is signed.

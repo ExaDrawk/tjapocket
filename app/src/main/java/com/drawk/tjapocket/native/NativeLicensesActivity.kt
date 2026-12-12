@@ -102,10 +102,10 @@ class NativeLicensesActivity : Activity() {
             overScrollMode = View.OVER_SCROLL_NEVER
             addView(content)
         }
-        setContentView(FrameLayout(this).apply {
+        setContentView(NativeMenuDrum.install(this, FrameLayout(this).apply {
             setBackgroundColor(NativeChrome.BACKGROUND)
             addView(scroll, FrameLayout.LayoutParams(-1, -1))
-        })
+        }))
     }
 
     private val ink get() = NativeChrome.INK
@@ -164,10 +164,14 @@ class NativeLicensesActivity : Activity() {
 
     private fun label(text: String, size: Float, color: Int) = NativeChrome.label(this, text, size, color, bodyFont)
     private fun matchWidth() = LinearLayout.LayoutParams(-1, -2)
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        NativeMenuDrum.key(this, event) || super.dispatchKeyEvent(event)
+
     private fun close() = NativeWindow.finishWithoutTransition(this)
     // API 33+ uses OnBackInvokedCallback; this is the pre-33 fallback.
     @android.annotation.SuppressLint("GestureBackNavigation")
-    @Suppress("DEPRECATION") override fun onBackPressed() = close()
+    @Deprecated("Legacy back fallback; the API 33+ callback is registered separately")
+    override fun onBackPressed() = close()
     override fun onDestroy() {
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             systemBackCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }

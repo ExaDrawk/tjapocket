@@ -11,13 +11,16 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import java.io.File
+import androidx.core.net.toUri
+import androidx.core.graphics.drawable.toDrawable
+import android.annotation.SuppressLint
 
 /** Song-oriented management; chart dependencies travel together. */
 class NativeSongsActivity : Activity() {
     private lateinit var storage: NativeSongStorage
     private lateinit var folder: File
     private lateinit var page: LinearLayout
-    private var adBanner: NativeAdBannerView? = null
+    private var previewPlayer: android.media.MediaPlayer? = null
     private var selected=linkedSetOf<File>()
     private var filesMode=false
     private var kind="Songs"
@@ -41,6 +44,7 @@ class NativeSongsActivity : Activity() {
     private var discoveredSelection:List<NativeSongDiscovery.Candidate>?=null
 
     private var query=""
+    private val previewTypefaces=HashMap<String,android.graphics.Typeface>()
     private var fileSort=0
     private var sortDescending=false
     private var showHidden=false
@@ -59,8 +63,9 @@ class NativeSongsActivity : Activity() {
     override fun attachBaseContext(base: android.content.Context)=super.attachBaseContext(NativeLanguage.wrap(base))
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        NativeWindow.configureNoActivityTransitions(this)
         NativeWindow.enterFullscreen(window)
-        NativeContent.ensure(this)
+        NativeStorageGate.screen(this, NativeStorageGate.Policy.CLOSE) { it } ?: return
         kind=(state?.getString("kind") ?: intent.getStringExtra("kind")).takeIf {it in NativeFolderSources.kinds} ?: "Songs"
         val sourceId=state?.getString("source") ?: intent.getStringExtra("source")
         val source=NativeFolderSources.sources(NativeContent.root(this),kind).firstOrNull { it.id==sourceId }
@@ -79,12 +84,13 @@ class NativeSongsActivity : Activity() {
         pendingAssetFolder=state?.getString("pendingAssetFolder").orEmpty()
         filesMode=state?.getBoolean("filesMode") ?: (intent.getStringExtra("view")=="files")
         genreFilter=state?.getString("genreFilter")
+        if(!filesMode && kind!="Songs")folder=storage.root
         if(android.os.Build.VERSION.SDK_INT>=33) {
             backCallback=android.window.OnBackInvokedCallback { back() }
             onBackInvokedDispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,backCallback!!)
         }
         render()
-        state?.getString("discoveryUri")?.let {postDiscovery(Uri.parse(it))}
+        state?.getString("discoveryUri")?.let {postDiscovery(it.toUri())}
     }
     override fun onSaveInstanceState(out: Bundle) {
         out.putString("discoveryUri",discoveryUri)
@@ -192,6 +198,137 @@ class NativeSongsActivity : Activity() {
         }
     }
     private fun modified(file:File)=android.text.format.DateFormat.getDateFormat(this).format(java.util.Date(file.lastModified()))
+    private fun isCharacterFolder(file:File)=File(file,"CharaConfig.txt").isFile || File(file,"Metadata.json").isFile
+    private fun isPuchiFolder(file:File)=File(file,"PuchiConfig.txt").isFile || File(file,"Metadata.json").isFile || File(file,"Chara.png").isFile
+    private fun isHitSoundFolder(file:File)=File(file,"HitSounds.json").isFile || File(file,"Metadata.json").isFile || File(file,"dong.wav").isFile
+    /** Logical resources for the list view; raw paths remain exclusively in file view. */
+    private fun catalogFiles():List<File> {
+        val root=storage.root
+        val direct=storage.source?.let {NativeFolderSources.wrapped(NativeContent.root(this),it)} == true
+        val single=direct && when(kind){
+            "System"->File(root,"SkinConfig.ini").isFile
+            "Characters"->isCharacterFolder(root)
+            "PuchiChara"->isPuchiFolder(root)
+            "HitSounds"->isHitSoundFolder(root)
+            else->false
+        }
+        if(single)return listOf(root)
+        return storage.children(root).filter {file->
+            if(file.name.startsWith('.'))return@filter false
+            when(kind){
+                "System"->file.isDirectory && File(file,"SkinConfig.ini").isFile
+                "Characters"->file.isDirectory && isCharacterFolder(file)
+                "PuchiChara"->file.isDirectory && isPuchiFolder(file)
+                "HitSounds"->file.isDirectory && isHitSoundFolder(file)
+                "Fonts"->file.isFile && file.extension.lowercase(java.util.Locale.ROOT) in setOf("ttf","otf","ttc")
+                else->false
+            }
+        }.sortedBy {storage.displayName(it).lowercase(java.util.Locale.ROOT)}
+    }
+    private data class CatalogResource(val file:File,val title:String,val embedded:Boolean,val manageable:Boolean,
+        val choiceId:String?=null,val selected:Boolean=false)
+    /** Skin-embedded characters, puchi characters, hit sounds and fonts are visible even though they stay in their skin. */
+    private fun catalogResources():List<CatalogResource> {
+        val root=NativeContent.root(this)
+        if(kind=="Characters" || kind=="PuchiChara" || kind=="HitSounds") {
+            val global=File(root,"Global/$kind").canonicalFile
+            val storageRoots=storages().map {it.root.canonicalFile}.toSet()
+            val skin=NativeStorageGate.optional<File?>(null) { File(NativeSkin.ensure(this)) } ?: return emptyList()
+            val choices = NativeContent.choices(root, kind, skin)
+            val current = NativeContent.selected(root, kind, skin, choices)
+            return choices.distinctBy {it.directory.canonicalPath}.map {choice->
+                val file=choice.directory.canonicalFile
+                val inGlobal=SongFiles.contains(global,file)
+                val manageable=inGlobal && file !in storageRoots
+                val title=if(kind=="HitSounds" || !manageable)NativeLanguage.text(this,choice.label) else catalogTitle(file)
+                CatalogResource(file,title,!inGlobal,manageable,choice.id,choice.id==current)
+            }.sortedBy {it.title.lowercase(java.util.Locale.ROOT)}
+        }
+        if(kind=="Fonts") {
+            val global=File(root,"Global/Fonts").canonicalFile
+            val choices=NativeContent.fontChoices(root).filter {!it.id.startsWith("@system")}
+            val current=NativeContent.selectedFont(root).ifEmpty {
+                choices.firstOrNull {it.id=="System/_defaults/Fonts/NotoSansJP-Medium.ttf"}?.id.orEmpty()
+            }
+            return choices.distinctBy {it.directory.canonicalPath}.map {choice->
+                val file=choice.directory.canonicalFile
+                val inGlobal=SongFiles.contains(global,file)
+                CatalogResource(file,if(inGlobal)catalogTitle(file) else NativeLanguage.text(this,choice.label),
+                    !inGlobal,inGlobal,choice.id,choice.id==current)
+            }.sortedBy {it.title.lowercase(java.util.Locale.ROOT)}
+        }
+        return catalogFiles().map {CatalogResource(it,catalogTitle(it),false,it.canonicalFile!=storage.root.canonicalFile)}
+    }
+    private fun catalogTitle(file:File):String {
+        if(kind=="System")return skinDisplayLabel(file)
+        val name=File(file,"Metadata.json").takeIf {it.isFile}?.let {metadata->
+            runCatching {org.json.JSONObject(SongFiles.text(metadata)).optString("Name")}.getOrNull()
+        }?.trim()?.takeIf {it.isNotEmpty() && it.none {c->c.code<32}}
+        val displayed=storage.displayName(file)
+        return name ?: if(file.isDirectory)displayed else displayed.substringBeforeLast('.',displayed)
+    }
+    private fun catalogPreview(file:File):File? {
+        if(file.isFile)return file.takeIf {it.extension.lowercase(java.util.Locale.ROOT) in setOf("png","jpg","jpeg","webp","bmp","gif")}
+        val candidates=when(kind){
+            "System"->listOf("Graphics/3_SongSelect/Background.png","Graphics/5_Game/5_Background/0.png","Graphics/5_Game/1_Chara/0.png")
+            "Characters"->listOf("Normal/0.png","Chara.png","Normal.png")
+            "PuchiChara"->listOf("Chara.png","Normal/0.png","0.png")
+            else->emptyList()
+        }
+        candidates.map {File(file,it)}.firstOrNull {it.isFile}?.let {return it}
+        if(kind!="Characters" && kind!="PuchiChara")return null
+        return file.listFiles().orEmpty().filter {
+            it.isFile && it.extension.lowercase(java.util.Locale.ROOT) in setOf("png","jpg","jpeg","webp")
+        }.minByOrNull {it.name}
+    }
+    private fun previewTypeface(file:File)=previewTypefaces.getOrPut(file.canonicalPath+"|"+file.lastModified()){
+        runCatching {android.graphics.Typeface.createFromFile(file)}.getOrDefault(NativeChrome.font(this))
+    }
+    private fun releasePreviewPlayer() {
+        val player=previewPlayer ?: return
+        previewPlayer=null
+        runCatching {if(player.isPlaying)player.stop()}
+        runCatching {player.release()}
+    }
+    private fun auditionSound(directory:File) {
+        releasePreviewPlayer()
+        val audioExtensions=setOf("wav","ogg","mp3","flac","m4a","aac")
+        val files=directory.listFiles().orEmpty().filter {it.isFile && it.extension.lowercase(java.util.Locale.ROOT) in audioExtensions}
+        if(files.isEmpty()){message("この音色に試聴できる音源がありません");return}
+        val dong=files.firstOrNull {it.nameWithoutExtension.equals("dong",true)}
+        val ka=files.firstOrNull {it.nameWithoutExtension.equals("ka",true)}
+        playPreviewFiles((listOfNotNull(dong,ka)).ifEmpty {listOf(files.first())})
+    }
+    private fun playPreviewFiles(files:List<File>) {
+        if(files.isEmpty()){releasePreviewPlayer();return}
+        val file=files.first()
+        val rest=files.drop(1)
+        try {
+            val player=android.media.MediaPlayer()
+            previewPlayer=player
+            player.setOnPreparedListener {if(previewPlayer===player)it.start()else it.release()}
+            player.setOnCompletionListener {
+                if(previewPlayer!==player)return@setOnCompletionListener
+                previewPlayer=null
+                runCatching {player.release()}
+                playPreviewFiles(rest)
+            }
+            player.setOnErrorListener {_,_,_->if(previewPlayer===player)releasePreviewPlayer();message("音源を再生できません");true}
+            player.setDataSource(file.absolutePath)
+            player.prepareAsync()
+        }catch(error:Exception){
+            releasePreviewPlayer()
+            message(NativeLanguage.error(this,error))
+        }
+    }
+    private fun selectCatalogChoice(kind:String,id:String) {
+        workThen({
+            val root=NativeContent.root(this)
+            if(kind=="Fonts")NativeContent.selectFont(root,id) else NativeContent.select(root,kind,id)
+            NativeContent.reload(root)
+        },{})
+    }
+    private fun catalogKindLabel()=NativeLanguage.text(this,NativeFolderSources.kinds.getValue(kind))
     private fun renderPage() {
         val request=++directoryRequest;directoryTask?.cancel(true)
         page=LinearLayout(this).apply {
@@ -202,7 +339,7 @@ class NativeSongsActivity : Activity() {
             addView(NativeChrome.iconButton(this@NativeSongsActivity,NativeChrome.Icon.BACK,"戻る") {back()},LinearLayout.LayoutParams(-1,dp(48)))
             addView(button(NativeLanguage.text(this@NativeSongsActivity,NativeFolderSources.kinds.getValue(kind))+" ▾") {chooseKind()}.apply {textSize=12f;maxLines=2;setPadding(dp(4),dp(4),dp(4),dp(4));contentDescription=NativeLanguage.text(context,"管理する種類")},LinearLayout.LayoutParams(-1,dp(48)))
             listOf("一覧" to false,"ファイル" to true).forEach { (title,mode)->
-                addView(button(title) {filesMode=mode;genreFilter=null;selected.clear();query="";work {}}.apply {
+                addView(button(title) {filesMode=mode;if(!mode && kind!="Songs")folder=storage.root;genreFilter=null;selected.clear();query="";work {}}.apply {
                     textSize=12f;maxLines=2
                     setPadding(dp(4),dp(4),dp(4),dp(4))
                     setTextColor(if(filesMode==mode)Color.WHITE else NativeChrome.INK)
@@ -212,12 +349,9 @@ class NativeSongsActivity : Activity() {
             addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(-1,dp(1)).apply {topMargin=dp(12);bottomMargin=dp(8)})
             addView(button("参照フォルダ") {showSongFolders()}.apply {textSize=11f;maxLines=2;setPadding(dp(4),dp(4),dp(4),dp(4))},LinearLayout.LayoutParams(-1,dp(48)))
         }
-        val banner = adBanner ?: NativeAdBannerView(this).also { adBanner = it }
-        (banner.parent as? ViewGroup)?.removeView(banner)
         page.addView(LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL
-            addView(label(NativeLanguage.format(this@NativeSongsActivity,"%s管理",NativeLanguage.text(this@NativeSongsActivity,NativeFolderSources.kinds.getValue(kind))),18f),LinearLayout.LayoutParams(-2,-2))
-            addView(banner, LinearLayout.LayoutParams(dp(320),dp(50)).apply { marginStart=dp(12) })
+            addView(label(if(filesMode)"ファイル" else "一覧",18f),LinearLayout.LayoutParams(-2,-2))
             addView(View(this@NativeSongsActivity), LinearLayout.LayoutParams(0,1,1f))
             if(filesMode){
                 addView(button("フォルダ作成") {editName("フォルダ作成",""){name->work {storage.createFolder(folder,name)}}}.apply {textSize=12f})
@@ -248,16 +382,27 @@ class NativeSongsActivity : Activity() {
                 })
             },LinearLayout.LayoutParams(0,dp(44),1f))
         }else null
-        val search=NativeChrome.input(this).apply {hint=NativeLanguage.text(context,if(kind=="Songs" && !filesMode)"曲名・ジャンルで検索" else "ファイル名で検索");textSize=14f;setSingleLine(true);setText(query)}
+        val search=NativeChrome.input(this).apply {hint=NativeLanguage.text(context,when{
+            !filesMode && kind!="Songs"->"名前で検索"
+            kind=="Songs" && !filesMode->"曲名・ジャンルで検索"
+            else->"ファイル名で検索"
+        });textSize=14f;setSingleLine(true);setText(query)}
         if(navigation!=null)page.addView(LinearLayout(this).apply {
             addView(navigation,LinearLayout.LayoutParams(0,dp(44),1f))
             addView(search,LinearLayout.LayoutParams(0,dp(44),.65f).apply {marginStart=dp(12)})
         },LinearLayout.LayoutParams(-1,dp(44)))
         else page.addView(search,LinearLayout.LayoutParams(-1,dp(44)))
-        data class Entry(val file:File,val title:String,val subtitle:String,val genre:String?,val color:Int?,val directory:Boolean,val type:NativeChrome.FileKind,val open:(()->Unit)?,val selection:List<File> = listOf(file),val virtual:Boolean=false,val searchText:String=title)
+        val catalogMode=!filesMode && kind!="Songs"
+        data class Entry(val file:File,val title:String,val subtitle:String,val genre:String?,val color:Int?,val directory:Boolean,val type:NativeChrome.FileKind,val open:(()->Unit)?,val selection:List<File> = listOf(file),val virtual:Boolean=false,val searchText:String=title,val preview:File?=null,val contentSelected:Boolean=false,val selectContent:(()->Unit)?=null,val audition:(()->Unit)?=null)
         val entries=mutableListOf<Entry>()
         val listing=ListView(this).apply {
-            setBackgroundColor(Color.WHITE);divider=android.graphics.drawable.ColorDrawable(NativeChrome.RULE);dividerHeight=dp(1)
+            setBackgroundColor(Color.WHITE);divider=NativeChrome.RULE.toDrawable();dividerHeight=dp(1)
+        }
+        val cardHeight=(dp(168)*resources.configuration.fontScale.coerceIn(1f,1.45f)).toInt()
+        val grid=GridView(this).apply {
+            numColumns=((resources.configuration.screenWidthDp-88)/170).coerceIn(2,5)
+            horizontalSpacing=dp(8);verticalSpacing=dp(8);stretchMode=GridView.STRETCH_COLUMN_WIDTH
+            clipToPadding=false;setPadding(dp(2),dp(4),dp(2),dp(4));setSelector(Color.TRANSPARENT.toDrawable())
         }
         val empty=label("項目がありません",14f).apply {gravity=Gravity.CENTER}
         val status=label("",12f)
@@ -270,6 +415,8 @@ class NativeSongsActivity : Activity() {
                 else if(kind=="Songs" && genreFilter!=null)NativeLanguage.format(this,"%d 曲",entries.size) else NativeLanguage.format(this,"%d 項目",entries.size)
             selectionActions.visibility=if(selected.isEmpty())View.GONE else View.VISIBLE
         }
+        @SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
         class ListingRow:LinearLayout(this@NativeSongsActivity) {
             lateinit var item:Entry
             private var binding=false
@@ -322,11 +469,137 @@ class NativeSongsActivity : Activity() {
                 menu.contentDescription=NativeLanguage.format(context,"%s の操作",value.title)
             }
         }
+        @SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
+        class CatalogCard:LinearLayout(this@NativeSongsActivity) {
+            lateinit var item:Entry
+            private var binding=false
+            private val image=ImageView(context).apply {
+                scaleType=ImageView.ScaleType.CENTER_CROP;setBackgroundColor(0xFFE4EEF1.toInt())
+            }
+            private val icon=NativeChrome.fileIcon(context,NativeChrome.FileKind.FOLDER).apply {visibility=View.GONE}
+            private val sample=label("Aa あ",26f).apply {
+                gravity=Gravity.CENTER;visibility=View.GONE;setTextColor(NativeChrome.MUTED)
+            }
+            private val check=CheckBox(context)
+            private val checkLayer=FrameLayout(context).apply {
+                tag="catalog-selection"
+                background=NativeChrome.rounded(context,0xE6FFFFFF.toInt(),20)
+                addView(check,FrameLayout.LayoutParams(dp(34),dp(34),Gravity.CENTER))
+            }
+            private val menu=label("⋮",20f).apply {
+                gravity=Gravity.CENTER;isFocusable=true;isClickable=true
+                background=NativeChrome.interactive(context,0xE6FFFFFF.toInt(),18)
+            }
+            private val title=label("",14f).apply {
+                maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END
+                setTypeface(typeface,android.graphics.Typeface.BOLD)
+            }
+            private val detail=label("",11f).apply {
+                setTextColor(NativeChrome.MUTED);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END
+            }
+            private val actions=LinearLayout(context).apply {
+                orientation=LinearLayout.HORIZONTAL
+                background=NativeChrome.rounded(context,0xE6F7FAFB.toInt(),8)
+                setPadding(dp(3),dp(3),dp(3),dp(3))
+            }
+            private val auditionAction=label("試聴",11f).apply {
+                tag="catalog-audition";gravity=Gravity.CENTER;minHeight=dp(28);setPadding(dp(4),0,dp(4),0)
+                setTextColor(NativeChrome.ACCENT);background=NativeChrome.rounded(context,NativeChrome.RULE,6);isFocusable=true
+            }
+            private val selectAction=label("",11f).apply {
+                tag="catalog-select";gravity=Gravity.CENTER;minHeight=dp(28);setPadding(dp(4),0,dp(4),0)
+                setTextColor(NativeChrome.ACCENT);background=NativeChrome.rounded(context,NativeChrome.RULE,6);isFocusable=true
+            }
+            init {
+                orientation=LinearLayout.VERTICAL;setPadding(dp(6),dp(6),dp(6),dp(6))
+                background=NativeChrome.interactive(context,Color.WHITE,10,NativeChrome.PRESSED)
+                val preview=FrameLayout(context).apply {
+                    addView(image,FrameLayout.LayoutParams(-1,-1))
+                    addView(icon,FrameLayout.LayoutParams(dp(52),dp(52),Gravity.CENTER))
+                    addView(sample,FrameLayout.LayoutParams(-1,-1))
+                    addView(menu,FrameLayout.LayoutParams(dp(36),dp(36),Gravity.TOP or Gravity.START).apply {setMargins(dp(4),dp(4),dp(4),dp(4))})
+                    addView(checkLayer,FrameLayout.LayoutParams(dp(40),dp(40),Gravity.TOP or Gravity.END).apply {setMargins(dp(4),dp(4),dp(4),dp(4))})
+                    actions.addView(auditionAction,LinearLayout.LayoutParams(0,dp(26),1f).apply {marginEnd=dp(4)})
+                    actions.addView(selectAction,LinearLayout.LayoutParams(0,dp(26),1f))
+                    addView(actions,FrameLayout.LayoutParams(-1,dp(32),Gravity.BOTTOM).apply {setMargins(dp(4),dp(4),dp(4),dp(4))})
+                }
+                addView(preview,LinearLayout.LayoutParams(-1,0,.60f))
+                addView(LinearLayout(context).apply {
+                    orientation=LinearLayout.VERTICAL;setPadding(dp(2),dp(6),dp(2),0)
+                    addView(title,LinearLayout.LayoutParams(-1,-2))
+                    addView(detail,LinearLayout.LayoutParams(-1,-2))
+                },LinearLayout.LayoutParams(-1,0,.40f))
+                check.buttonTintList=android.content.res.ColorStateList.valueOf(NativeChrome.ACCENT)
+                check.setOnCheckedChangeListener {_,checked->
+                    isSelected=checked
+                    if(!binding){if(checked)selected.addAll(item.selection)else selected.removeAll(item.selection.toSet());updateSelection()}
+                }
+                menu.setOnClickListener {showEntryActions(item.file)}
+                auditionAction.setOnClickListener {item.audition?.invoke()}
+                selectAction.setOnClickListener {if(!item.contentSelected)item.selectContent?.invoke()}
+                isFocusable=true
+                setOnClickListener {
+                    val open=item.open
+                    if(open!=null)open.invoke()
+                    else if(item.selection.isNotEmpty())check.isChecked=!check.isChecked
+                }
+                setOnLongClickListener {if(item.selection.isNotEmpty())check.isChecked=!check.isChecked;true}
+                layoutParams=AbsListView.LayoutParams(-1,cardHeight)
+            }
+            fun bind(value:Entry) {
+                item=value;binding=true
+                check.contentDescription=value.title
+                check.isChecked=value.selection.isNotEmpty() && value.selection.all {it in selected}
+                binding=false
+                isSelected=check.isChecked
+                title.text=value.title
+                detail.text=value.subtitle
+                detail.visibility=if(value.subtitle.isEmpty())View.GONE else View.VISIBLE
+                checkLayer.visibility=if(value.selection.isEmpty())View.GONE else View.VISIBLE
+                menu.visibility=if(value.virtual || value.selection.isEmpty())View.GONE else View.VISIBLE
+                menu.contentDescription=NativeLanguage.format(context,"%s の操作",value.title)
+                auditionAction.visibility=if(value.audition==null)View.GONE else View.VISIBLE
+                selectAction.visibility=if(value.selectContent==null)View.GONE else View.VISIBLE
+                actions.visibility=if(value.audition==null && value.selectContent==null)View.GONE else View.VISIBLE
+                auditionAction.background=NativeChrome.rounded(context,0xE6FFFFFF.toInt(),6)
+                if(value.selectContent!=null){
+                    selectAction.text=NativeLanguage.text(context,if(value.contentSelected)"選択中" else "選択")
+                    selectAction.setTextColor(if(value.contentSelected)Color.WHITE else NativeChrome.ACCENT)
+                    selectAction.background=NativeChrome.rounded(context,if(value.contentSelected)NativeChrome.ACCENT else 0xE6FFFFFF.toInt(),6)
+                }
+                isClickable=value.open!=null || value.selection.isNotEmpty()
+                isFocusable=isClickable
+                val preview=value.preview
+                if(preview!=null){
+                    icon.visibility=View.GONE;sample.visibility=View.GONE;image.visibility=View.VISIBLE
+                    NativeThumbnail.load(image,preview,dp(240),dp(150))
+                }else{
+                    NativeThumbnail.clear(image);image.visibility=View.GONE
+                    if(value.type==NativeChrome.FileKind.FONT){
+                        icon.visibility=View.GONE;sample.visibility=View.VISIBLE
+                        sample.typeface=previewTypeface(value.file)
+                    }else{
+                        sample.visibility=View.GONE;icon.visibility=View.VISIBLE;icon.bind(value.type)
+                    }
+                }
+            }
+        }
         listing.adapter=object:BaseAdapter() {
             override fun getCount()=entries.size
             override fun getItem(position:Int)=entries[position]
             override fun getItemId(position:Int)=position.toLong()
             override fun getView(position:Int,convertView:View?,parent:android.view.ViewGroup):View=(convertView as? ListingRow ?: ListingRow()).apply {bind(entries[position])}
+        }
+        grid.adapter=object:BaseAdapter() {
+            override fun getCount()=entries.size
+            override fun getItem(position:Int)=entries[position]
+            override fun getItemId(position:Int)=position.toLong()
+            override fun getView(position:Int,convertView:View?,parent:android.view.ViewGroup):View=(convertView as? CatalogCard ?: CatalogCard()).apply {bind(entries[position])}
+        }
+        fun refreshRows() {
+            (listing.adapter as BaseAdapter).notifyDataSetChanged()
+            (grid.adapter as BaseAdapter).notifyDataSetChanged()
         }
         var allEntries=emptyList<Entry>()
         fun list() {
@@ -335,7 +608,7 @@ class NativeSongsActivity : Activity() {
                 (query.isBlank() || entry.searchText.contains(query,true) || (!filesMode && entry.genre.orEmpty().contains(query,true)))})
             visibleSongs=entries.flatMap {it.selection}.distinct()
             empty.text=NativeLanguage.text(this,if(query.isBlank())"項目がありません" else "一致する項目がありません")
-            (listing.adapter as BaseAdapter).notifyDataSetChanged()
+            refreshRows()
             updateSelection()
         }
         if(!filesMode && kind=="Songs"){
@@ -346,6 +619,26 @@ class NativeSongsActivity : Activity() {
             }else rows("songs").filter {it.optString("genre")==genreFilter}.sortedBy {it.optString("title")}.map {song->
                 val file=File(song.getString("path"))
                 Entry(file,song.getString("title"),"",null,song.optLong("color",NativeChrome.MUTED.toLong()).toInt(),false,NativeChrome.FileKind.CHART,{openFile(file)})
+            }
+            list()
+        }else if(catalogMode){
+            allEntries=catalogResources().map {resource->
+                val audition:(()->Unit)?=if(kind=="HitSounds")({auditionSound(resource.file)})else null
+                val open:(()->Unit)?=when(kind){
+                    "Characters"->({NativeCharacterPreview.showCharacter(this@NativeSongsActivity,resource.file,resource.title)})
+                    "PuchiChara"->({NativeCharacterPreview.showPuchi(this@NativeSongsActivity,resource.file,resource.title)})
+                    "HitSounds"->audition
+                    else->null
+                }
+                val choiceId=resource.choiceId
+                val select:(()->Unit)?=choiceId?.let {id->{selectCatalogChoice(kind,id)}}
+                Entry(resource.file,resource.title,
+                    if(resource.embedded)NativeLanguage.text(this,"スキン内蔵") else catalogKindLabel(),
+                    null,null,resource.file.isDirectory,
+                    when(kind){"HitSounds"->NativeChrome.FileKind.AUDIO;"Fonts"->NativeChrome.FileKind.FONT;
+                        "Characters","PuchiChara"->NativeChrome.FileKind.IMAGE;else->NativeChrome.FileKind.FOLDER},
+                    open,if(resource.manageable)listOf(resource.file) else emptyList(),!resource.manageable,resource.title,
+                    catalogPreview(resource.file),resource.selected,select,audition)
             }
             list()
         }else {
@@ -376,12 +669,13 @@ class NativeSongsActivity : Activity() {
             override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){query=s.toString();list()}
             override fun afterTextChanged(s:android.text.Editable?){}
         })
+        val content:AbsListView=if(catalogMode)grid else listing
         page.addView(FrameLayout(this).apply {
-            addView(listing,FrameLayout.LayoutParams(-1,-1));addView(empty,FrameLayout.LayoutParams(-1,-1));listing.emptyView=empty
+            addView(content,FrameLayout.LayoutParams(-1,-1));addView(empty,FrameLayout.LayoutParams(-1,-1));content.emptyView=empty
         },LinearLayout.LayoutParams(-1,0,1f))
         page.addView(LinearLayout(this).apply {
             gravity=Gravity.CENTER_VERTICAL
-            addView(button(if(selected.isEmpty())"すべて選択" else "選択解除"){if(selected.isEmpty())selected.addAll(visibleSongs)else selected.clear();updateSelection();(listing.adapter as BaseAdapter).notifyDataSetChanged()}.also {selectionToggle=it})
+            addView(button(if(selected.isEmpty())"すべて選択" else "選択解除"){if(selected.isEmpty())selected.addAll(visibleSongs)else selected.clear();updateSelection();refreshRows()}.also {selectionToggle=it})
             addView(status,LinearLayout.LayoutParams(0,dp(44),1f))
             selectionActions.apply {
                 addView(button("移動"){transfer(true)});addView(button("コピー"){transfer(false)});addView(button("削除"){delete()})
@@ -393,11 +687,11 @@ class NativeSongsActivity : Activity() {
         if(!filesMode && failures>0)page.addView(button(NativeLanguage.format(this,"%d 件を読み込めませんでした",failures)) {
             message(rows("failures").joinToString("\n"){it.optString("path").substringAfterLast('/')})
         })
-        setContentView(LinearLayout(this).apply {
+        setContentView(NativeMenuDrum.install(this, LinearLayout(this).apply {
             addView(ScrollView(this@NativeSongsActivity).apply {isFillViewport=true;addView(rail)},LinearLayout.LayoutParams(dp(88),-1))
             addView(View(context).apply {setBackgroundColor(NativeChrome.RULE)},LinearLayout.LayoutParams(dp(1),-1))
             addView(page,LinearLayout.LayoutParams(0,-1,1f))
-        })
+        }))
     }
     private fun showSort() {
         val labels=arrayOf("名前","更新日時","サイズ","種類").map {NativeLanguage.text(this,it)}.toTypedArray()
@@ -421,10 +715,18 @@ class NativeSongsActivity : Activity() {
     }
     private fun showEntryActions(file:File) {
         val source=owner(file)
-        val options=(listOf("開く","名前変更","コピー","移動","削除","詳細")+if(kind=="Songs" && file.isDirectory)listOf("BOX設定")else emptyList()).toTypedArray()
+        val textFile=!file.isDirectory && file.extension.lowercase(java.util.Locale.ROOT) in setOf("tja","ini","txt","json","xml","def","csv","cfg","md","log")
+        val chart=if(kind=="Songs" && file.isDirectory)file.walkTopDown().maxDepth(3)
+            .firstOrNull {it.isFile && it.extension.equals("tja",true)}else null
+        val editLabel=if(chart!=null)"譜面を編集" else "編集"
+        val canOpen=filesMode || kind=="Songs"
+        val options=(listOfNotNull(if(canOpen)"開く" else null)+if(textFile || chart!=null)listOf(editLabel)else emptyList<String>()+
+            listOf("名前変更","コピー","移動","削除","詳細")+if(kind=="Songs" && file.isDirectory)listOf("BOX設定")else emptyList<String>()).toTypedArray()
         NativeDialogBuilder(this).setTitle(source.displayName(file)).setItems(options) {_,which->
             when(options[which]){
                 "開く"->if(file.isDirectory)navigate(file)else openFile(file)
+                "編集"->editText(file,source)
+                "譜面を編集"->chart?.let {editChart(it)}
                 "名前変更"->editName("名前変更",source.displayName(file)){name->work {source.rename(file,name)}}
                 "詳細"->showProperties(file)
                 "BOX設定"->editGenre(file)
@@ -432,17 +734,26 @@ class NativeSongsActivity : Activity() {
             }
         }.setNegativeButton("戻る",null).show()
     }
+    private fun editText(file:File,source:NativeSongStorage) {
+        if(file.extension.equals("tja",true)){editChart(file);return}
+        if(source.source==null)NativeTextEditor.show(this,file,source.displayName(file),source.writable()){render()}
+        else message("この保存先のテキストファイルは直接編集できません")
+    }
     private fun openFile(file:File) {
         if(file.extension.equals("tja",true)){editChart(file);return}
+        val source=owner(file)
+        if(source.source==null && file.extension.lowercase(java.util.Locale.ROOT) in setOf("ini","txt","json","xml","def","csv","cfg","md","log")){
+            editText(file,source);return
+        }
         try {
-            val source=owner(file)
             val checked=SongFiles.inside(source.root,file)
             val uri=androidx.core.content.FileProvider.getUriForFile(this,"$packageName.song-files",checked,source.displayName(file))
-            val mime=if(file.extension.equals("tja",true))"text/plain" else android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(java.util.Locale.ROOT)) ?: "application/octet-stream"
+            val mime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase(java.util.Locale.ROOT)) ?: "application/octet-stream"
             startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
         }catch(_:android.content.ActivityNotFoundException){message("このファイルを開けるアプリがありません")}
         catch(error:Exception){message(NativeLanguage.error(this,error))}
     }
+    @Suppress("DEPRECATION")
     private fun editChart(file:File) {
         val source=owner(file)
         var original=byteArrayOf();var initial=""
@@ -557,7 +868,7 @@ class NativeSongsActivity : Activity() {
         val folders=target.children(current).filter {it.isDirectory && !target.displayName(it).startsWith('.')}.sortedBy {target.displayName(it)}
         NativeDialogBuilder(this).setTitle(target.label+" / "+target.relative(current))
             .setItems((if(current!=target.root)listOf("..") else emptyList()).plus(folders.map {target.displayName(it)}).toTypedArray()){_,i->
-                if(current!=target.root && i==0)chooseDestination(target,current.parentFile,done)
+                if(current!=target.root && i==0)chooseDestination(target,current.parentFile!!,done)
                 else chooseDestination(target,folders[i-if(current!=target.root)1 else 0],done)
             }.setPositiveButton("ここに保存"){_,_->done(target,current)}.setNegativeButton("戻る",null).show()
     }
@@ -799,7 +1110,7 @@ class NativeSongsActivity : Activity() {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
                 Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                     Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION).putExtra("android.provider.extra.INITIAL_URI",
-                NativeDocumentTree.root(Uri.parse(target.source.uri))), 604)
+                NativeDocumentTree.root(target.source.uri.toUri())), 604)
             return
         }
         pendingImportUris.clear(); pendingImportTarget = null
@@ -855,7 +1166,7 @@ class NativeSongsActivity : Activity() {
     private fun requestWritePermission() {
         val source=storage.source ?: return
         startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
-            .putExtra("android.provider.extra.INITIAL_URI",NativeDocumentTree.root(android.net.Uri.parse(source.uri))),701)
+            .putExtra("android.provider.extra.INITIAL_URI",NativeDocumentTree.root(source.uri.toUri())),701)
     }
     @Deprecated("Platform folder picker")
     override fun onActivityResult(code: Int,result: Int,data: Intent?) {
@@ -879,6 +1190,10 @@ class NativeSongsActivity : Activity() {
             }else{clearPendingAssets();render();if(!granted)message("保存先への書き込みを許可できませんでした。")}
         }
     }
+    override fun onPause() {
+        releasePreviewPlayer()
+        super.onPause()
+    }
     override fun onResume() {
         super.onResume()
         if(!::storage.isInitialized || busy)return
@@ -896,14 +1211,16 @@ class NativeSongsActivity : Activity() {
     }
     // API 33+ dispatches through backCallback; older systems use this fallback.
     @android.annotation.SuppressLint("GestureBackNavigation")
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        NativeMenuDrum.key(this, event) || super.dispatchKeyEvent(event)
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Deprecated("Legacy back dispatch") override fun onBackPressed()=back()
     override fun onDestroy() {
         directoryRequest++;directoryTask?.cancel(true);directoryExecutor.shutdownNow()
         assetBatch?.close()
         discoveryCancel.set(true);discoveryDialog?.dismiss();discovery?.close()
         folderProgress?.dismiss()
-        adBanner?.destroyAd()
-        adBanner = null
+        releasePreviewPlayer()
         if(android.os.Build.VERSION.SDK_INT>=33) backCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
         super.onDestroy()
     }

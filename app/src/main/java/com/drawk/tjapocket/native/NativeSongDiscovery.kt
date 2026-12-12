@@ -9,6 +9,7 @@ import java.io.InputStream
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 import org.json.JSONObject
 
 /** Index provider metadata first; materialize only charts and selected dependencies. */
@@ -19,11 +20,14 @@ internal object NativeSongDiscovery {
     }
     class Scan(val directory:File,val root:File,val entries:List<Candidate>,val issues:List<String>,private val cancel:AtomicBoolean,private val budget:NativeDocumentTree.Budget) : AutoCloseable {
         fun prepare(context:Context,selected:List<Candidate>,target:NativeSongImporter.Target):NativeSongImporter.Batch {
-            require(selected.isNotEmpty() && selected.all {it.ready && it in entries})
-            selected.flatMap {it.assets}.distinctBy {it.path}.forEach {entry->
-                checkCancelled(cancel)
-                val file=SongFiles.inside(root,File(root,entry.path))
-                if(!file.isFile){check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs());open(context,entry).use {input->file.outputStream().use {copy(input,it,budget,cancel)}}}
+            val available = entries.toHashSet()
+            require(selected.isNotEmpty() && selected.all {it.ready && it in available})
+            Inputs(context).use { inputs ->
+                selected.asSequence().flatMap { it.assets.asSequence() }.distinctBy { it.path }.forEach { entry ->
+                    checkCancelled(cancel)
+                    val file = SongFiles.inside(root, File(root, entry.path))
+                    if (!file.isFile) materialize(inputs, entry, file, budget, cancel)
+                }
             }
             checkCancelled(cancel)
             return NativeSongImporter.prepareSongs(context,root,selected.map {it.chart},target)
@@ -31,13 +35,43 @@ internal object NativeSongDiscovery {
         override fun close(){cancel.set(true);directory.deleteRecursively()}
     }
     private fun checkCancelled(cancel:AtomicBoolean){if(cancel.get())throw CancellationException()}
-    private fun open(context:Context,entry:Entry):InputStream {
-        entry.uri?.let {return context.contentResolver.openInputStream(it) ?: error("ファイルを読み取れません")}
-        val archive=NativeSongImporter.openArchive(entry.archive!!)
+    /** Consume an entry before opening the next one. A run through one ZIP reuses its index. */
+    private class Inputs(private val context: Context) : AutoCloseable {
+        private var file: File? = null
+        private var archive: ZipFile? = null
+
+        fun open(entry: Entry): InputStream {
+            entry.uri?.let { return context.contentResolver.openInputStream(it) ?: error("ファイルを読み取れません") }
+            val requested = checkNotNull(entry.archive)
+            if (file != requested) {
+                close()
+                archive = NativeSongImporter.openArchive(requested)
+                file = requested
+            }
+            val zip = checkNotNull(archive)
+            val item = zip.getEntry(checkNotNull(entry.archiveEntry)) ?: error("ファイルを読み取れません")
+            return zip.getInputStream(item)
+        }
+
+        override fun close() {
+            file = null
+            val previous = archive
+            archive = null
+            previous?.close()
+        }
+    }
+
+    private fun materialize(inputs: Inputs, entry: Entry, file: File, budget: NativeDocumentTree.Budget,
+                            cancel: AtomicBoolean, max: Long = NativeDocumentTree.MAX_BYTES) {
+        val parent = checkNotNull(file.parentFile)
+        check(parent.isDirectory || parent.mkdirs())
+        check(!file.exists())
         try {
-            val stream=archive.getInputStream(archive.getEntry(entry.archiveEntry!!) ?: error("ファイルを読み取れません"))
-            return object:FilterInputStream(stream){override fun close(){try{super.close()}finally{archive.close()}}}
-        }catch(error:Throwable){archive.close();throw error}
+            inputs.open(entry).use { input -> file.outputStream().use { copy(input, it, budget, cancel, max) } }
+        } catch (failure: Throwable) {
+            file.delete()
+            throw failure
+        }
     }
     private fun copy(input:InputStream,output:java.io.OutputStream,budget:NativeDocumentTree.Budget,cancel:AtomicBoolean,max:Long=NativeDocumentTree.MAX_BYTES) {
         var total=0L
@@ -70,28 +104,43 @@ internal object NativeSongDiscovery {
         try {
             walk(Documents.getTreeDocumentId(tree),"",0)
             val archives=entries.values.filter {it.path.endsWith(".zip",true)}
-            archives.forEachIndexed {index,entry->
-                checkCancelled(cancel);progress(budget.entries)
-                try {
-                    val file=File(directory,"archive-$index.zip")
-                    open(context,entry).use {input->file.outputStream().use {copy(input,it,budget,cancel)}}
-                    NativeSongImporter.openArchive(file).use {zip->
-                        val items=NativeSongImporter.archiveEntries(zip,budget)
-                        if(items.any {!it.isDirectory && it.name.endsWith(".tja",true)})items.filter {!it.isDirectory}.forEach {item->
-                            val key="zip-$index/"+item.name.replace('\\','/')
-                            entries[key]=Entry(key,archive=file,archiveEntry=item.name)
+            Inputs(context).use { inputs ->
+                archives.forEachIndexed { index, entry ->
+                    checkCancelled(cancel)
+                    progress(budget.entries)
+                    try {
+                        val file = File(directory, "archive-$index.zip")
+                        materialize(inputs, entry, file, budget, cancel)
+                        NativeSongImporter.openArchive(file).use { zip ->
+                            val items = NativeSongImporter.archiveEntries(zip, budget)
+                            if (items.any { !it.isDirectory && it.name.endsWith(".tja", true) }) {
+                                items.asSequence().filterNot { it.isDirectory }.forEach { item ->
+                                    val key = "zip-$index/" + item.name.replace('\\', '/')
+                                    entries[key] = Entry(key, archive = file, archiveEntry = item.name)
+                                }
+                            }
                         }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        issues += entry.path.removePrefix("tree/") + ": " + NativeLanguage.text(context, "ZIPを読み込めませんでした")
                     }
-                }catch(error:CancellationException){throw error}
-                catch(error:Exception){issues+=entry.path.removePrefix("tree/")+": "+NativeLanguage.text(context,"ZIPを読み込めませんでした")}
+                }
             }
-            val chartEntries=entries.values.filter {it.path.endsWith(".tja",true)}
-            chartEntries.forEachIndexed {index,entry->
-                checkCancelled(cancel);progress(index+1)
-                val file=SongFiles.inside(root,File(root,entry.path));check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
-                try {open(context,entry).use {input->file.outputStream().use {copy(input,it,budget,cancel,SongFiles.MAX_CHART_BYTES)}}}
-                catch(error:CancellationException){throw error}
-                catch(error:Exception){file.delete();issues+=entry.path+": "+NativeLanguage.text(context,"譜面を読み込めません")}
+            val chartEntries = entries.values.filter { it.path.endsWith(".tja", true) }
+            Inputs(context).use { inputs ->
+                chartEntries.forEachIndexed { index, entry ->
+                    checkCancelled(cancel)
+                    progress(index + 1)
+                    val file = SongFiles.inside(root, File(root, entry.path))
+                    try {
+                        materialize(inputs, entry, file, budget, cancel, SongFiles.MAX_CHART_BYTES)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        issues += entry.path + ": " + NativeLanguage.text(context, "譜面を読み込めません")
+                    }
+                }
             }
             checkCancelled(cancel)
             val parsed=JSONObject(NativeBridge.nativeSongLibrary(root.path))

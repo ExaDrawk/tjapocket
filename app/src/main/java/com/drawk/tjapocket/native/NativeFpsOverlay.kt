@@ -7,12 +7,15 @@ import android.view.View
 import android.view.Window
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.annotation.SuppressLint
 
 /** Counts submitted application Window frames, independently of the refresh hint. */
 internal object NativeFpsOverlay {
     private val surfaceFrames = java.util.concurrent.atomic.AtomicLong()
     @Volatile private var active = false
     fun surfaceFrame() { if (active) surfaceFrames.incrementAndGet() }
+    // The placeholder is the language-neutral unit label shown before the first sampled value.
+    @SuppressLint("SetTextI18n")
     fun install(activity: Activity, topMarginDp: Int = 16) {
         val content = activity.findViewById<FrameLayout>(android.R.id.content) ?: return
         content.findViewWithTag<View>("tja-fps")?.let { existing ->

@@ -6,7 +6,6 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
-import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -14,37 +13,41 @@ import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
+import java.io.File
 import android.widget.TextView
+import org.json.JSONObject
+import androidx.core.net.toUri
+import androidx.core.content.edit
+import androidx.core.view.isVisible
 
 internal object NativeDisplayPreferences {
     private const val FILE = "game-settings"
-    private const val TOUCH_VISIBLE = "touch-drum-visible"
     private const val TOUCH_OPACITY = "touch-drum-opacity"
-
-    fun touchDrumVisible(context: android.content.Context): Boolean =
-        context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE)
-            .getBoolean(TOUCH_VISIBLE, true)
-
+    /** OpenTaiko's drum opacity (TjaPocketConfig.ini touch_drum_opacity=0.22), shown as transparency 78%. */
+    const val TOUCH_DRUM_DEFAULT_OPACITY = 0.22f
+    /** The drum's opacity, or null when the user has not set one (the skin's value applies then). */
     fun touchDrumOpacity(context: android.content.Context): Float? {
         val preferences = context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE)
         return if (preferences.contains(TOUCH_OPACITY)) {
-            preferences.getFloat(TOUCH_OPACITY, 0.22f).coerceIn(0f, 1f)
+            clampTouchDrumOpacity(preferences.getFloat(TOUCH_OPACITY, TOUCH_DRUM_DEFAULT_OPACITY))
         } else null
-    }
-
-    fun saveTouchDrumVisible(context: android.content.Context, visible: Boolean) {
-        context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean(TOUCH_VISIBLE, visible).apply()
     }
 
     fun saveTouchDrumOpacity(context: android.content.Context, opacity: Float) {
         context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE)
-            .edit().putFloat(TOUCH_OPACITY, opacity.coerceIn(0f, 1f)).apply()
+            .edit { putFloat(TOUCH_OPACITY, clampTouchDrumOpacity(opacity)) }
     }
+
+    /** Opacity 0 (transparency 100%) is allowed: the drum is then invisible but still takes its touches. */
+    fun clampTouchDrumOpacity(opacity: Float): Float = opacity.coerceIn(0f, 1f)
+
+    /** Transparency in whole percent, rounded (0.95 opacity must read as 5%, not 4.99999%). */
+    fun touchDrumTransparencyPercent(opacity: Float): Int = Math.round((1f - opacity) * 100f)
 }
 
 internal object PlayOptionPreferences {
@@ -57,7 +60,7 @@ internal object PlayOptionPreferences {
 
     fun saveTraining(context: android.content.Context, enabled: Boolean) {
         context.getSharedPreferences("game-settings", android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean("training-mode", enabled).apply()
+            .edit { putBoolean("training-mode", enabled) }
     }
 
     fun options(context: android.content.Context, defaultAuto: Boolean = false): String {
@@ -65,9 +68,14 @@ internal object PlayOptionPreferences {
         val values = NativeBridge.nativeResolvePlayOptions(preferences.getString(OPTIONS, null).orEmpty(),
             autoPlay(context, defaultAuto)).split(',').toMutableList()
         values[7] = if (training(context)) "1" else "0"
-        val root = NativeContent.root(context)
-        val banks = NativeContent.choices(root, "HitSounds")
-        values[10] = banks.indexOfFirst { it.id == NativeContent.selected(root, "HitSounds") }.coerceAtLeast(0).toString()
+        // 保存先が使えない間は既定の音色（0）で続ける。演奏そのものは止めない。
+        values[10] = NativeStorageGate.optional("0") {
+            val root = NativeContent.root(context)
+            val skin = File(NativeSkin.ensure(context))
+            val banks = NativeContent.choices(root, "HitSounds", skin)
+            val selectedBank = NativeContent.selected(root, "HitSounds", skin, banks)
+            banks.indexOfFirst { it.id == selectedBank }.coerceAtLeast(0).toString()
+        }
         return values.joinToString(",")
     }
 
@@ -78,8 +86,9 @@ internal object PlayOptionPreferences {
         require(values.size == 13)
         require(values[7] in 0..1)
         saveTraining(context, values[7] == 1)
-        context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE).edit()
-            .putString(OPTIONS, encoded).putBoolean(AUTO_PLAY, values[8] == 1).apply()
+        context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE).edit {
+            putString(OPTIONS, encoded); putBoolean(AUTO_PLAY, values[8] == 1)
+        }
     }
 
     fun autoPlay(context: android.content.Context, default: Boolean = false): Boolean =
@@ -88,7 +97,7 @@ internal object PlayOptionPreferences {
 
     fun saveAutoPlay(context: android.content.Context, enabled: Boolean) {
         context.getSharedPreferences(FILE, android.content.Context.MODE_PRIVATE)
-            .edit().putBoolean(AUTO_PLAY, enabled).apply()
+            .edit { putBoolean(AUTO_PLAY, enabled) }
     }
 }
 
@@ -102,16 +111,16 @@ internal object NativeSelectPreferences {
     const val FILTER_RECENT = 2
     const val FILTER_DAN = 3
     const val FILTER_TOWER = 4
-    val FILTER_LABELS = arrayOf("すべて", "最近遊んだ曲", "段位道場", "太鼓タワー")
-    private val FILTER_VALUES = intArrayOf(FILTER_ALL, FILTER_RECENT, FILTER_DAN, FILTER_TOWER)
+    val FILTER_LABELS = arrayOf("すべて", "最近遊んだ曲", "太鼓タワー")
+    private val FILTER_VALUES = intArrayOf(FILTER_ALL, FILTER_RECENT, FILTER_TOWER)
     val SORT_LABELS = arrayOf(
         "パス昇順", "パス降順", "曲名昇順", "曲名降順",
         "副題昇順", "副題降順", "難易度昇順", "難易度降順", "最近遊んだ順",
     )
 
     fun currentFilterValue(storedValue: Int): Int = when (storedValue) {
-        FILTER_LEGACY_FAVORITES -> FILTER_ALL
-        FILTER_RECENT, FILTER_DAN, FILTER_TOWER -> storedValue
+        FILTER_LEGACY_FAVORITES, FILTER_DAN -> FILTER_ALL
+        FILTER_RECENT, FILTER_TOWER -> storedValue
         else -> FILTER_ALL
     }
 
@@ -136,7 +145,6 @@ class NativeSettingsActivity : Activity() {
     private var trainingModeSwitch: Switch? = null
     private val actorRows = listOf("Characters" to "キャラクター", "PuchiChara" to "プチキャラ")
     private var host: NativeStageHost? = null
-    private var adBanner: NativeAdBannerView? = null
     private var pendingFolderKind: String? = null
     private var folderProgress: AlertDialog? = null
     private var systemBackCallback: android.window.OnBackInvokedCallback? = null
@@ -152,7 +160,11 @@ class NativeSettingsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        category = savedInstanceState?.getString("settingsCategory") ?: "演奏"
+        // 保存先が使えなくても設定は開く。保存先の項目だけが使えない状態になり、その旨を案内する。
+        NativeStorageGate.screen(this, NativeStorageGate.Policy.CONTINUE) { }
+        category = savedInstanceState?.getString("settingsCategory")
+            ?: intent.getStringExtra(EXTRA_INITIAL_CATEGORY)?.takeIf { it == "外観" }
+            ?: "演奏"
         pendingFolderKind = savedInstanceState?.getString("pendingFolderKind")
         NativeWindow.configureNoActivityTransitions(this)
         requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -164,7 +176,6 @@ class NativeSettingsActivity : Activity() {
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, systemBackCallback!!)
         }
         val root = FrameLayout(this).apply { setBackgroundColor(0xFFEDF3F5.toInt()) }
-        val banner = NativeAdBannerView(this).also {adBanner = it }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(24), dp(8), dp(24), dp(12))
@@ -181,13 +192,12 @@ class NativeSettingsActivity : Activity() {
                     typeface = Typeface.create("sans-serif-rounded", Typeface.BOLD)
                     setPadding(dp(14), 0, 0, 0)
                 }, LinearLayout.LayoutParams(-2, -2))
-                addView(banner, LinearLayout.LayoutParams(dp(320), dp(50)).apply { marginStart = dp(12) })
                 addView(View(this@NativeSettingsActivity), LinearLayout.LayoutParams(0, 1, 1f))
                 listOf("ファイル管理" to "files","曲管理" to "songs").forEach { (title,mode)->
                     addView(label(title,13f,accent).apply {
                         gravity=Gravity.CENTER;isFocusable=true;setPadding(dp(12),0,dp(12),0)
                         background=interactive(Color.WHITE,8)
-                        setOnClickListener {startActivity(Intent(this@NativeSettingsActivity,NativeSongsActivity::class.java).putExtra("view",mode))}
+                        setOnClickListener {NativeWindow.suppressActivityTransition(this@NativeSettingsActivity);startActivity(Intent(this@NativeSettingsActivity,NativeSongsActivity::class.java).putExtra("view",mode))}
                     },LinearLayout.LayoutParams(-2,dp(44)).apply {marginStart=dp(8)})
                 }
             }, matchWidth())
@@ -215,7 +225,13 @@ class NativeSettingsActivity : Activity() {
                 val skin = NativeSkin.available(this@NativeSettingsActivity).firstOrNull { it.id == activeSkinId }
                 addView(choiceRow("スキン", skin?.label ?: "標準スキン") { chooseSkin() })
                 divider(this)
+                addView(choiceRow("スキン設定ファイル", "SkinConfig.ini") { editSkinConfig() })
+                divider(this)
                 addView(choiceRow("フォント", fontLabel()) { chooseFont() })
+                divider(this)
+                addView(choiceRow("ノーツパック", packLabel(notes = true)) { choosePack(notes = true) })
+                divider(this)
+                addView(choiceRow("判定パック", packLabel(notes = false)) { choosePack(notes = false) })
                 divider(this)
                 addView(choiceRow("言語", NativeLanguage.currentLabel(this@NativeSettingsActivity)) {
                     showPicker("言語", NativeLanguage.names(this@NativeSettingsActivity), NativeLanguage.index(this@NativeSettingsActivity)) { selected ->
@@ -223,13 +239,9 @@ class NativeSettingsActivity : Activity() {
                         recreate()
                     }
                 })
-                val rootDirectory = NativeContent.ensure(this@NativeSettingsActivity)
-                val skinDirectory = java.io.File(NativeSkin.ensure(this@NativeSettingsActivity))
                 for ((kind, title) in actorRows) {
                     divider(this)
-                    val choices = NativeContent.choices(rootDirectory, kind, skinDirectory)
-                    val selected = NativeContent.selected(rootDirectory, kind, skinDirectory)
-                    addView(choiceRow(title, choices.firstOrNull { it.id == selected }?.label ?: "なし") { chooseActor(kind, title) })
+                    addView(choiceRow(title, actorLabel(kind)) { chooseActor(kind, title) })
                 }
             }
             val leftColumn = LinearLayout(this@NativeSettingsActivity).apply {
@@ -243,11 +255,10 @@ class NativeSettingsActivity : Activity() {
                     }
                 }, sectionWidth())
                 addView(section("参照フォルダ").apply {
-                    val foldersRoot = NativeContent.ensure(this@NativeSettingsActivity)
                     NativeFolderSources.kinds.filterKeys { it != "Songs" }.forEach { (kind, title) ->
-                        val count = NativeFolderSources.sources(foldersRoot, kind).size +
-                            if (NativeFolderSources.defaultEnabled(foldersRoot, kind)) 1 else 0
-                        addView(choiceRow(title, NativeLanguage.format(this@NativeSettingsActivity,"%d フォルダ",count), key = "folder:$kind") { showFolders(kind) })
+                        val count = folderCount(kind)
+                        val value = count?.let { NativeLanguage.format(this@NativeSettingsActivity, "%d フォルダ", it) } ?: "—"
+                        addView(choiceRow(title, value, key = "folder:$kind") { showFolders(kind) })
                     }
                 }, sectionWidth())
             }
@@ -263,7 +274,10 @@ class NativeSettingsActivity : Activity() {
                 orientation = LinearLayout.VERTICAL
                 addView(section("演奏オプション").apply {
                     val encoded = PlayOptionPreferences.options(this@NativeSettingsActivity)
-                    val rows = NativeBridge.nativePlayOptionRows(NativeSkin.ensure(this@NativeSettingsActivity), encoded)
+                    val rows = NativeStorageGate.optional(emptyArray<String>()) {
+                        NativeBridge.nativePlayOptionRows(NativeSkin.ensure(this@NativeSettingsActivity), encoded)
+                    }
+                    if (rows.isEmpty()) addView(label(NativeLanguage.text(this@NativeSettingsActivity, NativeStorageGate.SECTION_MESSAGE), 12f, muted))
                     val values = encoded.split(',')
                     for (i in rows.indices) {
                         val row = rows[i].split('\n')
@@ -273,6 +287,14 @@ class NativeSettingsActivity : Activity() {
                         if (i > 0) divider(this)
                         addView(choiceRow(title, NativePlayerPreferences.customSpeed(this@NativeSettingsActivity,index)?.toString() ?: choices.getOrElse(values[index].toInt()) { "標準" }) { choosePlayOption(title, index, choices) })
                     }
+                    divider(this)
+                    addView(sliderRow("オートの連打", "rolls-per-sec", NativePlayerPreferences.rollsPerSec(this@NativeSettingsActivity), NativePlayerPreferences.PER_SEC_MIN, NativePlayerPreferences.PER_SEC_MAX, "回/秒", NativePlayerPreferences::describeRollsPerSec))
+                    addView(sliderRow("オートの風船", "balloon-hits-per-sec", NativePlayerPreferences.balloonHitsPerSec(this@NativeSettingsActivity), NativePlayerPreferences.PER_SEC_MIN, NativePlayerPreferences.PER_SEC_MAX, "回/秒", NativePlayerPreferences::describeBalloonHitsPerSec))
+                    divider(this)
+                    // CConfigOptionBuilder.cs:267: the C# settings have the same toggle
+                    addView(toggleRow("曲のロックを解除", SongSelectBackend.ignoreUnlockables(this@NativeSettingsActivity)) {
+                        SongSelectBackend.saveIgnoreUnlockables(this@NativeSettingsActivity, it)
+                    })
                 }, matchWidth())
                 addView(section("音量").apply {
                     addView(sliderRow("曲音量", "music-volume", NativePlayerPreferences.music(this@NativeSettingsActivity), 0, 100, "%"))
@@ -298,6 +320,21 @@ class NativeSettingsActivity : Activity() {
                         }
                     })
                 }, sectionWidth())
+                addView(section("動画").apply {
+                    // OpenTaiko AVI / ClipDispType / BGAlpha (CConfigIni.cs:842-845).
+                    addView(toggleRow("動画を表示", NativePlayerPreferences.movieDisplay(this@NativeSettingsActivity)) {
+                        NativePlayerPreferences.save(this@NativeSettingsActivity, "movie-display", if (it) 1 else 0)
+                    })
+                    divider(this)
+                    val clips = listOf("表示しない", "背景のみ", "小窓のみ", "背景と小窓")
+                    addView(choiceRow("動画の表示位置", clips[NativePlayerPreferences.movieClip(this@NativeSettingsActivity)]) {
+                        showPicker("動画の表示位置", clips, NativePlayerPreferences.movieClip(this@NativeSettingsActivity)) { selected ->
+                            NativePlayerPreferences.save(this@NativeSettingsActivity, "movie-clip", selected)
+                            choiceValues["動画の表示位置"]?.text = clips[selected]
+                        }
+                    })
+                    addView(sliderRow("背景の不透明度", "movie-alpha", NativePlayerPreferences.movieAlpha(this@NativeSettingsActivity), 0, 255, ""))
+                }, sectionWidth())
                 addView(section("特訓モード").apply {
                     val prefs=getSharedPreferences("game-settings",MODE_PRIVATE)
                     addView(toggleRow("特訓モード",PlayOptionPreferences.training(this@NativeSettingsActivity)) {
@@ -306,8 +343,6 @@ class NativeSettingsActivity : Activity() {
                             NativeLanguage.text(this@NativeSettingsActivity,if(it) "特訓モード" else "なし")
                     }.also { trainingModeSwitch = it.getChildAt(1) as Switch })
                     addView(sliderRow("小節スキップ数","training-skip-measures",prefs.getInt("training-skip-measures",0),0,9999,""))
-                    addView(sliderRow("5連打の受付時間","training-mash-interval",prefs.getInt("training-mash-interval",750),1,10000,"ms"))
-                    addView(label("停止中に縁を5回叩くと目印へ移動",11f,muted))
                 },sectionWidth())
                 addView(section("コントローラー").apply {
                     for ((pad, name) in listOf("左面", "右面", "左縁", "右縁").withIndex()) {
@@ -324,25 +359,25 @@ class NativeSettingsActivity : Activity() {
                         NativePlayerPreferences.save(this@NativeSettingsActivity,"drum-motion",if(it) 1 else 0)
                     })
                     addView(toggleRow("フレームレート表示", getSharedPreferences("game-settings",MODE_PRIVATE).getBoolean("show-fps",false)) {
-                        getSharedPreferences("game-settings",MODE_PRIVATE).edit().putBoolean("show-fps",it).apply()
+                        getSharedPreferences("game-settings",MODE_PRIVATE).edit { putBoolean("show-fps",it) }
                     })
 
-                    addView(toggleRow("太鼓のイラスト", NativeDisplayPreferences.touchDrumVisible(this@NativeSettingsActivity)) {
-                        NativeDisplayPreferences.saveTouchDrumVisible(this@NativeSettingsActivity, it)
-                    })
-                    val opacity = NativeDisplayPreferences.touchDrumOpacity(this@NativeSettingsActivity) ?: 0.22f
-                    val value = label("太鼓の濃さ  ${(opacity * 100).toInt()}%", 11f, muted)
+                    // Transparency of the lower drum: 100% is fully transparent (the drum still takes its touches).
+                    val opacity = NativeDisplayPreferences.touchDrumOpacity(this@NativeSettingsActivity) ?: NativeDisplayPreferences.TOUCH_DRUM_DEFAULT_OPACITY
+                    val value = label("太鼓の透明度  ${NativeDisplayPreferences.touchDrumTransparencyPercent(opacity)}%", 11f, muted)
                     addView(value, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), 0, dp(16), 0) })
                     addView(SeekBar(this@NativeSettingsActivity).apply {
                         max = 100
-                        progress = (opacity * 100).toInt()
+                        progress = NativeDisplayPreferences.touchDrumTransparencyPercent(opacity)
                         progressTintList = android.content.res.ColorStateList.valueOf(accent)
                         thumbTintList = android.content.res.ColorStateList.valueOf(accent)
-                        contentDescription = "太鼓の表示の濃さ"
+                        contentDescription = "太鼓の透明度"
                         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                            // Runtime-translated label plus a plain percent value.
+                            @android.annotation.SuppressLint("SetTextI18n")
                             override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                                value.text = NativeLanguage.text(this@NativeSettingsActivity,"太鼓の濃さ")+"  $progress%"
-                                if (fromUser) NativeDisplayPreferences.saveTouchDrumOpacity(this@NativeSettingsActivity, progress / 100f)
+                                value.text = NativeLanguage.text(this@NativeSettingsActivity,"太鼓の透明度")+"  $progress%"
+                                if (fromUser) NativeDisplayPreferences.saveTouchDrumOpacity(this@NativeSettingsActivity, 1f - progress / 100f)
                             }
                             override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
                             override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
@@ -366,7 +401,7 @@ class NativeSettingsActivity : Activity() {
                 val privacySection = section("プライバシー").apply {
                     addView(choiceRow("プライバシーポリシー", "開く") {
                         try {
-                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://megadrawk.com/apps/tjapocket/privacy")))
+                            startActivity(Intent(Intent.ACTION_VIEW, "https://megadrawk.com/apps/tjapocket/privacy".toUri()))
                         } catch (_: ActivityNotFoundException) {
                             android.widget.Toast.makeText(this@NativeSettingsActivity, NativeLanguage.text(this@NativeSettingsActivity,"ページを開けません"), android.widget.Toast.LENGTH_SHORT).show()
                         }
@@ -375,6 +410,7 @@ class NativeSettingsActivity : Activity() {
                 addView(privacySection, sectionWidth())
                 addView(section("アプリ情報").apply {
                     addView(choiceRow("オープンソースライセンス", "開く") {
+                        NativeWindow.suppressActivityTransition(this@NativeSettingsActivity)
                         startActivity(Intent(this@NativeSettingsActivity, NativeLicensesActivity::class.java))
                     })
                 }, sectionWidth())
@@ -407,18 +443,14 @@ class NativeSettingsActivity : Activity() {
             addView(layout,FrameLayout.LayoutParams(-1,-1))
         }
         root.addView(settingsPage,FrameLayout.LayoutParams(-1,-1))
-        if(com.drawk.tjapocket.BuildConfig.DEBUG) banner.addOnLayoutChangeListener { _,l,t,r,b,_,_,_,_ ->
-            android.util.Log.i("TjaSettingsLayout","ad=${r-l}x${b-t} bounds=$l,$t,$r,$b root=${root.width}x${root.height} dp=320x50 header=true")
-        }
+        // The settings list is touchable on its own; the full-screen drum ring
+        // only covered the rows. The size/height preview below the sliders is
+        // the one place the drum belongs here.
         setContentView(root)
         filterSections()
         NativeFpsOverlay.install(this, 70)
         root.setBackgroundColor(Color.BLACK)
         updateAspectButtons()
-        NativeAds.initialize(this) {
-            if (!isFinishing && !isDestroyed) banner.refresh()
-        }
-
     }
 
     private fun section(title: String) = LinearLayout(this).apply {
@@ -435,7 +467,7 @@ class NativeSettingsActivity : Activity() {
             button.background=interactive(if(button.isSelected) accent else Color.WHITE,10)
         }
         val groups = mapOf(
-            "演奏" to listOf("演奏オプション"),
+            "演奏" to listOf("演奏オプション", "動画"),
             "音とタイミング" to listOf("位置とタイミング","音量","判定とスクロール"),
             "操作" to listOf("コントローラー","操作用太鼓と表示","特訓モード"),
             "外観" to listOf("外観とサウンド","プレイヤー情報"),
@@ -443,15 +475,18 @@ class NativeSettingsActivity : Activity() {
             "その他" to listOf("プライバシー","アプリ情報"))
         sections.forEach { (name, view) -> view.visibility=if (name in groups.getValue(category)) View.VISIBLE else View.GONE }
         sections.values.mapNotNull { it.parent as? LinearLayout }.distinct().forEach { column ->
-            column.visibility=if ((0 until column.childCount).any { column.getChildAt(it).visibility==View.VISIBLE }) View.VISIBLE else View.GONE
+            column.visibility=if ((0 until column.childCount).any { column.getChildAt(it).isVisible }) View.VISIBLE else View.GONE
         }
     }
 
+    // Captions pair the runtime-translated title with locale-independent numeric values
+    // (the numeric input fields are parsed back as plain digits).
+    @android.annotation.SuppressLint("SetTextI18n")
     private fun sliderRow(title: String, key: String, initial: Int, min: Int, max: Int, unit: String,
-                          changed: () -> Unit = {}): View = LinearLayout(this).apply {
+                          describe: ((Int) -> String)? = null, changed: () -> Unit = {}): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(12), dp(8), dp(12), dp(8))
-        val caption = label("$title  $initial$unit", 12f, ink)
+        val caption = label("$title  ${describe?.invoke(initial) ?: "$initial$unit"}", 12f, ink)
         addView(caption)
         val slider = SeekBar(this@NativeSettingsActivity).apply {
             this.max = max - min; progress = initial - min; contentDescription = NativeLanguage.text(this@NativeSettingsActivity,title)
@@ -460,7 +495,7 @@ class NativeSettingsActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                     val value = progress + min
-                    caption.text = NativeLanguage.text(this@NativeSettingsActivity,title)+"  ${if (value > 0 && min < 0) "+" else ""}$value$unit"
+                    caption.text = NativeLanguage.text(this@NativeSettingsActivity,title)+"  "+(describe?.invoke(value) ?: "${if (value > 0 && min < 0) "+" else ""}$value$unit")
                     if (fromUser) {
                         NativePlayerPreferences.save(this@NativeSettingsActivity, key, value)
                         if (configAudioHandle != 0L && (key == "music-volume" || key == "effects-volume")) {
@@ -523,6 +558,8 @@ class NativeSettingsActivity : Activity() {
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val value = input.text.toString().trim()
+                // The title may be empty (the skin draws its no-title branch);
+                // the player name is still required.
                 if (value.any(Char::isISOControl) || (index == 2 && value.isBlank())) {
                     input.error = NativeLanguage.text(this,"文字を入力してください")
                     return@setOnClickListener
@@ -536,6 +573,8 @@ class NativeSettingsActivity : Activity() {
         dialog.show()
     }
 
+    // The custom-speed field is parsed back as a plain decimal number.
+    @android.annotation.SuppressLint("SetTextI18n")
     private fun choosePlayOption(title: String, index: Int, choices: List<String>) {
         if (index == 0 || index == 9) {
             val current=NativePlayerPreferences.customSpeed(this,index)?.toString() ?: choices.getOrElse(PlayOptionPreferences.options(this).split(',')[index].toInt()) {"1.0"}
@@ -558,8 +597,8 @@ class NativeSettingsActivity : Activity() {
             values[index] = selected.toString()
             PlayOptionPreferences.saveOptions(this, values.joinToString(","))
             if (index == 7) trainingModeSwitch?.isChecked = selected == 1
-            if (index == 10) {
-                val root = NativeContent.ensure(this)
+            if (index == 10) NativeStorageGate.action(this) {
+                val root = NativeStorageGate.require(this)
                 NativeContent.choices(root, "HitSounds").getOrNull(selected)?.let { NativeContent.select(root, "HitSounds", it.id) }
             }
             choiceValues[title]?.text = NativeLanguage.text(this,choices[selected])
@@ -572,6 +611,8 @@ class NativeSettingsActivity : Activity() {
     private fun judgeWindowLabel() = if (NativePlayerPreferences.customJudge(this))
         NativePlayerPreferences.judgeWindows(this).joinToString(" / ", postfix=" ms") else "標準"
 
+    // The millisecond fields are parsed back as plain integers.
+    @android.annotation.SuppressLint("SetTextI18n")
     private fun chooseJudgeWindows() {
         val box=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(8),dp(20),dp(8)) }
         val initial=NativePlayerPreferences.judgeWindows(this)
@@ -599,7 +640,8 @@ class NativeSettingsActivity : Activity() {
     }
 
     // Leave BACK to Dialog rather than registering it as a drum binding.
-    @android.annotation.SuppressLint("GestureBackNavigation")
+    // Runtime-translated instruction plus the plain "n / 4" binding count.
+    @android.annotation.SuppressLint("GestureBackNavigation", "SetTextI18n")
     private fun chooseController(pad: Int, title: String) {
         val codes = NativePlayerPreferences.bindings(this, pad).toMutableList()
         val message = label(NativeLanguage.text(this,"登録するキー・ボタンを押してください")+"\n${bindingLabel(pad)}\n${codes.size} / 4", 14f, ink).apply { setPadding(dp(24), dp(12), dp(24), dp(12)) }
@@ -685,26 +727,38 @@ class NativeSettingsActivity : Activity() {
 
     private fun refreshChoiceValues() {
         choiceValues["スキン"]?.text = NativeSkin.available(this).firstOrNull { it.id == activeSkinId }?.label
+        choiceValues["ノーツパック"]?.text = packLabel(notes = true)
+        choiceValues["判定パック"]?.text = packLabel(notes = false)
         choiceValues["フォント"]?.text = NativeLanguage.text(this,fontLabel())
-        val root = NativeContent.ensure(this)
-        val skin = java.io.File(NativeSkin.ensure(this))
-        for ((kind, title) in actorRows) {
-            val selected = NativeContent.selected(root, kind, skin)
-            choiceValues[title]?.text = NativeContent.choices(root, kind, skin).firstOrNull { it.id == selected }?.label ?: "なし"
-        }
+        for ((kind, title) in actorRows) choiceValues[title]?.text = actorLabel(kind)
     }
 
-    private fun fontLabel(): String {
-        val root = NativeContent.ensure(this)
+    /** 保存先の項目の現在値。保存先が使えないときは "—" を表示する（操作すると案内が出る）。 */
+    private fun actorLabel(kind: String): String = NativeStorageGate.optional("—") {
+        val root = NativeStorageGate.require(this)
+        val skin = java.io.File(NativeSkin.ensure(this))
+        val choices = NativeContent.choices(root, kind, skin)
+        val selected = NativeContent.selected(root, kind, skin, choices)
+        choices.firstOrNull { it.id == selected }?.label ?: "なし"
+    }
+
+    /** 参照フォルダの件数。保存先が使えないときは null。 */
+    private fun folderCount(kind: String): Int? = NativeStorageGate.optional<Int?>(null) {
+        val root = NativeStorageGate.require(this)
+        NativeFolderSources.sources(root, kind).size + if (NativeFolderSources.defaultEnabled(root, kind)) 1 else 0
+    }
+
+    private fun fontLabel(): String = NativeStorageGate.optional("—") {
+        val root = NativeStorageGate.require(this)
         val choices = NativeContent.fontChoices(root)
-        return choices.firstOrNull { it.id == NativeContent.selectedFont(root) }?.label
+        choices.firstOrNull { it.id == NativeContent.selectedFont(root) }?.label
             ?: choices.firstOrNull { it.id == "System/_defaults/Fonts/NotoSansJP-Medium.ttf" }?.label ?: "未選択"
     }
 
-    private fun chooseFont() {
-        val root = NativeContent.ensure(this)
+    private fun chooseFont() = NativeStorageGate.action(this) {
+        val root = NativeStorageGate.require(this)
         val choices = NativeContent.fontChoices(root)
-        if (choices.isEmpty()) return
+        if (choices.isEmpty()) return@action
         if (com.drawk.tjapocket.BuildConfig.DEBUG) android.util.Log.i("TjaFont",
             "choices=${choices.size} device=${choices.count { it.id.startsWith("@system") }} missing=${choices.count { !it.directory.isFile || !it.directory.canRead() }}")
         val selected = NativeContent.selectedFont(root).ifEmpty { "System/_defaults/Fonts/NotoSansJP-Medium.ttf" }
@@ -714,24 +768,240 @@ class NativeSettingsActivity : Activity() {
         }
     }
 
-    private fun chooseActor(kind: String, title: String) {
-        val root = NativeContent.ensure(this)
+    private fun chooseActor(kind: String, title: String) = NativeStorageGate.action(this) {
+        val root = NativeStorageGate.require(this)
         val skin = java.io.File(NativeSkin.ensure(this))
         val choices = NativeContent.choices(root, kind, skin)
         if (choices.isEmpty()) {
             NativeDialogBuilder(this, android.R.style.Theme_Material_Light_Dialog_Alert).setTitle(title)
                 .setMessage("選択できるデータがありません").setPositiveButton(NativeLanguage.text(this,"閉じる"), null).show()
-            return
+            return@action
         }
-        showPicker(title, choices.map { it.label }, choices.indexOfFirst { it.id == NativeContent.selected(root, kind, skin) }) { index ->
-            NativeContent.select(root, kind, choices[index].id, skin)
+        val selected = NativeContent.selected(root, kind, skin, choices)
+        val selectedIndex = choices.indexOfFirst { it.id == selected }
+        if (kind == "Characters") {
+            showCharacterPicker(title, choices, selectedIndex) { index ->
+                NativeContent.select(root, kind, choices[index].id, skin)
+            }
+        } else {
+            showPicker(title, choices.map { it.label }, selectedIndex) { index ->
+                NativeContent.select(root, kind, choices[index].id, skin)
+            }
+        }
+    }
+
+    /** Character picker: each row shows the pack's Render.png thumbnail beside its name. */
+    private fun showCharacterPicker(title: String, choices: List<ContentChoice>, selected: Int, save: (Int) -> Unit) {
+        val loader = NativeCharacterThumbnail()
+        val thumbPx = dp(56)
+        val decodePx = thumbPx * 2
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val rowViews = ArrayList<View>(choices.size)
+        val thumbViews = ArrayList<Pair<ImageView, File>?>(choices.size)
+        choices.forEachIndexed { index, choice ->
+            val isSelected = index == selected
+            val imageFile = NativeCharacterThumbnail.renderImage(choice.directory)
+            val image = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            val thumb = FrameLayout(this).apply {
+                background = rounded(if (imageFile != null) NativeChrome.BACKGROUND else NativeChrome.RULE, 10)
+                clipToOutline = true
+                addView(image, FrameLayout.LayoutParams(-1, -1).apply {
+                    setMargins(dp(4), dp(4), dp(4), dp(4))
+                })
+            }
+            val row = LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(72)
+                setPadding(dp(16), dp(8), dp(8), dp(8))
+                background = characterRowBackground(isSelected)
+                this.isSelected = isSelected
+                isFocusable = true
+                val name = NativeLanguage.text(this@NativeSettingsActivity, choice.label)
+                contentDescription = if (isSelected) name + "、" + NativeLanguage.text(this@NativeSettingsActivity, "選択中") else name
+                addView(thumb, LinearLayout.LayoutParams(thumbPx, thumbPx))
+                addView(label(choice.label, 16f, if (isSelected) accent else ink).apply {
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(16) })
+                val checkSlot: View = if (isSelected) CharacterCheckView(this@NativeSettingsActivity)
+                    else View(this@NativeSettingsActivity)
+                checkSlot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                addView(checkSlot, LinearLayout.LayoutParams(dp(24), dp(24)))
+                setOnClickListener {
+                    runCatching { save(index) }.onFailure {
+                        android.widget.Toast.makeText(this@NativeSettingsActivity,
+                            NativeLanguage.text(this@NativeSettingsActivity, "設定を保存できませんでした。空き容量を確認してください"),
+                            android.widget.Toast.LENGTH_LONG).show()
+                    }.onSuccess {
+                        refreshChoiceValues()
+                        pickerDialog?.dismiss()
+                    }
+                }
+            }
+            rowViews += row
+            thumbViews += imageFile?.let { image to it }
+            rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+                marginStart = dp(4); marginEnd = dp(4)
+            })
+        }
+        val screen = resources.displayMetrics
+        val listHeight = minOf(dp(72) * choices.size,
+            (screen.heightPixels * 0.88f).toInt() - dp(120)).coerceAtLeast(dp(144))
+        val scroll = ScrollView(this).apply {
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(dp(16))
+            clipToPadding = false
+            setPadding(0, dp(8), 0, dp(8))
+            addView(rows)
+        }
+        fun loadVisible() {
+            val viewportTop = scroll.scrollY
+            val viewportBottom = viewportTop + scroll.height
+            val margin = dp(72)
+            rowViews.forEachIndexed { index, row ->
+                if (row.bottom <= viewportTop - margin || row.top >= viewportBottom + margin) return@forEachIndexed
+                val (image, file) = thumbViews[index] ?: return@forEachIndexed
+                loader.load(image, file, decodePx, decodePx)
+            }
+        }
+        scroll.setOnScrollChangeListener { _, _, _, _, _ -> loadVisible() }
+        val dialog = NativeDialogBuilder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
+            .setCustomTitle(label(title, 18f, ink).apply { setPadding(dp(24), dp(20), dp(24), dp(12)) })
+            .setView(scroll)
+            .setNegativeButton(NativeLanguage.text(this, "閉じる"), null).create()
+        pickerDialog = dialog
+        dialog.setOnShowListener {
+            dialog.window?.setBackgroundDrawable(rounded(Color.WHITE, 20))
+            dialog.window?.setLayout(
+                minOf(screen.widthPixels - dp(24), dp(520)).coerceAtLeast(dp(320)),
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT)
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).apply {
+                setTextColor(accent)
+                typeface = bodyFont
+            }
+            scroll.layoutParams = FrameLayout.LayoutParams(-1, listHeight)
+            if (selected in rowViews.indices) {
+                val row = rowViews[selected]
+                scroll.post {
+                    val target = (row.top - scroll.height / 2 + row.height / 2).coerceAtLeast(0)
+                    scroll.scrollTo(0, target)
+                    row.requestFocus()
+                    loadVisible()
+                }
+            } else {
+                scroll.post { loadVisible() }
+            }
+        }
+        dialog.setOnDismissListener {
+            loader.close()
+            if (pickerDialog === dialog) pickerDialog = null
+        }
+        dialog.show()
+    }
+
+    private var pickerDialog: AlertDialog? = null
+
+    private fun characterRowBackground(selected: Boolean): android.graphics.drawable.Drawable {
+        fun filled(color: Int, stroke: Boolean) = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(color)
+            if (stroke) setStroke(dp(2), accent)
+        }
+        val states = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused, android.R.attr.state_selected),
+                filled(NativeChrome.PRESSED, true))
+            addState(intArrayOf(android.R.attr.state_focused), filled(Color.TRANSPARENT, true))
+            addState(intArrayOf(android.R.attr.state_selected), filled(NativeChrome.PRESSED, false))
+            addState(intArrayOf(android.R.attr.state_pressed), filled(NativeChrome.PRESSED, false))
+            addState(intArrayOf(), filled(if (selected) NativeChrome.PRESSED else Color.TRANSPARENT, false))
+        }
+        return android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x24147D83), states, rounded(Color.WHITE, 12))
+    }
+
+    /** Accent disc with a white tick, marking the currently selected character. */
+    private class CharacterCheckView(context: android.content.Context) : View(context) {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        private val tick = android.graphics.Path()
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            val radius = minOf(width, height) / 2f
+            paint.style = android.graphics.Paint.Style.FILL
+            paint.color = NativeChrome.ACCENT
+            canvas.drawCircle(width / 2f, height / 2f, radius, paint)
+            paint.style = android.graphics.Paint.Style.STROKE
+            paint.color = Color.WHITE
+            paint.strokeWidth = radius * 0.28f
+            paint.strokeCap = android.graphics.Paint.Cap.ROUND
+            paint.strokeJoin = android.graphics.Paint.Join.ROUND
+            tick.reset()
+            tick.moveTo(width * 0.30f, height * 0.53f)
+            tick.lineTo(width * 0.44f, height * 0.68f)
+            tick.lineTo(width * 0.72f, height * 0.36f)
+            canvas.drawPath(tick, paint)
         }
     }
 
     private fun chooseSkin() {
         val skins = NativeSkin.refreshAvailable(this)
         showPicker("スキン", skins.map { it.label }, skins.indexOfFirst { it.id == activeSkinId }) { index ->
-            check(NativeSkin.select(this, skins[index].id))
+            NativeStorageGate.action(this) { check(NativeSkin.select(this, skins[index].id)) }
+        }
+    }
+
+    private data class PackChoice(val number: Int, val label: String)
+
+    private fun packChoices(notes: Boolean): List<PackChoice> {
+        val folder = if (notes) "Notes Skin (Taiko)" else "Judges Skin"
+        val root = java.io.File(NativeSkin.ensure(this), "Graphics/5_Game/$folder")
+        return root.listFiles().orEmpty()
+            .filter { it.isDirectory && it.name.toIntOrNull() != null }
+            .sortedBy { it.name.toInt() }
+            .map { directory ->
+                val fallback = if (notes) "ノーツパック ${directory.name}" else "判定パック ${directory.name}"
+                PackChoice(directory.name.toInt(), packName(directory, fallback))
+            }
+    }
+
+    private fun packName(directory: java.io.File, fallback: String): String = runCatching {
+        val definition = JSONObject(java.io.File(directory, "Definition.json").readText())
+        definition.optJSONObject("Name")?.optJSONObject("strings")
+            ?.optString("default")?.takeIf { it.isNotBlank() } ?: fallback
+    }.getOrDefault(fallback)
+
+    private fun packLabel(notes: Boolean): String {
+        val selected = if (notes) NativePlayerPreferences.notesPack(this) else NativePlayerPreferences.judgesPack(this)
+        return NativeStorageGate.optional("—") { packChoices(notes).firstOrNull { it.number == selected }?.label ?: "標準" }
+    }
+
+    private fun choosePack(notes: Boolean) = NativeStorageGate.action(this) {
+        val choices = packChoices(notes)
+        if (choices.isEmpty()) {
+            NativeDialogBuilder(this).setTitle(if (notes) "ノーツパック" else "判定パック")
+                .setMessage("このスキンには選択できるパックがありません")
+                .setPositiveButton(NativeLanguage.text(this, "閉じる"), null).show()
+            return@action
+        }
+        val selected = if (notes) NativePlayerPreferences.notesPack(this) else NativePlayerPreferences.judgesPack(this)
+        showPicker(if (notes) "ノーツパック" else "判定パック", choices.map { it.label },
+            choices.indexOfFirst { it.number == selected }) { index ->
+            NativePlayerPreferences.save(this, if (notes) "notes-pack" else "judges-pack", choices[index].number)
+        }
+    }
+
+    private fun editSkinConfig() = NativeStorageGate.action(this) {
+        val directory = java.io.File(NativeSkin.ensure(this))
+        val file = java.io.File(directory, "SkinConfig.ini")
+        if (!file.isFile) {
+            android.widget.Toast.makeText(this, "SkinConfig.ini が見つかりません", android.widget.Toast.LENGTH_LONG).show()
+            return@action
+        }
+        NativeTextEditor.show(this, file, "SkinConfig.ini") {
+            NativeSkin.refreshAvailable(this)
+            refreshChoiceValues()
         }
     }
 
@@ -806,17 +1076,20 @@ class NativeSettingsActivity : Activity() {
     }
 
     private fun sectionWidth() = matchWidth().apply { topMargin = dp(12) }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean =
+        NativeMenuDrum.key(this, event) || super.dispatchKeyEvent(event)
+
     private fun close() = NativeWindow.finishWithoutTransition(this)
     // API 33+ uses OnBackInvokedCallback; this is the pre-33 fallback.
     @android.annotation.SuppressLint("GestureBackNavigation")
-    @Suppress("DEPRECATION") override fun onBackPressed() = close()
+    @Deprecated("Legacy back fallback; the API 33+ callback is registered separately")
+    override fun onBackPressed() = close()
     override fun onPause() {
         if (configAudioHandle != 0L) {
             NativeMenuAudioPlayer.shared(this).pause()
             NativeBridge.nativeMenuAudioEvent(configAudioHandle, 10)
             configAudioHandle = 0L
         }
-        adBanner?.pauseAd()
         super.onPause()
     }
     override fun onResume() {
@@ -826,7 +1099,6 @@ class NativeSettingsActivity : Activity() {
             NativeBridge.nativeMenuAudioEvent(configAudioHandle, 9)
             NativeMenuAudioPlayer.shared(this).resume(configAudioHandle)
         }
-        adBanner?.resumeAd()
     }
     override fun onDestroy() {
         folderProgress?.dismiss()
@@ -835,12 +1107,11 @@ class NativeSettingsActivity : Activity() {
             systemBackCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
             systemBackCallback = null
         }
-        adBanner?.destroyAd()
-        adBanner = null
         super.onDestroy()
     }
     private fun dp(value: Int): Int = NativeChrome.dp(this, value)
     companion object {
+        const val EXTRA_INITIAL_CATEGORY = "initialSettingsCategory"
         const val EXTRA_ACTION = "settingsAction"
         const val ACTION_IMPORT = "importSongs"
     }

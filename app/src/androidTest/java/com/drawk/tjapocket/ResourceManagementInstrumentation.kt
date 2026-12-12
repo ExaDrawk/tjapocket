@@ -73,20 +73,22 @@ class ResourceManagementInstrumentation:Instrumentation(){
             val songs=NativeSongStorage(targetContext);val fonts=NativeSongStorage(targetContext,kind="Fonts")
             check(runCatching {fonts.createFolder(fonts.root,"_tjapocket_source_spoofed__font")}.isFailure)
             check(runCatching {NativeSongStorage.transferFiles(listOf(songs to listOf(local.first())),fonts,fonts.root,false)}.isFailure)
-            check(runCatching {NativeSongStorage(targetContext,kind="System").delete(setOf(File(root,"System/pocket-simple")))}.isFailure)
+            val bundledId=NativeSkin.available(targetContext).first { it.bundled }.id
+            check(runCatching {NativeSongStorage(targetContext,kind="System").delete(setOf(File(root,"System/$bundledId")))}.isFailure)
             checks+="cross-kind moves and bundled-skin deletion are rejected before mutation"
             val songSource=NativeFolderSources.sources(root,"Songs").first {it.name=="TjaSafQA"}
             val tree=Uri.parse(songSource.uri);val original=NativeDocumentTree.root(tree)
             sourceFolder=Docs.createDocument(resolver,original,Docs.Document.MIME_TYPE_DIR,tag)!!
-            val fontBytes=targetContext.assets.open(NativeChrome.UI_FONT_ASSET).use {it.readBytes()}
-            val fontUri=create(sourceFolder!!,"$tag.ttf",fontBytes)
-            val otherFontUri=create(sourceFolder!!,"$tag-other.ttf",fontBytes)
-            create(sourceFolder!!,"SkinConfig.ini","Name=QA\n".toByteArray())
+            val fontAsset=checkNotNull(NativeChrome.defaultFontAsset(targetContext)){"default font asset"}
+            val fontBytes=targetContext.assets.open(fontAsset).use {it.readBytes()}
+            val fontUri=create(sourceFolder,"$tag.ttf",fontBytes)
+            val otherFontUri=create(sourceFolder,"$tag-other.ttf",fontBytes)
+            create(sourceFolder,"SkinConfig.ini","Name=QA\n".toByteArray())
             val zipBytes=java.io.ByteArrayOutputStream().also {out->java.util.zip.ZipOutputStream(out).use {zip->
                 zip.putNextEntry(java.util.zip.ZipEntry("archive/inner/$tag-Skin/SkinConfig.ini"));zip.write("Name=QA\n".toByteArray());zip.closeEntry()
                 zip.putNextEntry(java.util.zip.ZipEntry("archive/inner/$tag-Skin/Graphics/test.txt"));zip.write(byteArrayOf(1,2,3));zip.closeEntry()
             }}.toByteArray()
-            val zipUri=create(sourceFolder!!,"$tag.zip",zipBytes)
+            val zipUri=create(sourceFolder,"$tag.zip",zipBytes)
             val system=NativeSongStorage(targetContext,kind="System")
             val batch=NativeAssetImporter.prepare(targetContext,"System",listOf(zipUri),NativeAssetImporter.Mode.ZIP)
             check(NativeAssetImporter.commit(batch,system,system.root)==1)
@@ -113,7 +115,7 @@ class ResourceManagementInstrumentation:Instrumentation(){
             check(NativeContent.fontChoices(root).any {it.directory.name=="$tag (2).ttf"})
             checks+="multi-file font import deduplicates inputs, preserves extensions and remains selectable"
             val bad=java.io.ByteArrayOutputStream().also {out->java.util.zip.ZipOutputStream(out).use {zip->zip.putNextEntry(java.util.zip.ZipEntry("../escape.txt"));zip.write(1);zip.closeEntry()}}.toByteArray()
-            val badUri=create(sourceFolder!!,"bad.zip",bad)
+            val badUri=create(sourceFolder,"bad.zip",bad)
             check(runCatching {NativeAssetImporter.prepare(targetContext,"System",listOf(badUri),NativeAssetImporter.Mode.ZIP)}.isFailure)
             checks+="resource ZIP import rejects traversal paths"
             val fontSource=register("Fonts",tree);val remote=NativeSongStorage(targetContext,fontSource)
@@ -122,7 +124,7 @@ class ResourceManagementInstrumentation:Instrumentation(){
             val cached=remote.resolve("$tag/$tag.ttf");check(cached.isFile && remote.relative(cached)=="$tag/$tag.ttf")
             check(!fonts.owns(cached) && remote.displayName(remote.resolve(tag))==tag)
             remote.rename(cached,"$tag-renamed.ttf")
-            check(children(tree,sourceFolder!!).containsKey("$tag-renamed.ttf"))
+            check(children(tree,sourceFolder).containsKey("$tag-renamed.ttf"))
             val localTarget=File(fonts.root,"$tag-Fonts/Destination")
             NativeSongStorage.transferFiles(listOf(remote to listOf(remote.resolve("$tag/$tag-renamed.ttf"))),fonts,localTarget,false)
             check(File(localTarget,"$tag-renamed.ttf").readBytes().contentEquals(fontBytes))
@@ -135,11 +137,11 @@ class ResourceManagementInstrumentation:Instrumentation(){
             checks+="direct SAF skin roots remain manageable when the layout changes and are undoable"
             activity=startActivitySync(android.content.Intent(targetContext,NativeSongsActivity::class.java).putExtra("kind","System").putExtra("view","files").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) as NativeSongsActivity
             waitWork();shot("skins")
-            onUi {check(views(activity!!.window.decorView).filterIsInstance<android.widget.TextView>().any {it.text.toString()=="スキン管理"});views(activity!!.window.decorView).first {it.contentDescription?.toString()=="管理する種類"}.performClick()}
+            onUi {check(views(activity.window.decorView).filterIsInstance<android.widget.TextView>().any {it.text.toString()==NativeLanguage.text(targetContext,"ファイル")});views(activity.window.decorView).first {it.contentDescription?.toString()=="管理する種類"}.performClick()}
             click("フォント");waitWork();shot("fonts")
             check(field("kind")=="Fonts" && field("filesMode")==true)
             val beforeUiImport=fonts.children(fonts.root).map {it.canonicalPath}.toSet()
-            val renamedUri=children(tree,sourceFolder!!).getValue("$tag-renamed.ttf")
+            val renamedUri=children(tree,sourceFolder).getValue("$tag-renamed.ttf")
             val data=android.content.Intent().apply {
                 clipData=android.content.ClipData.newRawUri("fonts",renamedUri).apply {addItem(android.content.ClipData.Item(otherFontUri))}
             }
@@ -150,7 +152,7 @@ class ResourceManagementInstrumentation:Instrumentation(){
             check(uiImports.size==2 && uiImports.all {it.readBytes().contentEquals(fontBytes)})
             checks+="multiple-file picker results reach preview and verified import through the visible UI"
             invoke("chooseStorage");click(fontSource.name);waitWork();shot("external-fonts")
-            onUi {check(views(activity!!.window.decorView).filterIsInstance<android.widget.TextView>().none {it.text.toString().contains("_tjapocket_source_")})}
+            onUi {check(views(activity.window.decorView).filterIsInstance<android.widget.TextView>().none {it.text.toString().contains("_tjapocket_source_")})}
             onUi {
                 mapOf("pendingAssetUris" to arrayListOf(renamedUri.toString()),"pendingAssetMode" to NativeAssetImporter.Mode.FILES.ordinal,"pendingAssetFolder" to "").forEach {(name,value)->
                     NativeSongsActivity::class.java.getDeclaredField(name).apply {isAccessible=true}.set(activity,value)

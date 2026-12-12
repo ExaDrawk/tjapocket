@@ -15,7 +15,7 @@ class SongDiscoveryInstrumentation : Instrumentation() {
     override fun onStart(){
         val checks=mutableListOf<String>()
         val result=runCatching {
-            val tree=Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FTJAPocketDiscoveryQA-20261025")
+            val tree=Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ADownload%2FTJAPocketDiscoveryQA")
             if(targetContext.contentResolver.persistedUriPermissions.none {it.uri==tree && it.isReadPermission}){
                 val activity=startActivitySync(android.content.Intent(targetContext,NativeSongsActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
                 runOnMainSync {NativeSongsActivity::class.java.getDeclaredMethod("pickDiscovery").apply {isAccessible=true}.invoke(activity)}
@@ -90,7 +90,9 @@ class SongDiscoveryInstrumentation : Instrumentation() {
             onUi {
                 check(dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).text.toString().contains("3"))
                 val list=views(dialog.window!!.decorView).filterIsInstance<android.widget.ListView>().single()
-                check(list.getChildAt(0).height==(48*activity.resources.displayMetrics.density).toInt())
+                val rowDp = maxOf(40, (36 * activity.resources.configuration.fontScale).toInt())
+                val rowPixels = NativeChrome.dp(activity, rowDp)
+                check(list.getChildAt(0).height == rowPixels) { "Discovery row height should be $rowPixels px" }
                 val checkbox=views(list.getChildAt(0)).filterIsInstance<android.widget.CheckBox>().single()
                 checkbox.performClick()
             }

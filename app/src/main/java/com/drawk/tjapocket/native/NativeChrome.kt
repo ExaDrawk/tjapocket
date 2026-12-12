@@ -11,8 +11,13 @@ import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
+import androidx.core.view.isEmpty
+import androidx.core.view.isGone
+import androidx.core.graphics.withTranslation
+import android.annotation.SuppressLint
 
 internal object NativeChrome {
     const val BACKGROUND = 0xFFEDF3F5.toInt()
@@ -21,13 +26,24 @@ internal object NativeChrome {
     const val ACCENT = 0xFF147D83.toInt()
     const val RULE = 0xFFE1E9ED.toInt()
     const val PRESSED = 0xFFD5ECEE.toInt()
-    const val UI_FONT_ASSET = "skins/pocket-simple/Fonts/NotoSansJP-Medium.ttf"
+    /** Asset path of the catalog's default skin font, generated at build time. */
+    fun defaultFontAsset(context: Context): String? = runCatching {
+        context.assets.open("skin-manifests/default-font.tsv").bufferedReader().use { it.readText().trim() }
+    }.getOrNull()?.takeIf { it.isNotEmpty() }
     @Volatile private var uiTypeface:Typeface?=null
     fun font(context: Context): Typeface {
         NativeLanguage.sync(context)
-        return uiTypeface ?: synchronized(this){uiTypeface ?: Typeface.createFromAsset(context.assets,UI_FONT_ASSET).also {uiTypeface=it}}
+        return uiTypeface ?: synchronized(this){
+            uiTypeface ?: (defaultFontAsset(context)?.let { asset ->
+                runCatching { Typeface.createFromAsset(context.assets, asset) }.getOrNull()
+            } ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)).also { uiTypeface=it }
+        }
     }
-    fun dp(context: Context, value: Int): Int = (value * context.resources.displayMetrics.density).toInt().coerceAtLeast(1)
+    /** dp to px for a density, without a Context (the placement tests use it). */
+    fun px(density: Float, value: Int): Int = (value * density).toInt().coerceAtLeast(1)
+    fun dp(context: Context, value: Int): Int = px(context.resources.displayMetrics.density, value)
+    /** The widest a two-line chrome label may be: with the 16dp margin it stays inside a 240px bar at 460 dpi. */
+    const val LABEL_MAX_WIDTH_DP = 64
     fun label(context: Context, text: String, size: Float, color: Int, typeface: Typeface = font(context)) = TextView(context).apply {
         this.text = NativeLanguage.text(context,text)
         textSize = size
@@ -78,7 +94,7 @@ internal object NativeChrome {
         init {importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO}
         override fun onDraw(canvas:android.graphics.Canvas) {
             val scale=minOf(width,height)/32f
-            canvas.save();canvas.translate((width-32*scale)/2,(height-32*scale)/2);canvas.scale(scale,scale)
+            canvas.withTranslation((width-32*scale)/2,(height-32*scale)/2) { canvas.scale(scale,scale)
             paint.style=android.graphics.Paint.Style.FILL
             paint.color=tint ?: if(kind==FileKind.FOLDER)0xffedb735.toInt() else 0xffe4eef1.toInt()
             path.reset()
@@ -92,7 +108,7 @@ internal object NativeChrome {
                 val text=when(kind){FileKind.CHART->"TJA";FileKind.AUDIO->"♪";FileKind.IMAGE->"IMG";FileKind.ARCHIVE->"ZIP";FileKind.FONT->"Aa";else->"···"}
                 paint.textSize=if(kind==FileKind.AUDIO)16f else 8f;canvas.drawText(text,16.5f,23f,paint)
             }
-            canvas.restore()
+            }
         }
     }
     fun bindGenreBadge(view:TextView,name:String,color:Int) {
@@ -105,8 +121,10 @@ internal object NativeChrome {
         background=rounded(context,color,4);maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;bindGenreBadge(this,name,color)
     }
 
-    /** All settings entry points use this single vector and touch treatment. */
-    fun iconButton(context: Context, icon: Icon, description: String, iconSizeDp: Int = 24, action: () -> Unit): View =
+    /** All settings entry points use this single vector and touch treatment.
+     *  [iconScalePx] draws the glyph at an absolute pixel size, evaluated per
+     *  draw so scaled-stage controls grow with the skin instead of density. */
+    fun iconButton(context: Context, icon: Icon, description: String, iconSizeDp: Int = 24, iconScalePx: () -> Float? = { null }, action: () -> Unit): View =
         object : View(context) {
             private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                 color = INK; style = android.graphics.Paint.Style.STROKE; strokeWidth = 1.8f
@@ -121,7 +139,7 @@ internal object NativeChrome {
             }
             override fun onDraw(canvas: android.graphics.Canvas) {
                 super.onDraw(canvas)
-                val scale = dp(context,iconSizeDp) / 24f
+                val scale = ((iconScalePx() ?: dp(context,iconSizeDp).toFloat()) / 24f)
                 canvas.save(); canvas.translate((width-24*scale)/2, (height-24*scale)/2); canvas.scale(scale,scale)
                 paint.color = if(isSelected && icon==Icon.PIN)Color.WHITE else if(isSelected) ACCENT else INK
                 when(icon) {
@@ -163,16 +181,78 @@ internal object NativeChrome {
             }
         }
 
-    fun settings(activity: Activity, host: NativeStageHost, action: () -> Unit = {
+    /** The corner a chrome button sits in. */
+    enum class Corner { TOP_START, TOP_END, BOTTOM_START, BOTTOM_END }
+
+    /** The stage content rectangle in host coordinates: a plain rectangle so the placement rule stays testable. */
+    data class Bounds(val left: Int, val top: Int, val right: Int, val bottom: Int)
+
+    /**
+     * The one placement rule for the chrome buttons (settings, dan mode, pause): a button never straddles
+     * the edge between the stage content and a letterbox bar. If it fits entirely in the bar it stays at the
+     * window edge inside that bar; if it does not (a wide button, or a stretched stage with no bar) it moves
+     * to the content's inner corner. Each axis decides on its own. [content] is the stage rectangle in the
+     * same coordinates as [width] x [height]. Returns the button's top-left [x, y].
+     */
+    fun cornerPosition(
+        corner: Corner,
+        width: Int,
+        height: Int,
+        buttonWidth: Int,
+        buttonHeight: Int,
+        margin: Int,
+        content: Bounds,
+    ): IntArray {
+        val start = corner == Corner.TOP_START || corner == Corner.BOTTOM_START
+        val top = corner == Corner.TOP_START || corner == Corner.TOP_END
+        val maxX = (width - margin - buttonWidth).coerceAtLeast(margin)
+        val maxY = (height - margin - buttonHeight).coerceAtLeast(margin)
+        val x = if (start) {
+            if (margin + buttonWidth <= content.left) margin
+            else (content.left + margin).coerceIn(margin, maxX)
+        } else {
+            if (margin + buttonWidth <= width - content.right) width - margin - buttonWidth
+            else (content.right - margin - buttonWidth).coerceIn(margin, maxX)
+        }
+        val y = if (top) {
+            if (margin + buttonHeight <= content.top) margin
+            else (content.top + margin).coerceIn(margin, maxY)
+        } else {
+            if (margin + buttonHeight <= height - content.bottom) height - margin - buttonHeight
+            else (content.bottom - margin - buttonHeight).coerceIn(margin, maxY)
+        }
+        return intArrayOf(x, y)
+    }
+
+    /** A full-size control layer that places its button by [cornerPosition] against the parent stage. */
+    @SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
+    class ChromeSlot(context: Context, private val corner: Corner, private val marginPx: Int) : NativeControlLayer(context) {
+        // The fallback Bounds is allocated only when no stage host supplies one; this runs at layout time, not per frame.
+        @SuppressLint("DrawAllocation")
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            if (isEmpty()) return
+            val child = getChildAt(0)
+            if (child.isGone) return
+            val content = (parent as? NativeStageHost)?.stageBounds()
+                ?: Bounds(0, 0, width, height)
+            val position = NativeChrome.cornerPosition(
+                corner, width, height, child.measuredWidth, child.measuredHeight, marginPx, content,
+            )
+            child.layout(position[0], position[1], position[0] + child.measuredWidth, position[1] + child.measuredHeight)
+        }
+    }
+
+    fun settings(activity: Activity, host: ViewGroup, action: () -> Unit = {
+        NativeWindow.suppressActivityTransition(activity)
         activity.startActivity(Intent(activity, NativeSettingsActivity::class.java))
-    }): View {
+    }): ChromeSlot {
         val density = activity.resources.displayMetrics.density
-        val layer = FrameLayout(activity)
+        val layer = ChromeSlot(activity, Corner.BOTTOM_END, (16 * density).toInt())
         val button = iconButton(activity, Icon.GEAR, "設定", action = action)
-        layer.addView(button, FrameLayout.LayoutParams((48*density).toInt(), (48*density).toInt(), Gravity.BOTTOM or Gravity.END).apply {
-            bottomMargin = (16*density).toInt(); marginEnd = (16*density).toInt()
-        })
-        host.addWindowOverlay(layer)
+        layer.addView(button, FrameLayout.LayoutParams((48 * density).toInt(), (48 * density).toInt()))
+        if (host is NativeStageHost) host.addWindowOverlay(layer)
+        else host.addView(layer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         return layer
     }
 }

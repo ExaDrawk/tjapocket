@@ -5,8 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.RectF
 import android.view.View
+import androidx.core.graphics.createBitmap
+import android.annotation.SuppressLint
 
 /** Skin-native meter; polling is limited to 10Hz and the raster is reused. */
+@SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
 internal class NativeJudgeCountView(context: Context, private val session: ()->Long,
     private val rasterSize: ()->Pair<Int,Int>) : View(context) {
     private var bitmap: Bitmap?=null
@@ -18,7 +22,7 @@ internal class NativeJudgeCountView(context: Context, private val session: ()->L
             if(handle!=0L) {
                 val (w,h)=rasterSize()
                 if(bitmap?.width!=w || bitmap?.height!=h) {
-                    bitmap?.recycle();bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888)
+                    bitmap?.recycle();bitmap=createBitmap(w,h,Bitmap.Config.ARGB_8888)
                 }
                 bitmap?.let { NativeBridge.nativeRenderJudgeMeter(handle,it,w,h) }
                 invalidate()

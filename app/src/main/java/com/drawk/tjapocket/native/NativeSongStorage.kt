@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.DocumentsContract as Documents
 import java.io.File
 import java.util.UUID
+import androidx.core.net.toUri
 
 /** Original storage is mutated; a registered folder's playback cache is only a snapshot. */
 internal class NativeSongStorage(val context: Context, val source: NativeFolderSources.Source? = null,val kind:String=source?.kind ?: "Songs") {
@@ -23,7 +24,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
             else source!=null || !NativeFolderSources.isMirror(first)
     }
     fun owns(file:File)=owns(file,root.canonicalFile,flat())
-    fun displayName(file:File)=if(flat() && file.parentFile.canonicalFile==root.canonicalFile)NativeFolderSources.displayName(file)else file.name
+    fun displayName(file:File)=if(flat() && file.parentFile!!.canonicalFile==root.canonicalFile)NativeFolderSources.displayName(file)else file.name
     fun children(folder:File):List<File> {
         val base=root.canonicalFile;val flatSource=flat();val rootFolder=folder.canonicalFile==base
         require(owns(folder,base,flatSource)){"使用できないパスがあります"}
@@ -69,7 +70,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
         else check(Documents.deleteDocument(resolver,document((relative(parent)+"/"+name).trimStart('/'))))
     }
     private val resolver get()=context.contentResolver
-    private val tree get()=Uri.parse(source!!.uri)
+    private val tree get()=source!!.uri.toUri()
     private fun children(parent: Uri): Map<String,Uri> {
         return resolver.query(Documents.buildChildDocumentsUriUsingTree(tree,Documents.getDocumentId(parent)),
             arrayOf(Documents.Document.COLUMN_DISPLAY_NAME,Documents.Document.COLUMN_DOCUMENT_ID),null,null,null)?.use { cursor ->
@@ -100,7 +101,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
     fun writeSidecar(chart: File, name: String, bytes: ByteArray) {
         require(source != null && kind == "Songs" && owns(chart) && chart.isFile && NativeDocumentTree.safeName(name))
         check(writable()) { "保存先への書き込みを許可してください" }
-        val parent = document(relative(chart.parentFile))
+        val parent = document(relative(chart.parentFile!!))
         val entries = children(parent)
         require(entries.keys.none { it != name && it.equals(name, true) }) { "同名のファイルがあります" }
         val existing = entries[name]
@@ -169,7 +170,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
         check(writable()) { "保存先への書き込みを許可してください" }
         require(file.canonicalFile!=root.canonicalFile)
         require(owns(file)){"使用できないパスがあります"}
-        val target=child(file.parentFile,name)
+        val target=child(file.parentFile!!,name)
         require(!target.exists()) { "同名のファイルがあります" }
         if(source==null) check(file.renameTo(target)) else check(Documents.renameDocument(resolver,document(relative(file)),name)!=null)
         refresh()
@@ -189,7 +190,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
         val backup=File(NativeContent.root(context),".song-trash/${UUID.randomUUID()}").also { check(it.mkdirs()) }
         // Complete the recoverable copy before removing any original.
         files.zip(paths).forEach { (file,path) ->
-            val target=File(backup,path);check(target.parentFile.isDirectory || target.parentFile.mkdirs())
+            val target=File(backup,path);check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
             if(file.isDirectory) check(file.copyRecursively(target)) else file.copyTo(target)
         }
         File(backup,".recovery.json").writeText(org.json.JSONObject().put("source",source?.uri ?: "local").put("kind",kind)
@@ -210,7 +211,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
     private fun restorePath(backup: File, path: String) {
         val target=SongFiles.inside(root,File(root,path))
         if(source==null) {
-            check(!target.exists());check(target.parentFile.isDirectory || target.parentFile.mkdirs())
+            check(!target.exists());check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs())
             val saved=File(backup,path)
             if(saved.isDirectory) check(saved.copyRecursively(target)) else saved.copyTo(target)
         } else {
@@ -310,8 +311,7 @@ internal class NativeSongStorage(val context: Context, val source: NativeFolderS
         File(backup,".recovery.json").writeText(org.json.JSONObject().put("source",source?.uri ?: "local")
             .put("path",relative(file)).toString())
         if(uri==null){
-            val atomic=android.util.AtomicFile(file);val stream=atomic.startWrite()
-            try {stream.write(edited);atomic.finishWrite(stream)}catch(error:Exception){atomic.failWrite(stream);throw error}
+            NativeAtomicWrite.write(file,edited)
         }else{
             fun write(bytes:ByteArray){(resolver.openOutputStream(uri,"rwt") ?: error("保存先に書き込めません")).use {it.write(bytes)}}
             try {write(edited);check(current().contentEquals(edited)){"保存内容を確認できませんでした"}}

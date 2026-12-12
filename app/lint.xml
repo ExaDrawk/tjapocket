@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- targetSdk is pinned to the API level this release was verified against.
+         Raising it changes platform compatibility behavior (orientation handling,
+         edge-to-edge) and needs separate verification. -->
+    <issue id="OldTargetApi">
+        <ignore path="build.gradle.kts" />
+    </issue>
+    <!-- androidx.core:core-ktx is pinned to the version verified with this build.
+         Upgrading dependencies is a separate change from fixing code defects. -->
+    <issue id="GradleDependency">
+        <ignore path="build.gradle.kts" />
+    </issue>
+    <!-- The Gradle wrapper version is pinned to the toolchain this build was verified with. -->
+    <issue id="AndroidGradlePluginVersion">
+        <ignore path="../gradle/wrapper/gradle-wrapper.properties" />
+    </issue>
+</lint>

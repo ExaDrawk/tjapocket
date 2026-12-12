@@ -24,7 +24,7 @@ internal object NativeSongImporter {
     fun writable(context: Context,target: Target)=NativeSongStorage(context,target.source).writable()
     fun prepare(context: Context,inputs: List<Uri>,folder: Boolean,target: Target): Batch {
         require(inputs.isNotEmpty() && inputs.size<=NativeDocumentTree.MAX_ENTRIES)
-        val directory=File(NativeContent.ensure(context),".song-import/${UUID.randomUUID()}").also { check(it.mkdirs()) }
+        val directory=File(NativeStorageGate.require(context),".song-import/${UUID.randomUUID()}").also { check(it.mkdirs()) }
         val items=mutableListOf<Item>();val failures=mutableListOf<String>()
         try {
             val storage=NativeSongStorage(context,target.source)
@@ -57,7 +57,7 @@ internal object NativeSongImporter {
         } catch(error: Exception) { directory.deleteRecursively();throw error }
     }
     fun prepareSongs(context:Context,root:File,charts:List<File>,target:Target):Batch {
-        val directory=File(NativeContent.ensure(context),".song-import/${UUID.randomUUID()}").also {check(it.mkdirs())}
+        val directory=File(NativeStorageGate.require(context),".song-import/${UUID.randomUUID()}").also {check(it.mkdirs())}
         try {
             val storage=NativeSongStorage(context,target.source)
             val known=SongFiles.songs(storage.root).map {SongFiles.fingerprint(storage.root,it)}.toMutableSet()

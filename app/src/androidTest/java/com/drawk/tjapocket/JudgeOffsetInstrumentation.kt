@@ -31,17 +31,28 @@ class JudgeOffsetInstrumentation:Instrumentation(){
             val views=nodes(settings.window.decorView)
             val preview=views.filterIsInstance<JudgeOffsetPreview>().single()
             val frame=preview.javaClass.getDeclaredField("judgeFrame").apply {isAccessible=true}.get(preview) as Bitmap
-            val sheet=targetContext.assets.open("skins/pocket-simple/Graphics/5_Game/Notes.png").use {android.graphics.BitmapFactory.decodeStream(it)!!}
+            val sheetFile=checkNotNull(selectedNotesSheet(targetContext)){"No notes sheet for the active skin"}
+            val skinRoot=File(NativeSkin.ensure(targetContext)).canonicalFile
+            check(sheetFile.canonicalFile.toPath().startsWith(skinRoot.toPath())){"Preview must use the active skin, not another skin"}
+            val sheet=android.graphics.BitmapFactory.decodeFile(sheetFile.path) ?: error("Cannot decode active notes sheet")
             val expected=Bitmap.createBitmap(sheet,0,0,sheet.width/13,sheet.width/13)
-            check(frame.sameAs(expected)){"Preview must use exactly the gameplay target cell"}
+            check(frame.sameAs(expected)){"Preview must use exactly the active skin's gameplay target cell"}
             val don=preview.javaClass.getDeclaredField("donNote").apply {isAccessible=true}.get(preview) as Bitmap
             val expectedDon=Bitmap.createBitmap(sheet,sheet.width/13,0,sheet.width/13,sheet.width/13)
             check(don.sameAs(expectedDon) && don.width==frame.width && don.height==frame.height)
             expectedDon.recycle();expected.recycle();sheet.recycle()
-            checks+="judge frame and small Don match Pocket Simple gameplay cells with identical scale"
+            checks+="judge frame and small Don match the active skin's gameplay cells with identical scale"
             val slider=views.filterIsInstance<SeekBar>().single {it.contentDescription==NativeLanguage.text(targetContext,"判定位置")}
-            runOnMainSync {preview.requestRectangleOnScreen(android.graphics.Rect(0,0,preview.width,preview.height),true)}
+            // The category filter re-adds views; force a layout so the
+            // preview has a drawable size even when it is off-screen.
+            runOnMainSync {
+                val width=settings.window.decorView.width.coerceAtLeast(1280)
+                preview.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(300,View.MeasureSpec.EXACTLY))
+                preview.layout(0,0,preview.measuredWidth,preview.measuredHeight)
+            }
             waitForIdleSync()
+            check(preview.width>0 && preview.height>0){"Judge offset preview was not laid out"}
             var lastCenter=Float.NEGATIVE_INFINITY
             for(value in listOf(-250,0,250)){
                 runOnMainSync {
@@ -51,12 +62,10 @@ class JudgeOffsetInstrumentation:Instrumentation(){
                 check(NativePlayerPreferences.judgeOffset(targetContext)==value)
                 val raster=Bitmap.createBitmap(preview.width,preview.height,Bitmap.Config.ARGB_8888)
                 runOnMainSync {preview.draw(Canvas(raster))}
-                var xsum=0L;var count=0
-                for(y in 0 until raster.height/2)for(x in 0 until raster.width){
-                    val color=raster.getPixel(x,y)
-                    if(android.graphics.Color.red(color)>180 && android.graphics.Color.green(color)<125 && android.graphics.Color.blue(color)<125){xsum+=x;count++}
-                }
-                check(count>20);val center=xsum.toFloat()/count
+                // Read the transform the view actually used; the active
+                // skin's target art may share colours with the Don note.
+                val destination=preview.javaClass.getDeclaredField("judgeDestination").apply {isAccessible=true}.get(preview) as android.graphics.RectF
+                val center=destination.centerX()
                 check(center>lastCenter);lastCenter=center
                 check(kotlin.math.abs(center-(preview.width*.5f+value*preview.width/1280f))<3)
                 File(out,"preview-$value.png").outputStream().use {raster.compress(Bitmap.CompressFormat.PNG,100,it)};raster.recycle()

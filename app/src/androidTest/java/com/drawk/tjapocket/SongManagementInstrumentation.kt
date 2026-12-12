@@ -176,7 +176,7 @@ class SongManagementInstrumentation : Instrumentation() {
                     android.os.SystemClock.sleep(100)
                 }
                 check(menu!=null) { "Add menu has no accessibility window" }
-                listOf("ZIPを取り込む","フォルダを取り込む","参照するフォルダを登録").forEach { check(menu!!.findAccessibilityNodeInfosByText(it).isNotEmpty()) }
+                listOf("ZIPを取り込む","フォルダを取り込む","参照するフォルダを登録").forEach { check(menu.findAccessibilityNodeInfosByText(it).isNotEmpty()) }
                 shot("manager-add")
                 uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
                 waitForIdleSync()
@@ -313,7 +313,7 @@ class SongManagementInstrumentation : Instrumentation() {
                 checks+="manager has separate file and game-song views with virtualized rows"
             } finally {runOnMainSync {ui.finish()}}
         } finally {
-            check(a.parentFile.canonicalFile==local.root.canonicalFile);a.deleteRecursively()
+            check(a.parentFile!!.canonicalFile==local.root.canonicalFile);a.deleteRecursively()
             if(b.exists())remote.delete(setOf(b))
             local.refresh()
         }

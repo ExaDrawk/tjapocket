@@ -36,7 +36,7 @@ class FileViewPerformanceInstrumentation:Instrumentation(){
             activity=startActivitySync(android.content.Intent(targetContext,NativeSongsActivity::class.java).putExtra("kind","Fonts").putExtra("view","files").putExtra("folder",fixture.name).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) as NativeSongsActivity
             ready()
             lateinit var search:EditText;lateinit var list:ListView
-            onUi {val all=views(activity!!.window.decorView);search=all.filterIsInstance<EditText>().single();list=all.filterIsInstance<ListView>().single();check(list.adapter.count==2001)}
+            onUi {val all=views(activity.window.decorView);search=all.filterIsInstance<EditText>().single();list=all.filterIsInstance<ListView>().single();check(list.adapter.count==2001)}
             checks+="2000 files and a directory are listed without chart parsing"
             scansBefore=scanCount()
             for(query in listOf("0","00","000","")){
@@ -70,17 +70,17 @@ class FileViewPerformanceInstrumentation:Instrumentation(){
             android.os.SystemClock.sleep(200)
             uiAutomation.takeScreenshot()!!.let {bitmap->File(proof,"$phase.png").outputStream().use {bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}
             invoke("navigate",File(fixture,"child/deep"))
-            onUi {check(views(activity!!.window.decorView).filterIsInstance<TextView>().first {it.text.toString()==fixture.name}.performClick())};ready()
+            onUi {check(views(activity.window.decorView).filterIsInstance<TextView>().first {it.text.toString()==fixture.name}.performClick())};ready()
             check((field("folder") as File).canonicalFile==fixture.canonicalFile)
             checks+="ancestor breadcrumb jumps directly to its folder"
-            onUi {check(views(activity!!.window.decorView).filterIsInstance<TextView>().first {it.text.toString()==NativeLanguage.text(targetContext,"標準")}.performClick())};ready()
+            onUi {check(views(activity.window.decorView).filterIsInstance<TextView>().first {it.text.toString()==NativeLanguage.text(targetContext,"標準")}.performClick())};ready()
             rootReached=(field("folder") as File).canonicalFile==storage.root.canonicalFile
             if(phase=="final")check(rootReached)
             else if(!rootReached){uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);waitForIdleSync()}
             checks+="root breadcrumb behavior recorded"
         }
         activity?.let {onUi {it.finish()}}
-        check(fixture.parentFile.canonicalFile==storage.root.canonicalFile);fixture.deleteRecursively()
+        check(fixture.parentFile!!.canonicalFile==storage.root.canonicalFile);fixture.deleteRecursively()
         val report=JSONObject().put("phase",phase).put("passed",result.isSuccess).put("files",2000).put("searchMs",JSONArray(timings)).put("uiDiskReadsDuringSearch",diskReads)
             .put("directoryScansBeforeSearch",scansBefore ?: JSONObject.NULL).put("directoryScansAfterSearch",scansAfter ?: JSONObject.NULL).put("rowsCreatedWhileScrolling",if(field("rowCreateCount")==null)JSONObject.NULL else createDelta).put("rowsBoundWhileScrolling",if(field("rowBindCount")==null)JSONObject.NULL else bindDelta).put("rootBreadcrumbNavigatesDirectly",rootReached)
             .put("checks",JSONArray(checks)).put("error",result.exceptionOrNull()?.stackTraceToString() ?: "")

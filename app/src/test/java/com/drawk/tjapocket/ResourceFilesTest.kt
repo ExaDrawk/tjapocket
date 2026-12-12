@@ -7,20 +7,6 @@ import java.io.File
 import java.nio.file.Files
 
 class ResourceFilesTest {
-    @Test fun nijiiroTrainingMigrationDropsOnlyOurBadOverrides() {
-        val header = "; Legacy 1280x720 fallbacks adapted from bundled definitions.\nResolution=1280,720\nTjaPocket_SkinFormat=opentaiko-0.5\n"
-        val original = header + "Game_Training_ProgressBar_XY=500,567\nGame_Training_CurrentMeasureCount_XY=381,555\nGame_Training_MaxMeasureCount_XY=426,566\nGame_Training_SpeedDisplay_XY=165,555\nName=User skin\n"
-        val migrated = migrateNijiiroTrainingCoordinates(original)
-        assertEquals(header + "Name=User skin\n", migrated)
-        assertEquals(migrated, migrateNijiiroTrainingCoordinates(migrated))
-        val custom = header + "Game_Training_ProgressBar_XY=340,380\n"
-        assertEquals(custom, migrateNijiiroTrainingCoordinates(custom))
-        val crlf = custom.replace("\n", "\r\n")
-        assertEquals(crlf, migrateNijiiroTrainingCoordinates(crlf))
-        val current = original.replace("Resolution=1280,720", "Resolution=1920,1080")
-        assertEquals(current, migrateNijiiroTrainingCoordinates(current))
-    }
-
     @Test fun managedLegacySkinDoesNotReappearAfterRenameOrDelete(){
         val root=Files.createTempDirectory("skin-migration").toFile()
         try {

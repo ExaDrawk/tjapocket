@@ -4,31 +4,6 @@ import android.content.Context
 import java.io.File
 import java.security.MessageDigest
 
-/** Remove only our known 1080p overrides from the shipped 720p adapter.
- * Explicit custom values and the author's original INIs remain authoritative. */
-internal fun migrateNijiiroTrainingCoordinates(text: String): String {
-    val old = setOf("Game_Training_ProgressBar_XY=500,567", "Game_Training_MaxMeasureCount_XY=426,566",
-        "Game_Training_CurrentMeasureCount_XY=381,555", "Game_Training_SpeedDisplay_XY=165,555")
-    val lines = text.lineSequence().map { it.trim() }.toSet()
-    if (!text.startsWith("; Legacy 1280x720 fallbacks adapted") ||
-        "Resolution=1280,720" !in lines || "TjaPocket_SkinFormat=opentaiko-0.5" !in lines ||
-        old.none { it in lines }) return text
-    return text.lineSequence().filter { it.trim() !in old }.joinToString("\n")
-}
-
-private fun migrateInstalledTrainingCoordinates(directory: File) {
-    val file = File(directory, "TjaPocketCompatibility.ini")
-    if (!file.isFile) return
-    val original = file.readText()
-    val migrated = migrateNijiiroTrainingCoordinates(original)
-    if (migrated != original) {
-        val first = File(directory, ".tja-pocket-training-coordinates-before.ini")
-        val backup = if (!first.exists()) first else File(directory, ".tja-pocket-training-coordinates-before-${java.util.UUID.randomUUID()}.ini")
-        file.copyTo(backup)
-        file.writeText(migrated)
-    }
-}
-
 internal data class SkinCatalogEntry(
     val id: String,
     val label: String,
@@ -72,15 +47,25 @@ internal fun parseSkinCatalog(text: String): List<SkinCatalogEntry> {
     return entries
 }
 
-internal fun validStoredSkinId(id: String?, skins: List<SkinPackage>): String =
-    skins.firstOrNull { it.id == id }?.id ?: skins.first { it.isDefault }.id
+internal fun validStoredSkinId(id: String?, skins: List<SkinPackage>): String {
+    skins.firstOrNull { it.id == id }?.let { return it.id }
+    if (id != null) {
+        val name = File(id).name
+        // A formerly bundled skin now appears as an installed System skin.
+        val installed = skins.firstOrNull { it.id == name }
+            ?: skins.firstOrNull { it.id == "System/$name" }
+        if (installed != null) return installed.id
+    }
+    return skins.firstOrNull { it.isDefault }?.id ?: skins.first().id
+}
 
 internal fun skinDisplayLabel(directory: File): String {
     for (name in listOf("TjaPocketSkin.ini", "SkinConfig.ini")) {
         val file = File(directory, name)
         if (!file.isFile || file.canonicalFile.parentFile != directory.canonicalFile) continue
-        val label = Regex("(?im)^\\s*name\\s*=\\s*(.*?)\\s*$").find(file.readText())
-            ?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() && it.none { c -> c.code < 32 } }
+        val label = Regex("(?im)^\\s*name\\s*=\\s*(.*?)\\s*$").find(
+            runCatching { SongFiles.text(file) }.getOrDefault(file.readText())
+        )?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() && it.none { c -> c.code < 32 } }
         if (label != null) return label
     }
     return NativeFolderSources.displayName(directory)
@@ -109,11 +94,9 @@ internal fun discoverInstalledSkins(filesDir: File, bundled: List<SkinPackage>, 
             ?: return@mapNotNull null
         // Only the APK's trusted registry can assign a former bundled ID.
         // Imported metadata cannot claim another installed skin's selection.
-        val priorId = knownPaths[skin.directory]?.id ?: if (skin.directory == legacy &&
-            File(skin.directory, ".tja-pocket-skin-version").isFile) {
-            knownCatalog.firstOrNull { it.id == "simple-style" }?.id
-        } else null
-        if (skin.directory == legacy && priorId in usedIds) return@mapNotNull null
+        // Identity comes from the registered install path, never from a
+        // hardcoded skin name, so any renamed or imported skin keeps working.
+        val priorId = knownPaths[skin.directory]?.id
         val id = priorId?.takeIf { it !in usedIds } ?: skin.id
         usedIds.add(id)
         val entry = SkinCatalogEntry(id, skin.label, skin.id, skin.id, false)
@@ -121,19 +104,60 @@ internal fun discoverInstalledSkins(filesDir: File, bundled: List<SkinPackage>, 
     }
 }
 
+private val skinCopyLock = Any()
+
+/** Remove only our own staging copy, after proving it stays in [parent] and is no link. */
+private fun removeStaleSkinCopy(temporary: File, parent: File) {
+    val realParent = parent.canonicalFile
+    val expected = File(realParent, temporary.name)
+    val realTemporary = try {
+        temporary.canonicalFile
+    } catch (error: Exception) {
+        throw IllegalStateException("Unsafe skin copy staging path")
+    }
+    // A link at the staging path resolves elsewhere, so it never equals the
+    // expected child of the parent; refuse instead of following it.
+    check(realTemporary == expected) { "Unsafe skin copy staging path" }
+    if (!temporary.exists()) return
+    val basePath = temporary.absolutePath
+    temporary.walkTopDown().forEach { entry ->
+        val relative = entry.absolutePath.removePrefix(basePath).trimStart(File.separatorChar)
+        val expectedEntry = if (relative.isEmpty()) realTemporary else File(realTemporary, relative)
+        val realEntry = try {
+            entry.canonicalFile
+        } catch (error: Exception) {
+            throw IllegalStateException("Unsafe skin copy staging path")
+        }
+        check(realEntry == expectedEntry) { "Unsafe skin copy staging path" }
+    }
+    check(temporary.deleteRecursively()) { "Cannot retire interrupted skin copy" }
+}
+
 /** Preserve old installed skin data while establishing its editable System copy. */
 internal fun copyUserSkinOnce(source: File, destination: File) {
-    if (destination.exists()) return
-    val temporary = File(destination.parentFile, ".tja-pocket-${destination.name}.copying")
-    check(!temporary.exists()) { "A previous skin copy is incomplete" }
-    check(source.copyRecursively(temporary, overwrite = false)) { "Cannot copy installed skin" }
-    source.walkTopDown().filter(File::isFile).forEach { file ->
-        val target = File(temporary, file.relativeTo(source).path)
-        check(target.isFile && target.length() == file.length() && skinAssetDigest(target) == skinAssetDigest(file)) {
-            "Incomplete copied skin: ${file.name}"
+    synchronized(skinCopyLock) {
+        if (destination.exists()) return
+        val parent = checkNotNull(destination.parentFile) { "Skin copy destination has no parent" }
+        check(parent.isDirectory || parent.mkdirs()) { "Cannot create skin copy directory" }
+        val temporary = File(parent, ".tja-pocket-${destination.name}.copying")
+        try {
+            // A staging copy left by an interrupted run is disposable work
+            // product, never a completed skin or user record: retire it and
+            // copy again instead of failing every retry.
+            removeStaleSkinCopy(temporary, parent)
+            check(source.copyRecursively(temporary, overwrite = false)) { "Cannot copy installed skin" }
+            source.walkTopDown().filter(File::isFile).forEach { file ->
+                val target = File(temporary, file.relativeTo(source).path)
+                check(target.isFile && target.length() == file.length() && skinAssetDigest(target) == skinAssetDigest(file)) {
+                    "Incomplete copied skin: ${file.name}"
+                }
+            }
+            check(temporary.renameTo(destination)) { "Cannot activate copied skin" }
+        } catch (error: Exception) {
+            runCatching { removeStaleSkinCopy(temporary, parent) }
+            throw error
         }
     }
-    check(temporary.renameTo(destination)) { "Cannot activate copied skin" }
 }
 
 /** Once handed to System, the editable copy remains authoritative after moving/deleting it. */
@@ -141,7 +165,7 @@ internal fun includeLegacySkin(root:File,skin:SkinPackage):Boolean {
     val key=MessageDigest.getInstance("SHA-256").digest(skin.assets.canonicalPath.toByteArray()).joinToString(""){"%02x".format(it)}
     val marker=File(root,".skin-migrations/$key")
     val exists=File(root,"System/${skin.assets.name}/SkinConfig.ini").isFile
-    if(exists && !marker.exists()){check(marker.parentFile.isDirectory || marker.parentFile.mkdirs());check(marker.createNewFile())}
+    if(exists && !marker.exists()){check(marker.parentFile!!.isDirectory || marker.parentFile!!.mkdirs());check(marker.createNewFile())}
     return exists || !marker.exists()
 }
 
@@ -286,12 +310,26 @@ internal fun updateBundledSkinAssets(out: File, manifest: ByteArray, copyAssets:
     installManagedSkinAssets(out, manifest, preserveUnmanaged = false, copyAssets = copyAssets)
 }
 
+/** Notes sheet of the selected pack, searched only inside the current skin. */
+internal fun selectedNotesSheet(context: Context): File? {
+    val skin = File(NativeSkin.ensure(context))
+    val packs = File(skin, "Graphics/5_Game/Notes Skin (Taiko)").listFiles().orEmpty()
+        .filter { it.isDirectory && it.name.toIntOrNull() != null }
+        .sortedBy { it.name.toInt() }
+    val selected = NativePlayerPreferences.notesPack(context)
+    return (packs.firstOrNull { it.name.toIntOrNull() == selected }?.let { listOf(it) } ?: emptyList())
+        .plus(packs)
+        .asSequence()
+        .map { File(it, "Notes.png") }
+        .firstOrNull { it.isFile }
+        ?: File(skin, "Graphics/5_Game/Notes.png").takeIf { it.isFile }
+}
+
 /**
  * Extracts the selected bundled skin plus the shared font and nameplate
  * defaults into the content root.
  */
 internal object NativeSkin {
-    private const val DEFAULT_FONT_ASSET = NativeChrome.UI_FONT_ASSET
     private const val PREVIOUS_TOUCH_DRUM_DEFAULT_RATIO = "0.97235"
     private const val CURRENT_TOUCH_DRUM_DEFAULT_RATIO = "0.95"
 
@@ -301,8 +339,10 @@ internal object NativeSkin {
     @Volatile private var availableCache: List<SkinPackage>? = null
     private val resolvedCache = HashMap<String, String>()
 
+    /** 保存先が使えないときは空のリストを返し、キャッシュしない（保存先が戻れば次回に読み直す）。 */
     fun available(context: Context): List<SkinPackage> = availableCache ?: synchronized(this) {
-        availableCache ?: readAvailable(context).also { availableCache = it }
+        availableCache ?: NativeStorageGate.optional<List<SkinPackage>?>(null) { readAvailable(context) }
+            ?.also { availableCache = it } ?: emptyList()
     }
 
     @Synchronized
@@ -319,7 +359,7 @@ internal object NativeSkin {
     private fun readAvailable(context: Context): List<SkinPackage> {
         val bundled = catalog(context,"catalog")
             .map { entry -> SkinPackage(entry.id, entry.label, File(entry.assetPath), entry, entry.isDefault) }
-        val contentRoot = NativeContent.ensure(context)
+        val contentRoot = NativeStorageGate.require(context)
         val legacy = discoverInstalledSkins(context.filesDir, bundled, catalog(context,"installed-catalog")).filter {includeLegacySkin(contentRoot,it)}
         val registered = bundled.map { File(contentRoot, "System/${it.id}").canonicalFile }.toSet() +
             legacy.map { File(contentRoot, "System/${it.assets.name}").canonicalFile }
@@ -339,29 +379,31 @@ internal object NativeSkin {
         }?.id ?: installedSkinForPath(context.filesDir, path)?.id
     }
 
-    fun selectedId(context: Context): String = validStoredSkinId(
-        context.getSharedPreferences("skin-selection", Context.MODE_PRIVATE).getString("selected", null), available(context),
-    )
+    fun selectedId(context: Context): String {
+        val skins = available(context)
+        val stored = context.getSharedPreferences("skin-selection", Context.MODE_PRIVATE)
+            .getString("selected", null)
+        return validStoredSkinId(stored, skins)
+    }
 
     fun select(context: Context, id: String): Boolean {
         require(available(context).any { it.id == id }) { "Unknown skin" }
         val previous = selectedId(context)
-        val stored = context.getSharedPreferences("skin-selection", Context.MODE_PRIVATE)
-            .edit().putString("selected", id).commit()
-        if (stored) {
-            if (previous != id) {
-                val root = NativeContent.ensure(context)
-                val skin = File(ensure(context, id))
-                NativeContent.activateSkin(root, skin)
-                NativeBridge.nativeConfiguredFontPath(skin.path)?.let { path ->
-                    val file = File(path).canonicalFile
-                    NativeContent.fontChoices(root).firstOrNull { it.directory.canonicalFile == file }?.let {
-                        NativeContent.selectFont(root, it.id)
-                    }
+        var storedId = id
+        if (previous != id) {
+            val root = NativeStorageGate.require(context)
+            val skin = File(ensure(context, id))
+            NativeContent.activateSkin(root, skin)
+            storedId = idForPath(context, skin.path) ?: id
+            NativeBridge.nativeConfiguredFontPath(skin.path)?.let { path ->
+                val file = File(path).canonicalFile
+                NativeContent.fontChoices(root).firstOrNull { it.directory.canonicalFile == file }?.let {
+                    NativeContent.selectFont(root, it.id)
                 }
             }
-            else NativeContent.reload(NativeContent.ensure(context))
-        }
+        } else NativeContent.reload(NativeStorageGate.require(context))
+        val stored = context.getSharedPreferences("skin-selection", Context.MODE_PRIVATE)
+            .edit().putString("selected", storedId).commit()
         synchronized(this) {
             availableCache = null
             resolvedCache.clear()
@@ -371,14 +413,15 @@ internal object NativeSkin {
 
     private fun skinDirectory(context: Context, skin: SkinPackage): File =
         when {
-            skin.bundled -> File(NativeContent.ensure(context), "System/${skin.id}")
+            skin.bundled -> File(NativeStorageGate.require(context), "System/${skin.id}")
             skin.assets.canonicalPath.startsWith(context.filesDir.canonicalPath + File.separator) ->
-                File(NativeContent.ensure(context), "System/${skin.assets.name}")
+                File(NativeStorageGate.require(context), "System/${skin.assets.name}")
             else -> skin.assets
         }
 
     @Synchronized
     fun ensure(context: Context, id: String = selectedId(context)): String {
+        SkinCachePolicy.configure(context)
         NativePlayerPreferences.syncProfile(context)
         resolvedCache[id]?.let { return it }
         ensureDefaultFont(context)
@@ -389,14 +432,14 @@ internal object NativeSkin {
                 copyUserSkinOnce(skin.assets, out)
             }
             if(out.canonicalFile!=skin.assets.canonicalFile)includeLegacySkin(NativeContent.root(context),skin)
-            migrateInstalledTrainingCoordinates(out)
+            NativeContent.reconcileSkinOwnership(NativeStorageGate.require(context), out)
             return out.canonicalPath.also { resolvedCache[id] = it }
         }
         val manifest = context.assets.open("skin-manifests/${skin.id}.sha256").use { it.readBytes() }
         updateBundledSkinAssets(out, manifest) { copyAssets(context, skin.catalog.assetPath, it) }
-        migrateInstalledTrainingCoordinates(out)
         migrateTouchDrumPresentationOnce(out)
-        NativeContent.initializeSkinDefaults(NativeContent.ensure(context), out)
+        NativeContent.initializeSkinDefaults(NativeStorageGate.require(context), out)
+        NativeContent.reconcileSkinOwnership(NativeStorageGate.require(context), out)
         return out.absolutePath.also { resolvedCache[id] = it }
     }
 
@@ -404,7 +447,7 @@ internal object NativeSkin {
         val marker = File(out, ".tja-pocket-touch-drum-ui")
         if (marker.isFile && marker.readText() == "4") return
         val overlay = File(out, "TjaPocketConfig.ini")
-        val migrated = migrateTouchDrumVisibility(migrateTouchDrumPresentation(overlay.takeIf { it.isFile }?.readText()))
+        val migrated = migrateTouchDrumPresentation(overlay.takeIf { it.isFile }?.readText())
         if (migrated != null && overlay.readText() != migrated) overlay.writeText(migrated)
         marker.writeText("4")
     }
@@ -424,7 +467,6 @@ internal object NativeSkin {
             } else {
                 val directory = installedSkinForPath(context.filesDir, requested)?.directory
                     ?: error("Unknown installed skin path")
-                migrateInstalledTrainingCoordinates(directory)
                 directory.canonicalPath
             }
         }
@@ -434,14 +476,15 @@ internal object NativeSkin {
 
     @Synchronized
     private fun ensureDefaultFont(context: Context) {
-        val destination = File(NativeContent.ensure(context), "System/_defaults/Fonts/NotoSansJP-Medium.ttf")
+        val destination = File(NativeStorageGate.require(context), "System/_defaults/Fonts/NotoSansJP-Medium.ttf")
         if (destination.isFile && destination.length() > 0L) return
         val parent = checkNotNull(destination.parentFile)
         check(parent.isDirectory || parent.mkdirs()) { "Cannot create default font directory" }
         val temporary = File(parent, "${destination.name}.tmp")
         runCatching { temporary.delete() }
         try {
-            context.assets.open(DEFAULT_FONT_ASSET).use { input ->
+            val asset = checkNotNull(NativeChrome.defaultFontAsset(context)) { "Bundled default font is missing" }
+            context.assets.open(asset).use { input ->
                 temporary.outputStream().use { output -> input.copyTo(output) }
             }
             check(temporary.length() > 0L) { "Bundled default font is empty" }
@@ -483,14 +526,3 @@ internal fun migrateTouchDrumPresentation(overlay: String?): String? {
     )
 }
 
-/** Restore the built-in touch drum hidden by UI migration 3. */
-internal fun migrateTouchDrumVisibility(overlay: String?): String? {
-    if (overlay == null) return null
-    fun value(key: String): Float? = Regex("(?m)^$key=([^\\r\\n]+)").find(overlay)
-        ?.groupValues?.get(1)?.trim()?.toFloatOrNull()
-    val builtInShape = (value("touch_drum_cx") == 640f && value("touch_drum_cy") == 686.6667f && value("touch_drum_radius") == 289.6667f) ||
-        (value("touch_drum_cx") == 960f && value("touch_drum_cy") == 1030f && value("touch_drum_radius") == 434.5f)
-    return if (builtInShape && value("touch_drum_opacity") == 0.22f && value("touch_drum_inner_ratio") == 0.95f) {
-        overlay.replace(Regex("(?m)^touch_drum_visible=0(?=\\r?$)"), "touch_drum_visible=1")
-    } else overlay
-}

@@ -4,9 +4,12 @@ import android.content.Context
 import android.graphics.Color
 import android.view.View
 import android.widget.FrameLayout
+import android.annotation.SuppressLint
 
 /** Skin content and its controls share one fitted or stretched stage area.
  * The outer window stays opaque black, including before any native frame. */
+@SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
 internal class NativeStageHost(
     context: Context,
     private var aspectMode: StageAspectMode,
@@ -46,26 +49,37 @@ internal class NativeStageHost(
         requestLayout()
     }
 
+    /** The stage area for a window of [availableWidth] x [availableHeight]: the whole window when stretched,
+     *  the fitted design aspect otherwise. The one definition used by measuring, layout and [stageBounds]. */
+    private fun stageSize(availableWidth: Int, availableHeight: Int): Pair<Int, Int> {
+        if (availableWidth <= 0 || availableHeight <= 0) return 0 to 0
+        return when (aspectMode) {
+            StageAspectMode.STRETCH -> availableWidth to availableHeight
+            StageAspectMode.FIT -> {
+                val designAspect = designWidth / designHeight
+                val availableAspect = availableWidth.toFloat() / availableHeight
+                if (availableAspect > designAspect) {
+                    (availableHeight * designAspect).toInt().coerceIn(1, availableWidth) to availableHeight
+                } else {
+                    availableWidth to (availableWidth / designAspect).toInt().coerceIn(1, availableHeight)
+                }
+            }
+        }
+    }
+
+    /** The stage content rectangle inside this host, in host coordinates (the letterbox bars are outside it). */
+    fun stageBounds(): NativeChrome.Bounds {
+        val (stageWidth, stageHeight) = stageSize(width, height)
+        val x = (width - stageWidth) / 2
+        val y = (height - stageHeight) / 2
+        return NativeChrome.Bounds(x, y, x + stageWidth, y + stageHeight)
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         val availableWidth = measuredWidth
         val availableHeight = measuredHeight
-        val (stageWidth, stageHeight) = if (availableWidth <= 0 || availableHeight <= 0) {
-            0 to 0
-        } else {
-            when (aspectMode) {
-                StageAspectMode.STRETCH -> availableWidth to availableHeight
-                StageAspectMode.FIT -> {
-                    val designAspect = designWidth / designHeight
-                    val availableAspect = availableWidth.toFloat() / availableHeight
-                    if (availableAspect > designAspect) {
-                        (availableHeight * designAspect).toInt().coerceIn(1, availableWidth) to availableHeight
-                    } else {
-                        availableWidth to (availableWidth / designAspect).toInt().coerceIn(1, availableHeight)
-                    }
-                }
-            }
-        }
+        val (stageWidth, stageHeight) = stageSize(availableWidth, availableHeight)
         for (index in 0 until childCount) {
             val child = getChildAt(index)
             child.measure(

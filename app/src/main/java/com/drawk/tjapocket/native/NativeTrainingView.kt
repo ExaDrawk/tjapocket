@@ -9,8 +9,22 @@ import android.view.View
 import android.widget.*
 import org.json.JSONObject
 import java.io.File
+import androidx.core.graphics.drawable.toDrawable
+import android.annotation.SuppressLint
 
 /** Compact training controls leave the lane, song title and lower drum unobstructed. */
+// Base button sizes in 720p design units, 1.4× the historical dp sizes. The
+// actual size is these units times the skin stage scale, floored at 48dp so
+// the touch target stays usable on dense or downscaled stages.
+private const val DESIGN_SIDE = 50.4f
+private const val DESIGN_CLOSE = 67.2f
+private const val DESIGN_CONTROL_X = 16.8f
+private const val DESIGN_CONTROL_Y = 8.4f
+private const val DESIGN_ICON = 28f
+private const val DESIGN_CLOSE_ICON = 33.6f
+
+@SuppressLint("ViewConstructor")
+// Programmatic only: instantiated in code with required arguments, never inflated from XML.
 internal class NativeTrainingView(context: Context, directory: String,
     private val stageBounds: (() -> RectF)? = null,
     private val action: (Int, Double) -> Unit,
@@ -28,16 +42,19 @@ internal class NativeTrainingView(context: Context, directory: String,
     private val muted=0xff607580.toInt()
     private val accent=0xffe94e40.toInt()
     private val font=NativeChrome.font(context)
-    private val play=NativeChrome.iconButton(context,NativeChrome.Icon.PLAY,"再生",20) { action(11,0.0) }
-    private val pause=NativeChrome.iconButton(context,NativeChrome.Icon.PAUSE,"一時停止",20) { action(0,0.0) }
-    private val stop=NativeChrome.iconButton(context,NativeChrome.Icon.STOP,"停止",20) { action(17,0.0) }
-    private val previous=NativeChrome.iconButton(context,NativeChrome.Icon.PREVIOUS,"前の目印",20) { action(6,0.0) }
-    private val next=NativeChrome.iconButton(context,NativeChrome.Icon.NEXT,"次の目印",20) { action(7,0.0) }
+    private fun trainingIconScalePx()=trainingControlSide()*DESIGN_ICON/DESIGN_SIDE
+    private fun trainingControlSide()=maxOf(DESIGN_SIDE*stageScale(),dp(44).toFloat())
+    private fun trainingCloseControlSide()=maxOf(DESIGN_CLOSE*stageScale(),dp(44).toFloat())
+    private val play=NativeChrome.iconButton(context,NativeChrome.Icon.PLAY,"再生",20,{trainingIconScalePx()}) { action(11,0.0) }
+    private val pause=NativeChrome.iconButton(context,NativeChrome.Icon.PAUSE,"一時停止",20,{trainingIconScalePx()}) { action(0,0.0) }
+    private val stop=NativeChrome.iconButton(context,NativeChrome.Icon.STOP,"停止",20,{trainingIconScalePx()}) { action(17,0.0) }
+    private val previous=NativeChrome.iconButton(context,NativeChrome.Icon.PREVIOUS,"前の目印",20,{trainingIconScalePx()}) { action(6,0.0) }
+    private val next=NativeChrome.iconButton(context,NativeChrome.Icon.NEXT,"次の目印",20,{trainingIconScalePx()}) { action(7,0.0) }
     private val transport=FrameLayout(context)
     private val rate=label("",16f)
-    private val bookmark=NativeChrome.iconButton(context,NativeChrome.Icon.PIN,"目印を付ける",20) { action(5,0.0) }
-    private val settings=NativeChrome.iconButton(context,NativeChrome.Icon.GEAR,"練習設定",20) { showDetails() }
-    private val close=NativeChrome.iconButton(context,NativeChrome.Icon.CLOSE,"終了") { action(-1,0.0) }
+    private val bookmark=NativeChrome.iconButton(context,NativeChrome.Icon.PIN,"目印を付ける",20,{trainingIconScalePx()}) { action(5,0.0) }
+    private val settings=NativeChrome.iconButton(context,NativeChrome.Icon.GEAR,"練習設定",20,{trainingIconScalePx()}) { showDetails() }
+    private val close=NativeChrome.iconButton(context,NativeChrome.Icon.CLOSE,"終了",24,{trainingCloseControlSide()*DESIGN_CLOSE_ICON/DESIGN_CLOSE}) { action(-1,0.0) }
     private val slower=button("−","速度 −") { action(4,-1.0) }
     private val faster=button("＋","速度 ＋") { action(4,1.0) }
     private var syncing=false
@@ -59,7 +76,7 @@ internal class NativeTrainingView(context: Context, directory: String,
     private val position: SeekBar=SeekBar(context).apply {
         contentDescription=word("再生位置"); max=10000
         setPadding(0,0,0,0); thumb=null; thumbOffset=0
-        progressDrawable=android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        progressDrawable=Color.TRANSPARENT.toDrawable()
         background=null; splitTrack=false
         setOnSeekBarChangeListener(object: SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar?, value: Int, user: Boolean) {
@@ -85,8 +102,6 @@ internal class NativeTrainingView(context: Context, directory: String,
     private var detailBranch: Button?=null
     private var detailScroll: TextView?=null
     private var detailFixed: Button?=null
-    private var lastTapDirection=0
-    private val mash=ArrayDeque<Long>()
     private var lastUpdate=0L
 
     private fun dp(value: Int)=NativeChrome.dp(context,value)
@@ -142,24 +157,37 @@ internal class NativeTrainingView(context: Context, directory: String,
     private fun stageY(scale: Float): Float = stageBounds?.invoke()?.let { it.top+(it.height()-design.getOrElse(1){720f}*scale)/2 }
         ?: ((height-design.getOrElse(1){720f}*scale)/2)
 
-    private fun barBounds(): RectF {
-        val scale=stageScale()
-        val at=coordinate("Game_Training_ProgressBar_XY","333,378")
+    private val progressBarAt = coordinate("Game_Training_ProgressBar_XY", "333,378")
+    private val gogoY = coordinate("Game_Training_GoGoPoint_Y", "396")[0]
+    private val bookmarkY = coordinate("Game_Training_JumpPoint_Y", "375")[0]
+    private val progressBarBounds = RectF()
+    private val progressSource = Rect()
+    private val closeHitRect = Rect()
+    private val progressDestination = RectF()
+
+    private fun barBounds(scale: Float, originX: Float, originY: Float): RectF {
         val bitmap=images["ProgressBar_Red"]
-        val x=stageX(scale)+at[0]*scale
-        val y=stageY(scale)+at.getOrElse(1){378f}*scale
-        return RectF(x,y,x+(bitmap?.width ?: 685)*scale,y+(bitmap?.height ?: 12)*scale)
+        val x=originX+progressBarAt[0]*scale
+        val y=originY+progressBarAt.getOrElse(1){378f}*scale
+        progressBarBounds.set(x,y,x+(bitmap?.width ?: 685)*scale,y+(bitmap?.height ?: 12)*scale)
+        return progressBarBounds
     }
 
+    // A TouchDelegate cannot retarget its bounds after creation, so it is rebuilt here at layout time.
+    @SuppressLint("DrawAllocation")
     override fun onLayout(changed: Boolean,left: Int,top: Int,right: Int,bottom: Int) {
         super.onLayout(changed,left,top,right,bottom)
-        val bar=barBounds()
+        val scale=stageScale()
+        val bar=barBounds(scale,stageX(scale),stageY(scale))
         position.layout(bar.left.toInt(),(bar.centerY()-dp(24)).toInt(),bar.right.toInt(),(bar.centerY()+dp(24)).toInt())
         val margin=dp(16).toFloat()
         val gap=0f
-        val side=dp(36).toFloat()
-        val controlX=dp(12).toFloat()
-        val controlY=dp(6).toFloat()
+        // Touch-target floor; chosen so the two-row group never reaches the
+        // score panel (y >= 192 skin units on 1280x720 stages).
+        val side=trainingControlSide()
+        val controlX=DESIGN_CONTROL_X*scale
+        val controlY=DESIGN_CONTROL_Y*scale
+        val closeSide=trainingCloseControlSide()
         fun place(view:View,x:Float,y:Float,w:Float=side,h:Float=side){
             val iw=w.toInt().coerceAtLeast(1);val ih=h.toInt().coerceAtLeast(1)
             view.measure(View.MeasureSpec.makeMeasureSpec(iw,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(ih,View.MeasureSpec.EXACTLY))
@@ -170,10 +198,9 @@ internal class NativeTrainingView(context: Context, directory: String,
         place(previous,controlX,rowY)
         place(transport,controlX+side+gap,rowY,side*2)
         place(next,controlX+side*3+gap*2,rowY)
-        val closeSide=dp(48).toFloat()
         place(close,width-margin-closeSide,controlY,closeSide,closeSide)
-        val hit=Rect((close.right-dp(48)).coerceAtLeast(0),close.top,close.right,(close.top+dp(48)).coerceAtMost(height))
-        touchDelegate=android.view.TouchDelegate(hit,close)
+        closeHitRect.set((close.right-dp(48)).coerceAtLeast(0),close.top,close.right,(close.top+dp(48)).coerceAtMost(height))
+        touchDelegate=android.view.TouchDelegate(Rect(closeHitRect),close)
     }
 
     private fun showDetails() {
@@ -222,6 +249,8 @@ internal class NativeTrainingView(context: Context, directory: String,
         update(state)
     }
 
+    // Runtime-translated labels combined with plain numeric scales and counts.
+    @SuppressLint("SetTextI18n")
     fun update(nextState: JSONObject) {
         state=nextState
         val stopped=state.optBoolean("paused")
@@ -236,7 +265,7 @@ internal class NativeTrainingView(context: Context, directory: String,
         previous.isEnabled=marksForNavigation!=null && (0 until marksForNavigation.length()).any { marksForNavigation.getJSONArray(it).optDouble(1)<nowTime-0.5 }
         next.isEnabled=marksForNavigation!=null && (0 until marksForNavigation.length()).any { marksForNavigation.getJSONArray(it).optDouble(1)>nowTime+0.5 }
         previous.alpha=if(previous.isEnabled)1f else 0.35f;next.alpha=if(next.isEnabled)1f else 0.35f
-        rate.text=String.format(java.util.Locale.US,"× %.1f",state.optDouble("rate",1.0))
+        if (detail != null) rate.text=String.format(java.util.Locale.US,"× %.1f",state.optDouble("rate",1.0))
         if(!syncing) position.progress=(state.optDouble("time",0.0)/state.optDouble("end",1.0).coerceAtLeast(1.0)*10000).toInt().coerceIn(0,10000)
         val marks=state.optJSONArray("bookmarks")
         val marked=marks!=null && (0 until marks.length()).any { marks.getJSONArray(it).optInt(0)==state.optInt("measure") }
@@ -259,12 +288,6 @@ internal class NativeTrainingView(context: Context, directory: String,
     private fun step(delta: Int) {
         if(!state.optBoolean("paused")) return
         action(1,delta.toDouble())
-        val now=android.os.SystemClock.uptimeMillis()
-        if(lastTapDirection!=delta) mash.clear()
-        lastTapDirection=delta; mash.addLast(now)
-        val interval=context.getSharedPreferences("game-settings",Context.MODE_PRIVATE).getInt("training-mash-interval",750).coerceIn(1,10000)
-        while(mash.isNotEmpty() && now-mash.first()>interval) mash.removeFirst()
-        if(mash.size>=5) { action(if(delta<0) 12 else 13,0.0); mash.clear() }
     }
 
     fun handleDrum(kind: Int): Boolean {
@@ -326,48 +349,56 @@ internal class NativeTrainingView(context: Context, directory: String,
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        drawMeasureAndSpeed(canvas)
-        val bar=barBounds()
+        val scale = stageScale()
+        val originX = stageX(scale)
+        val originY = stageY(scale)
+        drawMeasureAndSpeed(canvas, scale, originX, originY)
+        val bar=barBounds(scale, originX, originY)
         val end=state.optDouble("end",1.0).coerceAtLeast(1.0)
         val fraction=if(syncing) position.progress/10000.0 else (state.optDouble("time")/end).coerceIn(0.0,1.0)
         fun progressImage(name: String,fraction: Double) {
             val bitmap=images[name] ?: return
             val clipped=(bitmap.width*fraction.coerceIn(0.0,1.0)).toInt()
-            if(clipped>0) canvas.drawBitmap(bitmap,Rect(0,0,clipped,bitmap.height),
-                RectF(bar.left,bar.top,bar.left+bar.width()*clipped/bitmap.width,bar.bottom),paint)
+            if(clipped>0) {
+                progressSource.set(0, 0, clipped, bitmap.height)
+                progressDestination.set(bar.left, bar.top, bar.left+bar.width()*clipped/bitmap.width, bar.bottom)
+                canvas.drawBitmap(bitmap, progressSource, progressDestination, paint)
+            }
         }
         paint.color=0xCC37474F.toInt();canvas.drawRect(bar,paint)
         progressImage("ProgressBar_White",state.optDouble("furthest")/end)
         progressImage("ProgressBar_Red",fraction)
         val cursor=bar.left+bar.width()*fraction.toFloat()
         paint.color=Color.WHITE;canvas.drawRoundRect(cursor-dp(2),bar.top-dp(3),cursor+dp(2),bar.bottom+dp(3),2f,2f,paint)
-        fun marker(name: String,time: Double,key: String,fallback: String) {
-            val bitmap=images[name] ?: return
-            val scale=stageScale()
+        fun marker(bitmap: Bitmap, time: Double, y: Float) {
             val x=bar.left+bar.width()*(time/end).toFloat()
-            val y=stageY(scale)+coordinate(key,fallback)[0]*scale
             val half=bitmap.width*scale/2
-            canvas.drawBitmap(bitmap,null,RectF(x-half,y,x+half,y+bitmap.height*scale),paint)
+            progressDestination.set(x-half,y,x+half,y+bitmap.height*scale)
+            canvas.drawBitmap(bitmap,null,progressDestination,paint)
         }
         state.optJSONArray("gogoRanges")?.let { ranges ->
             val bitmap=images["GoGoPoint"]
             if(bitmap!=null) {
-                val scale=stageScale()
-                val y=stageY(scale)+coordinate("Game_Training_GoGoPoint_Y","396")[0]*scale
+                val y=originY+gogoY*scale
                 for(i in 0 until ranges.length()) {
                     val range=ranges.getJSONArray(i)
                     val start=range.optDouble(0).coerceIn(0.0,end);val finish=range.optDouble(1).coerceIn(start,end)
                     images["GoGoRange"]?.let { line ->
                         val bottom=y+bitmap.height*scale
-                        canvas.drawBitmap(line,null,RectF(bar.left+bar.width()*(start/end).toFloat(),bottom-line.height*scale,
-                            bar.left+bar.width()*(finish/end).toFloat(),bottom),paint)
+                        progressDestination.set(bar.left+bar.width()*(start/end).toFloat(),bottom-line.height*scale,
+                            bar.left+bar.width()*(finish/end).toFloat(),bottom)
+                        canvas.drawBitmap(line,null,progressDestination,paint)
                     }
-                    marker("GoGoPoint",start,"Game_Training_GoGoPoint_Y","396")
-                    marker("GoGoPoint",finish,"Game_Training_GoGoPoint_Y","396")
+                    marker(bitmap,start,y)
+                    marker(bitmap,finish,y)
                 }
             }
         }
-        state.optJSONArray("bookmarks")?.let { a -> for(i in 0 until a.length()) marker("JumpPoint",a.getJSONArray(i).getDouble(1),"Game_Training_JumpPoint_Y","375") }
+        val jumpPoint = images["JumpPoint"]
+        if (jumpPoint != null) state.optJSONArray("bookmarks")?.let { marks ->
+            val y = originY + bookmarkY * scale
+            for (i in 0 until marks.length()) marker(jumpPoint, marks.getJSONArray(i).getDouble(1), y)
+        }
         val now=android.os.SystemClock.uptimeMillis()
         val interval=if(state.optBoolean("scrolling")) 16L else if(state.optBoolean("paused"))33L else 100L
         if(now-lastUpdate>=interval) { lastUpdate=now; post { (context as? NativeGameActivity)?.refreshTrainingDisplay() } }
@@ -382,8 +413,7 @@ internal class NativeTrainingView(context: Context, directory: String,
     private val speedDisplayAt=coordinate("Game_Training_SpeedDisplay_XY","110,370")
     private val bigNumberCell=config.optString("Game_Training_BigNumber_Width","20").toIntOrNull() ?: 20
     private val smallNumberCell=config.optString("Game_Training_SmallNumber_Width","17").toIntOrNull() ?: 17
-    private fun drawMeasureAndSpeed(canvas:Canvas){
-        val scale=stageScale();val ox=stageX(scale);val oy=stageY(scale)
+    private fun drawMeasureAndSpeed(canvas:Canvas, scale:Float, ox:Float, oy:Float){
         images["Speed_Measure"]?.let {image->
             val at=measurePanelAt
             numberDestination.set(ox+at[0]*scale,oy+at[1]*scale,ox+(at[0]+image.width)*scale,oy+(at[1]+image.height)*scale)

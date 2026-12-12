@@ -26,13 +26,19 @@ SOFTWARE.
 --------------------------------------------------------------------------
 
 Upstream: https://github.com/0auBSQ/OpenTaiko
-Reference revision used for compatibility work: 56904e4
+Port reference revisions: OpenTaiko 0.7.0.7 for 0.7-format skins and
+0.5.3 for 0.5-format skins. An earlier 0.6.0.111 source (commit 56904e4)
+was consulted for specific compatibility checks; where a note relies on
+it, the note says so.
 
 This notice covers only the OpenTaiko program code and the behavioural
 compatibility logic re-implemented from it, such as the song-select flow,
 difficulty transition, gauge arithmetic, judge timing and result timing.
 
-It does not cover OpenTaiko skin images, sounds, Lua scripts or fonts. Those are
-separate works with their own rights, and the OpenTaiko project's MIT licence
-does not grant permission to redistribute them. TJA Pocket ships none of the
-OpenTaiko skin art, so none of it is covered by this notice.
+The text above is the root LICENSE of the OpenTaiko 0.7.0.7 source archive
+(OpenTaiko-0.7.0.7/LICENSE). The archive gives OpenTaiko/Global/Modules and
+OpenTaiko/Lang no separate licence file; the fonts in Lang carry SIL OFL 1.1
+texts (Lang/font_LICENSE.txt, Lang/ja, ko and zh LICENSE.txt). Whether the MIT
+grant covers the Lua, JSON and translation files, and whether it allows
+redistribution, is not decided here. TJA Pocket's release bundle contains none
+of those files (asset-rights.tsv: opentaiko-global and opentaiko-lang, blocked).

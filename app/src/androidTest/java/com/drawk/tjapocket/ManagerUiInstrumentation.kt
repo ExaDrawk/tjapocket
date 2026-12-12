@@ -59,7 +59,7 @@ class ManagerUiInstrumentation:Instrumentation(){
             val edit=nodes(uiAutomation.rootInActiveWindow).first {it.className?.toString()=="android.widget.EditText"}
             check(edit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT,Bundle().apply {putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,text)}))
         }
-        fun shot(name:String){
+        @Suppress("DEPRECATION") fun shot(name:String){
             android.os.SystemClock.sleep(150)
             uiAutomation.takeScreenshot()!!.let {bitmap->File(proof,"$name.png").outputStream().use {bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it)};bitmap.recycle()}
             File(proof,"$name.xml").writer().use {writer->
@@ -90,10 +90,10 @@ class ManagerUiInstrumentation:Instrumentation(){
             check(songs.filter {it.getString("genre")=="Anime"}.size==2)
             check(songs.filter {it.getString("genre")=="Anime"}.all {it.getLong("color").toInt()==0xffff914d.toInt()})
             checks+="genre color follows BOX metadata and ordinary folders preserve inherited genre"
-            onUi {views(activity!!.window.decorView).filterIsInstance<android.widget.EditText>().single().setText("管理テスト")}
+            onUi {views(activity.window.decorView).filterIsInstance<android.widget.EditText>().single().setText("管理テスト")}
             waitForIdleSync();shot("genre-colors")
             onUi {
-                val all=views(activity!!.window.decorView)
+                val all=views(activity.window.decorView)
                 check(listOf("Anime","Game Music","未分類").all {name->all.filterIsInstance<TextView>().any {it.text.toString()==name}})
                 check(all.filterIsInstance<TextView>().none {it.text.toString().contains("/Android/")})
                 val rail=listOf("管理する種類","一覧","ファイル","参照フォルダ").map {name->all.first {it.contentDescription?.toString()==name || (it is TextView && it.text.toString()==name)}}
@@ -102,11 +102,11 @@ class ManagerUiInstrumentation:Instrumentation(){
             }
             checks+="genres including unclassified render as folders; rail order and path-free rows verified"
             click("未分類");check((field("visibleSongs") as List<*>).any {(it as File).name=="Plain.tja"})
-            description("戻る");onUi {views(activity!!.window.decorView).filterIsInstance<android.widget.EditText>().single().setText("管理テスト")}
+            description("戻る");onUi {views(activity.window.decorView).filterIsInstance<android.widget.EditText>().single().setText("管理テスト")}
             click("Anime");shot("genre-filter")
             check((field("visibleSongs") as List<*>).size==2);checks+="genre folders open their songs and back returns to genre folders"
             onUi {
-                val title=views(activity!!.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="管理テスト Orange"}
+                val title=views(activity.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="管理テスト Orange"}
                 check((title.parent as View).performLongClick())
             }
             check((field("selected") as Set<*>).size==1)
@@ -114,7 +114,7 @@ class ManagerUiInstrumentation:Instrumentation(){
             checks+="song long press selects with retained checkboxes"
             click("ファイル");invoke("navigate",fixture);shot("files")
             onUi {
-                val all=views(activity!!.window.decorView)
+                val all=views(activity.window.decorView)
                 val texts=all.filterIsInstance<TextView>().map {it.text.toString()}
                 check(texts.any {it.startsWith("フォルダ · ")} && texts.any {it.startsWith("ZIP · ")})
                 val list=all.filterIsInstance<android.widget.ListView>().single()
@@ -139,13 +139,13 @@ class ManagerUiInstrumentation:Instrumentation(){
             click("選択解除");check((field("selected") as Set<*>).isEmpty())
             checks+="bulk selection includes off-screen entries and can be cleared"
             onUi {
-                val name=views(activity!!.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="Orange BOX"}
+                val name=views(activity.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="Orange BOX"}
                 check((name.parent as View).performLongClick())
             }
             check((field("selected") as Set<*>).single()==orange)
             click("選択解除")
             onUi {
-                val name=views(activity!!.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="notes.tja"}
+                val name=views(activity.window.decorView).filterIsInstance<TextView>().first {it.text.toString()=="notes.tja"}
                 check((name.parent as View).performLongClick())
             }
             check((field("selected") as Set<*>).single()==File(fixture,"notes.tja"));click("選択解除")
@@ -192,7 +192,7 @@ class ManagerUiInstrumentation:Instrumentation(){
             check(runCatching {androidx.core.content.FileProvider.getUriForFile(targetContext,"${targetContext.packageName}.song-files",File(targetContext.filesDir,"outside-songs.txt"))}.isFailure)
             checks+="file opening provider reads selected songs and rejects paths outside song storage"
             onUi {
-                activity!!.startActivityForResult(android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)
+                activity.startActivityForResult(android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE)
                     .putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents","primary:Download/TjaManagerEditQA"))
                     .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION or android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),702)
             }
@@ -218,13 +218,13 @@ class ManagerUiInstrumentation:Instrumentation(){
             }
             description("管理する種類");click("スキン");click("一覧")
             check(field("kind")=="System" && field("filesMode")==false)
-            onUi {check(views(activity!!.window.decorView).filterIsInstance<TextView>().none {it.text.toString()=="曲フォルダ"})}
+            onUi {check(views(activity.window.decorView).filterIsInstance<TextView>().none {it.text.toString()=="曲フォルダ"})}
             shot("skin-list");click("ファイル")
             check(field("kind")=="System" && field("filesMode")==true)
             checks+="list and file views keep selected resource kind and use consistent folder labels"
         }
         activity?.let {onUi {it.finish()}}
-        check(fixture.parentFile.canonicalFile==storage.root.canonicalFile);fixture.deleteRecursively();NativeContent.reload(NativeContent.root(targetContext))
+        check(fixture.parentFile!!.canonicalFile==storage.root.canonicalFile);fixture.deleteRecursively();NativeContent.reload(NativeContent.root(targetContext))
         val report=JSONObject().put("passed",result.isSuccess).put("checks",JSONArray(checks)).put("fullyVisibleFileRows",fullyVisibleRows).put("error",result.exceptionOrNull()?.stackTraceToString() ?: "")
         File(proof,"result.json").writeText(report.toString(2));finish(if(result.isSuccess)-1 else 0,Bundle().apply {putString("stream",report.toString(2))})
     }

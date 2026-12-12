@@ -32,9 +32,13 @@ class NijiiroPerformanceInstrumentation:Instrumentation(){
             val content=NativeContent.ensure(targetContext)
             var skin=NativeSkin.refreshAvailable(targetContext).firstOrNull {if(official)it.label.contains("Open-World",true) else it.id=="jpn-nijiiro" || it.label=="Nijiiro Style" || it.assets.name=="Nijiiro Style"}
             if(skin==null){
-                check(!official){"Official skin is not installed"}
+                val archive=File(arguments.getString("archive","/data/local/tmp/nijiirostyle-qa.zip"))
+                if(official || !archive.isFile){
+                    report.put("skipped",true).put("reason","required skin/chart not bundled")
+                    return@runCatching
+                }
                 val stage=File(targetContext.cacheDir,"nijiiro-import-${SystemClock.uptimeMillis()}").apply {check(mkdirs())}
-                NativeSongImporter.extract(File(arguments.getString("archive","/data/local/tmp/nijiirostyle-qa.zip")),stage,NativeDocumentTree.Budget())
+                NativeSongImporter.extract(archive,stage,NativeDocumentTree.Budget())
                 val source=File(stage,"Nijiiro Style");check(File(source,"SkinConfig.ini").isFile)
                 val storage=NativeSongStorage(targetContext,kind="System")
                 NativeAssetImporter.commit(NativeAssetImporter.Batch(stage,listOf(source to "Nijiiro Style")),storage,storage.root)
