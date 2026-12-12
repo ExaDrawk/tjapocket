@@ -357,6 +357,24 @@ internal object NativeCharacterPreview {
         return known.values.toList()
     }
 
+    /**
+     * The first frame the Normal (idle) animation plays in-game: the Normal folder's
+     * numbered frames in numeric order, stepped by Game_Chara_Motion_Normal when the
+     * character config lists one. Null when the pack has no Normal frames.
+     */
+    internal fun idleFrame(directory: File): File? {
+        if (!directory.isDirectory) return null
+        val folder = directory.listFiles().orEmpty().firstOrNull {
+            it.isDirectory && it.name.equals("Normal", ignoreCase = true)
+        } ?: return null
+        val frames = numberedFrames(folder)
+        if (frames.isEmpty()) return null
+        val config = readCharacterConfig(directory)
+        val motion = parseInts(config["Game_Chara_Motion_Normal"])
+            ?.filter { it in frames.indices }?.takeIf { it.isNotEmpty() }
+        return frames[motion?.first() ?: 0]
+    }
+
     private fun loadCharacterPlayback(state: State): Playback {
         val bitmaps = decodeFrames(state.frames)
         val first = bitmaps.firstOrNull {it != null}

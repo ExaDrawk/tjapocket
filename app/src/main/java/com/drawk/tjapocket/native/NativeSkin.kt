@@ -66,10 +66,38 @@ internal fun skinDisplayLabel(directory: File): String {
         val label = Regex("(?im)^\\s*name\\s*=\\s*(.*?)\\s*$").find(
             runCatching { SongFiles.text(file) }.getOrDefault(file.readText())
         )?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() && it.none { c -> c.code < 32 } }
-        if (label != null) return label
+        if (label != null) return correctedSkinDisplayName(label)
     }
     return NativeFolderSources.displayName(directory)
 }
+
+/**
+ * Corrects the display name of a saved skin copy written by older builds, whose
+ * generated suffix ("・<copy word> <number>・<junk>default=false") was corrupted
+ * when written. Display-only: the stored files are left untouched.
+ */
+internal fun correctedSkinDisplayName(name: String): String {
+    val hasSuffixMarker = name.contains("default=false")
+    var result = name.substringBefore("\n").substringBefore("\\n")
+    if (result.contains("default=false")) {
+        result = result.substringBefore("default=false")
+        val lastDot = result.lastIndexOf('・')
+        if (lastDot >= 0 && result.length - lastDot - 1 <= 2) result = result.substring(0, lastDot)
+    }
+    result = result.trim().trimEnd('・').trim()
+    if (hasSuffixMarker) {
+        val copyStart = result.lastIndexOf('・')
+        if (copyStart >= 0) {
+            val digits = result.substring(copyStart + 1).takeLastWhile { it.isDigit() }
+            if (digits.isNotEmpty()) result = result.substring(0, copyStart + 1) + "保存版 $digits"
+        }
+    }
+    return result.trim().trimEnd('・').trim()
+}
+
+/** The TjaPocketSkin.ini written for a saved copy of a bundled skin. */
+internal fun savedSkinIniText(skinName: String, baseLabel: String, number: Int): String =
+    "id=$skinName-saved-$number\nname=$baseLabel・保存版 $number\n"
 
 internal fun installedSkinForPath(filesDir: File, path: String): InstalledSkin? {
     val root = filesDir.canonicalFile
@@ -301,7 +329,7 @@ internal fun updateBundledSkinAssets(out: File, manifest: ByteArray, copyAssets:
             while (File(out.parentFile, "${out.name}_saved_$number").exists()) number++
             val saved = File(out.parentFile, "${out.name}_saved_$number")
             copyUserSkinOnce(out, saved)
-            File(saved, "TjaPocketSkin.ini").writeText("id=${out.name}-saved-$number\nname=${skinDisplayLabel(out)}・井ｿ晏ｭ倡沿 $number・噂ndefault=false\n")
+            File(saved, "TjaPocketSkin.ini").writeText(savedSkinIniText(out.name, skinDisplayLabel(out), number))
         }
     }
     // Edited/unknown content is verified in the saved skin above. Install the

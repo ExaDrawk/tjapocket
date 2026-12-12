@@ -132,6 +132,47 @@ internal object NativeSelectPreferences {
     fun filterLabel(storedValue: Int): String = FILTER_LABELS[filterIndex(storedValue)]
 }
 
+/** Columns that fit in [availablePx] with [gapPx] gaps and at least [minCellPx] per cell; never below 3. */
+internal fun characterGridColumns(availablePx: Int, gapPx: Int, minCellPx: Int): Int {
+    require(availablePx > 0 && gapPx >= 0 && minCellPx > 0) { "grid sizes must be positive" }
+    return maxOf(3, (availablePx + gapPx) / (minCellPx + gapPx))
+}
+
+/** Equal cell width filling [availablePx] with [columns] cells and [gapPx] gaps. */
+internal fun characterCellWidthPx(availablePx: Int, gapPx: Int, columns: Int): Int {
+    require(availablePx > 0 && gapPx >= 0 && columns > 0) { "grid sizes must be positive" }
+    return ((availablePx - gapPx * (columns - 1)).coerceAtLeast(1)) / columns
+}
+
+/** Standing-picture frame height for an 8:9 portrait frame. */
+internal fun characterFrameHeightPx(cellWidthPx: Int): Int {
+    require(cellWidthPx > 0) { "cell width must be positive" }
+    return cellWidthPx * 9 / 8
+}
+
+/**
+ * Splits a picker label at its last " / " into the pack name and its kind
+ * (for example "あきら Ch. … / 標準キャラクター"), for the two-line cell name.
+ * The pack name stops at the first newline and loses a trailing separator dot.
+ * Returns null for labels without a usable split (plain pack names).
+ */
+internal fun characterNameParts(label: String): Pair<String, String>? {
+    val separator = label.lastIndexOf(" / ")
+    if (separator <= 0) return null
+    val body = label.substring(0, separator).substringBefore("\n").trim().trimEnd('・').trim()
+    val kind = label.substring(separator + 3).substringBefore("\n").trim()
+    if (body.isEmpty() || kind.isEmpty()) return null
+    return body to kind
+}
+
+/** Short display form of a cell kind, sized to fit one cell line without ellipsis in the common cases. */
+internal fun characterKindShort(kind: String): String = when {
+    kind == "標準キャラクター" -> "標準"
+    kind.startsWith("キャラクター ") -> "キャラ " + kind.removePrefix("キャラクター ")
+    kind.startsWith("キャラクター") -> "キャラ" + kind.removePrefix("キャラクター")
+    else -> kind
+}
+
 /** Settings use a single row treatment for every content picker. */
 class NativeSettingsActivity : Activity() {
     private var configAudioHandle = 0L
@@ -790,105 +831,195 @@ class NativeSettingsActivity : Activity() {
         }
     }
 
-    /** Character picker: each row shows the pack's Render.png thumbnail beside its name. */
+    /** Character picker: a grid of the packs' standing pictures (Render.png) with names below. */
     private fun showCharacterPicker(title: String, choices: List<ContentChoice>, selected: Int, save: (Int) -> Unit) {
         val loader = NativeCharacterThumbnail()
-        val thumbPx = dp(56)
-        val decodePx = thumbPx * 2
-        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val rowViews = ArrayList<View>(choices.size)
+        val screen = resources.displayMetrics
+        val dialogWidth = minOf(screen.widthPixels - dp(24), dp(520)).coerceAtLeast(dp(320))
+        val gapPx = dp(8)
+        val availablePx = dialogWidth - dp(40)
+        val columns = characterGridColumns(availablePx, gapPx, dp(60))
+        val cellWidth = characterCellWidthPx(availablePx, gapPx, columns)
+        val frameHeight = characterFrameHeightPx(cellWidth)
+        val decodeWidth = (cellWidth - dp(8)).coerceAtLeast(1)
+        val decodeHeight = (frameHeight - dp(8)).coerceAtLeast(1)
+        // Line box heights come from measuring the real font (with fallback line
+        // spacing for CJK glyphs) on a sample holding both CJK and descenders, so
+        // g/j/p/q/y are never clipped by a fixed box.
+        fun measuredLinePx(sp: Float): Int {
+            val probe = label("標準Agjy", sp, ink).apply {
+                if (android.os.Build.VERSION.SDK_INT >= 28) isFallbackLineSpacing = true
+            }
+            probe.measure(
+                android.view.View.MeasureSpec.makeMeasureSpec(cellWidth, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED))
+            return probe.measuredHeight.coerceAtLeast(1)
+        }
+        val nameLine1Px = measuredLinePx(11f)
+        val nameLine2Px = measuredLinePx(10f)
+        val nameWidePx = nameLine1Px * 2
+        val cellHeight = frameHeight + dp(2) + maxOf(nameLine1Px + nameLine2Px, nameWidePx)
+        val rows = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+        }
+        val rowViews = ArrayList<View>()
+        val cellViews = ArrayList<View>(choices.size)
         val thumbViews = ArrayList<Pair<ImageView, File>?>(choices.size)
-        choices.forEachIndexed { index, choice ->
-            val isSelected = index == selected
-            val imageFile = NativeCharacterThumbnail.renderImage(choice.directory)
-            val image = ImageView(this).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
-            val thumb = FrameLayout(this).apply {
-                background = rounded(if (imageFile != null) NativeChrome.BACKGROUND else NativeChrome.RULE, 10)
-                clipToOutline = true
-                addView(image, FrameLayout.LayoutParams(-1, -1).apply {
-                    setMargins(dp(4), dp(4), dp(4), dp(4))
-                })
-            }
-            val row = LinearLayout(this).apply {
-                gravity = Gravity.CENTER_VERTICAL
-                minimumHeight = dp(72)
-                setPadding(dp(16), dp(8), dp(8), dp(8))
-                background = characterRowBackground(isSelected)
-                this.isSelected = isSelected
-                isFocusable = true
-                val name = NativeLanguage.text(this@NativeSettingsActivity, choice.label)
-                contentDescription = if (isSelected) name + "、" + NativeLanguage.text(this@NativeSettingsActivity, "選択中") else name
-                addView(thumb, LinearLayout.LayoutParams(thumbPx, thumbPx))
-                addView(label(choice.label, 16f, if (isSelected) accent else ink).apply {
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(16) })
-                val checkSlot: View = if (isSelected) CharacterCheckView(this@NativeSettingsActivity)
-                    else View(this@NativeSettingsActivity)
-                checkSlot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                addView(checkSlot, LinearLayout.LayoutParams(dp(24), dp(24)))
-                setOnClickListener {
-                    runCatching { save(index) }.onFailure {
-                        android.widget.Toast.makeText(this@NativeSettingsActivity,
-                            NativeLanguage.text(this@NativeSettingsActivity, "設定を保存できませんでした。空き容量を確認してください"),
-                            android.widget.Toast.LENGTH_LONG).show()
-                    }.onSuccess {
-                        refreshChoiceValues()
-                        pickerDialog?.dismiss()
+        choices.chunked(columns).forEachIndexed { rowIndex, rowChoices ->
+            val rowLayout = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            rowChoices.forEachIndexed { columnIndex, choice ->
+                val index = rowIndex * columns + columnIndex
+                val isSelected = index == selected
+                val imageFile = NativeCharacterThumbnail.renderImage(choice.directory)
+                    ?: NativeCharacterPreview.idleFrame(choice.directory)
+                val image = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }
+                val frameColor = when {
+                    isSelected -> NativeChrome.PRESSED
+                    imageFile != null -> NativeChrome.BACKGROUND
+                    else -> NativeChrome.RULE
+                }
+                val thumb = FrameLayout(this).apply {
+                    background = characterThumbBackground(frameColor, false)
+                    clipToOutline = true
+                    addView(image, FrameLayout.LayoutParams(-1, -1).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    })
+                    if (isSelected) {
+                        val check = CharacterCheckView(this@NativeSettingsActivity)
+                        check.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        addView(check, FrameLayout.LayoutParams(dp(20), dp(20), Gravity.BOTTOM or Gravity.END).apply {
+                            setMargins(0, 0, dp(4), dp(4))
+                        })
                     }
                 }
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    this.isSelected = isSelected
+                    isFocusable = true
+                    background = characterCellBackground()
+                    val name = NativeLanguage.text(this@NativeSettingsActivity, choice.label)
+                    contentDescription = if (isSelected) name + "、" + NativeLanguage.text(this@NativeSettingsActivity, "選択中") else name
+                    addView(thumb, LinearLayout.LayoutParams(cellWidth, frameHeight))
+                    val parts = characterNameParts(choice.label)
+                    if (parts != null) {
+                        addView(label(parts.first, 11f, if (isSelected) accent else ink).apply {
+                            gravity = Gravity.CENTER
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                            if (android.os.Build.VERSION.SDK_INT >= 28) isFallbackLineSpacing = true
+                        }, LinearLayout.LayoutParams(cellWidth, nameLine1Px).apply { topMargin = dp(2) })
+                        addView(label(characterKindShort(parts.second), 10f, muted).apply {
+                            gravity = Gravity.CENTER
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            if (android.os.Build.VERSION.SDK_INT >= 28) isFallbackLineSpacing = true
+                        }, LinearLayout.LayoutParams(cellWidth, nameLine2Px))
+                    } else {
+                        addView(label(choice.label, 11f, if (isSelected) accent else ink).apply {
+                            gravity = Gravity.CENTER
+                            maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            if (android.os.Build.VERSION.SDK_INT >= 28) isFallbackLineSpacing = true
+                        }, LinearLayout.LayoutParams(cellWidth, nameWidePx).apply { topMargin = dp(2) })
+                    }
+                    setOnFocusChangeListener { _, focused -> thumb.background = characterThumbBackground(frameColor, focused) }
+                    setOnClickListener {
+                        runCatching { save(index) }.onFailure {
+                            android.widget.Toast.makeText(this@NativeSettingsActivity,
+                                NativeLanguage.text(this@NativeSettingsActivity, "設定を保存できませんでした。空き容量を確認してください"),
+                                android.widget.Toast.LENGTH_LONG).show()
+                        }.onSuccess {
+                            refreshChoiceValues()
+                            pickerDialog?.dismiss()
+                        }
+                    }
+                }
+                cellViews += cell
+                thumbViews += imageFile?.let { image to it }
+                rowLayout.addView(cell, LinearLayout.LayoutParams(cellWidth, -2).apply {
+                    if (columnIndex < rowChoices.size - 1) marginEnd = gapPx
+                })
             }
-            rowViews += row
-            thumbViews += imageFile?.let { image to it }
-            rows.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
-                marginStart = dp(4); marginEnd = dp(4)
+            rowViews += rowLayout
+            rows.addView(rowLayout, LinearLayout.LayoutParams(-1, -2).apply {
+                if (rowIndex < (choices.size - 1) / columns) bottomMargin = gapPx
             })
         }
-        val screen = resources.displayMetrics
-        val listHeight = minOf(dp(72) * choices.size,
-            (screen.heightPixels * 0.88f).toInt() - dp(120)).coerceAtLeast(dp(144))
+        val rowCount = (choices.size + columns - 1) / columns
+        val contentHeight = dp(4) + dp(12) + rowCount * cellHeight +
+            (rowCount - 1).coerceAtLeast(0) * gapPx
+        val listHeight = minOf(contentHeight,
+            (screen.heightPixels * 0.88f).toInt() - dp(108)).coerceAtLeast(dp(144))
         val scroll = ScrollView(this).apply {
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(16))
             clipToPadding = false
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(4), 0, dp(12))
             addView(rows)
         }
         fun loadVisible() {
             val viewportTop = scroll.scrollY
             val viewportBottom = viewportTop + scroll.height
-            val margin = dp(72)
-            rowViews.forEachIndexed { index, row ->
-                if (row.bottom <= viewportTop - margin || row.top >= viewportBottom + margin) return@forEachIndexed
-                val (image, file) = thumbViews[index] ?: return@forEachIndexed
-                loader.load(image, file, decodePx, decodePx)
+            val margin = cellHeight + gapPx
+            rowViews.forEachIndexed { rowIndex, row ->
+                val rowTop = row.top + dp(4)
+                val rowBottom = row.bottom + dp(4)
+                if (rowBottom <= viewportTop - margin || rowTop >= viewportBottom + margin) return@forEachIndexed
+                val first = rowIndex * columns
+                val last = minOf(first + columns, thumbViews.size)
+                for (index in first until last) {
+                    val (image, file) = thumbViews[index] ?: continue
+                    loader.load(image, file, decodeWidth, decodeHeight)
+                }
             }
         }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> loadVisible() }
+        val titleView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(16), dp(20), dp(4))
+            addView(label(title, 18f, ink))
+            if (selected in choices.indices) {
+                val selectedLabel = choices[selected].label
+                val selectedParts = characterNameParts(selectedLabel)
+                val titleName = if (selectedParts != null) selectedParts.first + " / " + selectedParts.second
+                    else selectedLabel.substringBefore("\n").trim()
+                addView(label(titleName, 13f, accent).apply {
+                    gravity = Gravity.END
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) })
+            }
+        }
         val dialog = NativeDialogBuilder(this, android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setCustomTitle(label(title, 18f, ink).apply { setPadding(dp(24), dp(20), dp(24), dp(12)) })
+            .setCustomTitle(titleView)
             .setView(scroll)
             .setNegativeButton(NativeLanguage.text(this, "閉じる"), null).create()
         pickerDialog = dialog
         dialog.setOnShowListener {
             dialog.window?.setBackgroundDrawable(rounded(Color.WHITE, 20))
-            dialog.window?.setLayout(
-                minOf(screen.widthPixels - dp(24), dp(520)).coerceAtLeast(dp(320)),
+            dialog.window?.setLayout(dialogWidth,
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT)
             dialog.getButton(AlertDialog.BUTTON_NEGATIVE).apply {
                 setTextColor(accent)
                 typeface = bodyFont
             }
             scroll.layoutParams = FrameLayout.LayoutParams(-1, listHeight)
-            if (selected in rowViews.indices) {
-                val row = rowViews[selected]
+            if (selected in cellViews.indices) {
+                val selectedRow = rowViews[selected / columns]
                 scroll.post {
-                    val target = (row.top - scroll.height / 2 + row.height / 2).coerceAtLeast(0)
-                    scroll.scrollTo(0, target)
-                    row.requestFocus()
+                    val rowTop = selectedRow.top + dp(4)
+                    val fitsAtTop = rowTop >= scroll.scrollY &&
+                        rowTop + selectedRow.height <= scroll.scrollY + scroll.height
+                    if (!fitsAtTop) {
+                        val target = (rowTop - (scroll.height - selectedRow.height) / 2).coerceAtLeast(0)
+                        scroll.scrollTo(0, target)
+                    }
+                    cellViews[selected].requestFocus()
                     loadVisible()
                 }
             } else {
@@ -904,23 +1035,19 @@ class NativeSettingsActivity : Activity() {
 
     private var pickerDialog: AlertDialog? = null
 
-    private fun characterRowBackground(selected: Boolean): android.graphics.drawable.Drawable {
-        fun filled(color: Int, stroke: Boolean) = android.graphics.drawable.GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
+    /** Standing-picture frame background; a focused cell draws the accent stroke inside the frame. */
+    private fun characterThumbBackground(color: Int, focused: Boolean): android.graphics.drawable.GradientDrawable =
+        android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = dp(10).toFloat()
             setColor(color)
-            if (stroke) setStroke(dp(2), accent)
+            if (focused) setStroke(dp(2), accent)
         }
-        val states = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused, android.R.attr.state_selected),
-                filled(NativeChrome.PRESSED, true))
-            addState(intArrayOf(android.R.attr.state_focused), filled(Color.TRANSPARENT, true))
-            addState(intArrayOf(android.R.attr.state_selected), filled(NativeChrome.PRESSED, false))
-            addState(intArrayOf(android.R.attr.state_pressed), filled(NativeChrome.PRESSED, false))
-            addState(intArrayOf(), filled(if (selected) NativeChrome.PRESSED else Color.TRANSPARENT, false))
-        }
-        return android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(0x24147D83), states, rounded(Color.WHITE, 12))
-    }
+
+    /** Press feedback for a whole grid cell; the frame itself carries the selected/focused tones. */
+    private fun characterCellBackground(): android.graphics.drawable.Drawable =
+        android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x24147D83),
+            rounded(Color.TRANSPARENT, 10), rounded(Color.WHITE, 10))
 
     /** Accent disc with a white tick, marking the currently selected character. */
     private class CharacterCheckView(context: android.content.Context) : View(context) {
@@ -930,8 +1057,10 @@ class NativeSettingsActivity : Activity() {
             super.onDraw(canvas)
             val radius = minOf(width, height) / 2f
             paint.style = android.graphics.Paint.Style.FILL
-            paint.color = NativeChrome.ACCENT
+            paint.color = Color.WHITE
             canvas.drawCircle(width / 2f, height / 2f, radius, paint)
+            paint.color = NativeChrome.ACCENT
+            canvas.drawCircle(width / 2f, height / 2f, radius * 0.8f, paint)
             paint.style = android.graphics.Paint.Style.STROKE
             paint.color = Color.WHITE
             paint.strokeWidth = radius * 0.28f

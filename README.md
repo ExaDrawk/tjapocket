@@ -28,7 +28,8 @@ paid publication.
 
 - JDK 17
 - Android SDK (platform 36, build-tools 36) and NDK 29.0.14206865
-- Rust (stable) with the `aarch64-linux-android`, `x86_64-linux-android`,
+- Rust 1.93.0 or newer stable (verified locally with 1.93.0; CI is pinned
+  to 1.100.1) with the `aarch64-linux-android`, `x86_64-linux-android`,
   and `i686-linux-android` targets (the latter two are used by the
   emulator/release builds)
 - Gradle wrapper (Gradle 8.13; `gradlew`, `gradlew.bat`, and
